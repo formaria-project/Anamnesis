@@ -114,3 +114,42 @@ def test_pin_and_context(client):
     assert client.post("/pin", params={"id": fid, "pinned": True}).status_code == 200
     r = client.get("/context").json()
     assert isinstance(r, dict)
+
+
+def test_migrate_finishes_partially_migrated_schema(tmp_path, mod):
+    """База с половиной колонок группы доводится до конца, а не падает.
+
+    Проверка «по первой колонке группы» (valid_from есть — ветка пропускается)
+    оставляла приложение с 500 «no such column: invalid_at». Соседний случай —
+    повторный ALTER, упавший на duplicate column, — тоже не должен случаться.
+    """
+    import sqlite3
+
+    db = tmp_path / "half.db"
+    con = sqlite3.connect(db)
+    con.executescript(mod.SCHEMA)
+    con.execute("DELETE FROM facts")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(facts)")}
+    for name in ("invalid_at", "superseded_by", "review_after", "duplicate_count",
+                 "revision_count"):
+        assert name in cols  # схема их создаёт; убираем, чтобы изобразить старую базу
+    con.commit()
+    con.close()
+
+    # Старая база: группа окон валидности и группа TTL присутствуют частично.
+    con = sqlite3.connect(db)
+    con.execute("ALTER TABLE facts DROP COLUMN invalid_at")
+    con.execute("ALTER TABLE facts DROP COLUMN superseded_by")
+    con.execute("ALTER TABLE facts DROP COLUMN review_after")
+    con.commit()
+    con.close()
+
+    con = sqlite3.connect(db)
+    mod._migrate(con)          # не должно бросить
+    mod._migrate(con)          # и повторно тоже: идемпотентность
+    cols = {r[1] for r in con.execute("PRAGMA table_info(facts)")}
+    con.close()
+    for name in ("invalid_at", "superseded_by", "review_after", "duplicate_count",
+                 "revision_count"):
+        assert name in cols, name
+

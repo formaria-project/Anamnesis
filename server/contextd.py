@@ -645,23 +645,29 @@ def _migrate(con: sqlite3.Connection) -> None:
     # остаётся в базе и доступно через /recall?as_of=.
     if "valid_from" not in cols:
         con.execute("ALTER TABLE facts ADD COLUMN valid_from TEXT NOT NULL DEFAULT ''")
-        con.execute("ALTER TABLE facts ADD COLUMN invalid_at TEXT")
-        con.execute("ALTER TABLE facts ADD COLUMN superseded_by INTEGER")
         con.execute("UPDATE facts SET valid_from=created_at WHERE valid_from=''")
-        con.execute("CREATE INDEX IF NOT EXISTS ix_facts_valid ON facts(invalid_at)")
         con.commit()
-        print("contextd: миграция — окна валидности (valid_from/invalid_at)", flush=True)
+        print("contextd: миграция — окна валидности (valid_from)", flush=True)
+    # Каждую колонку проверяем отдельно. Проверка «по первой колонке группы»
+    # ломается на частично мигрированной базе: valid_from есть, invalid_at нет —
+    # ветка пропускается, и приложение падает на «no such column: invalid_at».
+    for name, ddl in (("invalid_at", "TEXT"), ("superseded_by", "INTEGER")):
+        if name not in cols:
+            con.execute(f"ALTER TABLE facts ADD COLUMN {name} {ddl}")
+            con.commit()
+            print(f"contextd: миграция — facts.{name}", flush=True)
+    con.execute("CREATE INDEX IF NOT EXISTS ix_facts_valid ON facts(invalid_at)")
     con.execute("UPDATE facts SET valid_from=created_at WHERE valid_from='' OR valid_from IS NULL")
     # Срок жизни и счётчики. Колонки добавляются пустыми: проставлять 9 тысячам
     # старых фактов expires_at задним числом — значит разом погасить часть
     # памяти, которую никто не просил трогать. TTL получают только новые записи.
-    if "expires_at" not in cols:
-        con.execute("ALTER TABLE facts ADD COLUMN expires_at TEXT")
-        con.execute("ALTER TABLE facts ADD COLUMN review_after TEXT")
-        con.execute("ALTER TABLE facts ADD COLUMN duplicate_count INTEGER NOT NULL DEFAULT 0")
-        con.execute("ALTER TABLE facts ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 0")
-        con.commit()
-        print("contextd: миграция — TTL (expires_at/review_after/counters)", flush=True)
+    for name, ddl in (("expires_at", "TEXT"), ("review_after", "TEXT"),
+                      ("duplicate_count", "INTEGER NOT NULL DEFAULT 0"),
+                      ("revision_count", "INTEGER NOT NULL DEFAULT 0")):
+        if name not in cols:
+            con.execute(f"ALTER TABLE facts ADD COLUMN {name} {ddl}")
+            con.commit()
+            print(f"contextd: миграция — facts.{name}", flush=True)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_expires ON facts(expires_at)")
     # Сущности. ent_at — отметка «посчитано», а не NOT EXISTS по fact_entity:
     # у факта может быть ноль сущностей, и тогда NOT EXISTS навсегда оставил бы
