@@ -58,16 +58,36 @@ def test_l0_takes_three_per_topic(mod, client):
 
 
 def test_layers_present_in_items(mod, client):
-    client.post("/remember", json={"text": "решение про сопло 0.6 и PETG на AD5X при печати корпуса",
-                                   "topic": "print", "kind": "decision",
-                                   "embed": False})
-    got = client.get("/recall", params={"q": "", "limit": 5, "budget": 800,
+    """Метка слоя в items — следствие вида записи, а не случайное значение.
+
+    Раньше тест принимал любое из четырёх: он переживал и мутацию «в L0 больше
+    ничего не кладём», и «L0 потерял privilege по виду». Здесь три вида записи
+    должны дать три разных слоя — decision в L0, свежий chat в L1, старый code в L2.
+    """
+    dec = client.post("/remember", json={"text": "решение про сопло 0.6 и PETG на AD5X при печати корпуса",
+                                        "topic": "print", "kind": "decision",
+                                        "embed": False}).json()
+    chat = client.post("/remember", json={"text": "заметка про вчерашнюю правку профиля печати корпуса",
+                                         "topic": "talk", "kind": "chat",
+                                         "embed": False}).json()
+    old = client.post("/remember", json={"text": "разовый скрипт пересчёта матриц для старого отчёта",
+                                        "topic": "oneoff", "kind": "code",
+                                        "embed": False}).json()
+    con = mod._conn()
+    try:
+        con.execute("UPDATE facts SET created_at='2020-01-01T00:00:00+00:00', "
+                    "valid_from='2020-01-01T00:00:00+00:00' WHERE id=?", (old["id"],))
+        con.commit()
+    finally:
+        con.close()
+    got = client.get("/recall", params={"q": "", "limit": 10, "budget": 800, "layers": "true",
                                         "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
-    it = got["items"][0]
-    assert it["layer"] in ("L0", "L1", "L2", "L3")
-    # crop_limit — граница слоя, но не шире явного max_chars
-    assert it["crop_limit"] <= 250
-    assert isinstance(it["age_days"], float)
+    by_id = {i["id"]: i for i in got["items"]}
+    assert by_id[dec["id"]]["layer"] == "L0"     # вид записи, не возраст
+    assert by_id[chat["id"]]["layer"] == "L1"    # свежее и не правило
+    assert by_id[old["id"]]["layer"] == "L2"     # старое без попаданий
+    assert by_id[dec["id"]]["crop_limit"] == 250  # LAYER_CHARS: L0 режется шире всех
+    assert isinstance(by_id[dec["id"]]["age_days"], float)
 
 
 def test_old_code_fact_lands_in_l2(mod, client):
