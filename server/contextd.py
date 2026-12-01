@@ -291,8 +291,8 @@ def _jaccard(a: set[str], b: set[str]) -> float:
 
 
 RERANK_URL = os.environ.get("CONTEXTD_RERANK_URL", "http://127.0.0.1:8083/rerank")
-FTS_W = float(os.environ.get("CONTEXTD_FTS_W", "0.3"))
-VEC_W = float(os.environ.get("CONTEXTD_VEC_W", "1.0"))
+FTS_W = float(os.environ.get("CONTEXTD_FTS_W", "1.0"))
+VEC_W = float(os.environ.get("CONTEXTD_VEC_W", "0.5"))
 RECENCY_W = float(os.environ.get("CONTEXTD_RECENCY_W", "0.0"))
 RECENCY_DAYS = float(os.environ.get("CONTEXTD_RECENCY_DAYS", "14"))
 CHAT_W = float(os.environ.get("CONTEXTD_CHAT_W", "1.0"))
