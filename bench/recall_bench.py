@@ -47,7 +47,9 @@ def token_from_env_file(path: str) -> str:
 
 
 def recall(base: str, token: str, q: str, extra: dict) -> tuple[dict, float]:
-    params = {"q": q, **extra}
+    # track_hits=false: GET /recall по умолчанию пишет hits, а hits>0 переводит
+    # факт в свежий слой (contextd.py:1935) — прогон меняет базу под следующим.
+    params = {"q": q, "track_hits": "false", **extra}
     url = f"{base}/recall?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"X-Context-Token": token})
     t0 = time.perf_counter()

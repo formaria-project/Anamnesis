@@ -2172,6 +2172,7 @@ async def recall(
     as_of: str = Query("", max_length=40),
     include_superseded: bool = Query(False),
     include_expired: bool = Query(False),
+    track_hits: bool = Query(True),
 ):
     return await _recall_run(q=q, limit=limit, budget=budget, max_chars=max_chars,
                              per_topic=per_topic, dedup=dedup, fts_w=fts_w, vec_w=vec_w,
@@ -2181,7 +2182,8 @@ async def recall(
                              rerank=rerank, rerank_n=rerank_n, chat_w=chat_w,
                              traces=traces, as_of=as_of,
                              include_superseded=include_superseded,
-                             include_expired=include_expired)
+                             include_expired=include_expired,
+                             track_hits=track_hits)
 
 
 # --- auto-recall для shell-хуков ------------------------------------------------

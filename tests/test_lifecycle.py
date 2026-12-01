@@ -137,6 +137,36 @@ def test_health_reports_expired_and_due_review(client):
     assert h["with_ttl"] >= 1
 
 
+# --- счётчик hits --------------------------------------------------------------
+
+def test_recall_track_hits_false_does_not_touch_counter(client, mod):
+    """GET /recall пишет hits по умолчанию, а hits>0 переводит факт в свежий
+    слой навсегда. Замеры бенчмарка гоняют тысячи запросов по одной базе —
+    без флага каждый прогон переписывает разметку слоёв под следующим."""
+    fid = _remember(client, text="Замер поиска не должен менять счётчик обращений",
+                    topic="contextd", kind="decision")["id"]
+    con = mod._conn()
+    try:
+        before = con.execute("SELECT hits FROM facts WHERE id=?", (fid,)).fetchone()[0]
+        assert before == 0
+    finally:
+        con.close()
+
+    _recall(client, q="замер поиска счётчик обращений", track_hits="false", limit=5)
+    con = mod._conn()
+    try:
+        assert con.execute("SELECT hits FROM facts WHERE id=?", (fid,)).fetchone()[0] == 0
+    finally:
+        con.close()
+
+    _recall(client, q="замер поиска счётчик обращений", limit=5)
+    con = mod._conn()
+    try:
+        assert con.execute("SELECT hits FROM facts WHERE id=?", (fid,)).fetchone()[0] == 1
+    finally:
+        con.close()
+
+
 def _find(client, fid, q, include_expired=False):
     """Найти запись в выдаче по id. Через /recall, а не прямой SELECT:
     проверять надо то, что реально видит клиент."""
