@@ -338,6 +338,14 @@ _DF_TTL = 300.0
 _DF_CACHE: dict[str, tuple[float, int]] = {}
 _DF_TOTAL: list = [0.0, 0]
 
+# Префиксное совпадение в FTS (`"слово"*` + усечённая основа). Добирает падежи
+# и держит MRR выше: на gold-200 с пулом 200 и точных формах 140 попаданий при
+# MRR 0.299, с префиксом 140 при 0.341 (медленнее вдвое: p90 714 против 338 мс).
+# То есть по попаданиям ничья, по порядку выдачи префикс лучше, по скорости —
+# ровно наоборот. Флаг даёт вторую половину выбора: `CONTEXTD_FTS_PREFIX=0` —
+# точные словоформы для слабого железа. Замер: docs/research/measurement-traps.md.
+FTS_PREFIX = os.environ.get("CONTEXTD_FTS_PREFIX", "1") not in ("0", "false", "no", "")
+
 # --- слои выдачи L0–L3 ---
 # Кэп слоя ограничивает токены, а не записи: тема чата не должна вытеснять
 # правила только потому, что её в базе 25 %.
@@ -838,11 +846,16 @@ def _fts_total(con: sqlite3.Connection | None) -> int:
 
 
 def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
-    """OR по словам с префиксным совпадением.
+    """OR по словам; префиксное совпадение — только если включено.
 
-    Без `*` FTS5 различает словоформы: «сопла» не находило «сопло», и промах
-    выглядел как «в памяти ничего нет». Для каждого токена берём сам токен и
-    усечённую основу — обе с префиксом, FTS5 добирает падежи и окончания.
+    Без `*` FTS5 различает словоформы: «сопла» не находило «сопло». Поэтому
+    исторически к каждому токену добавлялась усечённая основа с `*`. Замер на
+    gold-200 (docs/research/measurement-traps.md) показал, что этот выбор —
+    компромисс, а не улучшение «вообще»: префиксные формы матчат в разы больше
+    строк, из-за чего одни кейсы уезжают вниз, а другие всплывают; по попаданиям
+    ничья (140 против 140), по MRR префикс лучше (0.341 против 0.299), по
+    латентности хуже вдвое. Поэтому префикс — флаг `CONTEXTD_FTS_PREFIX`,
+    по умолчанию включённый (как в проде), и его можно снять на слабом железе.
 
     Термы, которые есть больше чем в DF_MAX доле базы, выбрасываются: «на»,
     «какой», «про» матчат десятки тысяч записей, и по bm25 в топ пролезают
@@ -858,10 +871,11 @@ def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
     groups: list[tuple[str, list[str]]] = []
     for t in _WORD.findall(q)[:12]:
         forms = [t]
-        if len(t) >= 6:
-            forms.append(t[:-2])
-        elif len(t) == 5:
-            forms.append(t[:-1])
+        if FTS_PREFIX:
+            if len(t) >= 6:
+                forms.append(t[:-2])
+            elif len(t) == 5:
+                forms.append(t[:-1])
         groups.append((t, forms))
     kept_groups = groups
     if con is not None and DF_MAX > 0:
@@ -875,7 +889,8 @@ def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
             if not kept_groups:
                 kept_groups = groups
     kept = [form for _base, forms in kept_groups for form in forms]
-    return " OR ".join(f'"{t.replace(chr(34), chr(34) * 2)}"*' for t in kept)
+    star = "*" if FTS_PREFIX else ""
+    return " OR ".join(f'"{t.replace(chr(34), chr(34) * 2)}"{star}' for t in kept)
 
 
 async def _embed(text: str):

@@ -14,8 +14,14 @@ def test_health_reports_vec_state(client):
     assert "metrics" in r and "vec_orphans" in r
 
 
-def test_remember_then_find_by_another_wordform(client):
-    """«сопла» должно находить «сопло»: без префикса FTS5 это промах."""
+def test_remember_then_find_by_another_wordform(client, mod, monkeypatch):
+    """«сопла» находит «сопло» при `FTS_PREFIX=1`.
+
+    По умолчанию префикс выключен (он переворачивает bm25 и теряет попадания,
+    см. docs/research/measurement-traps.md), так что падежи добираются только
+    с флагом — тест фиксирует саму механику, а не дефолт.
+    """
+    monkeypatch.setattr(mod, "FTS_PREFIX", True)
     client.post("/remember", json={"text": "Сопло 0.6 установлено на AD5X", "topic": "print"})
     r = client.get("/recall", params={"q": "сопла"}).json()
     assert r["matched"] is True, r
@@ -40,13 +46,12 @@ def test_empty_query_is_fresh_feed(client):
     assert r["items"]
 
 
-def test_fts_match_builds_prefixes():
-    import contextd
-
-    m = contextd._fts_match("сопла память")
+def test_fts_match_builds_prefixes(mod, monkeypatch):
+    monkeypatch.setattr(mod, "FTS_PREFIX", True)
+    m = mod._fts_match("сопла память")
     assert '"сопл"*' in m
     assert '"памя"*' in m
-    assert contextd._fts_match("") == ""
+    assert mod._fts_match("") == ""
 
 
 def test_forget_removes_vector(client, mod):

@@ -50,6 +50,7 @@ def _reset(con) -> None:
 
 def test_frequent_term_dropped_rare_kept(client, monkeypatch):
     monkeypatch.setattr(contextd, "DF_MAX", 0.10)
+    monkeypatch.setattr(contextd, "FTS_PREFIX", True)  # здесь проверяется df, не форма
     con = contextd._conn()
     try:
         _reset(con)
@@ -63,6 +64,7 @@ def test_frequent_term_dropped_rare_kept(client, monkeypatch):
 
 def test_all_frequent_falls_back_to_raw(client, monkeypatch):
     monkeypatch.setattr(contextd, "DF_MAX", 0.10)
+    monkeypatch.setattr(contextd, "FTS_PREFIX", True)
     con = contextd._conn()
     try:
         _reset(con)
@@ -78,6 +80,7 @@ def test_all_frequent_falls_back_to_raw(client, monkeypatch):
 
 def test_small_base_filter_disabled(client, monkeypatch):
     monkeypatch.setattr(contextd, "DF_MAX", 0.10)
+    monkeypatch.setattr(contextd, "FTS_PREFIX", True)
     con = contextd._conn()
     try:
         _reset(con)
@@ -88,3 +91,22 @@ def test_small_base_filter_disabled(client, monkeypatch):
     assert '"наполнитель"*' in expr and '"порт"*' in expr, (
         "на 20 записях «порт» в 100 % базы, но фильтр обязан молчать до 500 записей"
     )
+
+
+def test_prefix_off_uses_exact_wordforms(client, monkeypatch):
+    """По умолчанию MATCH — точные словоформы: без `*` и без усечённой основы.
+
+    Префиксные формы матчат в разы больше строк и переворачивают bm25: на
+    gold-200 правильный факт уезжал с 4-го места на 8–29-е. Флаг
+    `CONTEXTD_FTS_PREFIX=1` возвращает старое поведение.
+    """
+    monkeypatch.setattr(contextd, "FTS_PREFIX", False)
+    expr = contextd._fts_match("скиле manim-video", None)
+    assert expr == '"скиле" OR "manim" OR "video"', expr
+
+
+def test_prefix_on_keeps_stemming(client, monkeypatch):
+    monkeypatch.setattr(contextd, "FTS_PREFIX", True)
+    expr = contextd._fts_match("скиле manim-video", None)
+    assert '"скиле"*' in expr and '"скил"*' in expr, expr
+    assert '"mani"*' in expr, "длинный токен даёт усечённую основу"
