@@ -335,8 +335,9 @@ POOL_MIN = int(os.environ.get("CONTEXTD_POOL_MIN", "60"))
 DF_MAX = float(os.environ.get("CONTEXTD_DF_MAX", "0.0"))
 DF_MIN = 500  # абсолютный порог: на маленькой базе фильтр не включается
 _DF_TTL = 300.0
-_DF_CACHE: dict[str, tuple[float, int]] = {}
-_DF_TOTAL: list = [0.0, 0]
+_DF_CACHE: dict[tuple[str, str], tuple[float, int]] = {}
+_DF_TOTAL: dict[str, list] = {}
+_DF_CACHE_MAX = 50_000
 
 # Префиксное совпадение в FTS (`"слово"*` + усечённая основа). Добирает падежи
 # и держит MRR выше: на gold-200 с пулом 200 и точных формах 140 попаданий при
@@ -811,43 +812,107 @@ def _shorten(text: str, limit: int) -> str:
     return cut.rstrip(" ,.;:-—") + " …"
 
 
-def _term_df(con: sqlite3.Connection | None, term: str) -> int:
-    """Сколько документов содержит терм. 0 — терма нет в словаре или нет связи.
+def _db_key(con: sqlite3.Connection | None) -> str:
+    """Путь главной базы соединения — ключ кешей df.
+
+    Кеш без ключа делит порог и счётчики между базами: в тестах и в bench два
+    приложения в одном процессе смотрят в разные файлы, и терм, частый в одной
+    базе, выбрасывается в другой (а порог считается от чужого размера).
+    `pragma_database_list` стоит 0,01 мс — дешевле, чем держать это в голове.
+    """
+    if con is None:
+        return ""
+    try:
+        row = con.execute(
+            "SELECT file FROM pragma_database_list WHERE name='main'").fetchone()
+        return (row[0] or "") if row else ""
+    except sqlite3.Error:
+        return ""
+
+
+def _vocab(con: sqlite3.Connection) -> None:
+    con.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.facts_vocab "
+                "USING fts5vocab(main, 'facts_fts', 'row')")
+
+
+def _term_df(con: sqlite3.Connection | None, term: str, stem: str | None = None) -> int:
+    """Сколько документов содержит терм (по группе «слово + основа» — максимум).
 
     Нужен чтобы отбросить слова, которые есть почти везде: префиксный OR по ним
     матчит половину базы и топ тонет в шуме. Источник — fts5vocab, он читает
     словарь индекса, а не документы: 0,2–1 мс на терм.
+
+    Судить только по целому слову нельзя: `locale` встречается в 0,2 % базы и
+    проходит фильтр, а его основа `loca*` — в 72 %. Поэтому df группы — это
+    максимум из df слова и суммы doc по диапазону основы; сумма берётся одним
+    запросом по словарю, а не MATCH'ем (префиксный MATCH здесь втрое дороже и
+    меряет другое — он считает документы, а не вхождения).
     """
     if con is None:
         return 0
+    key = _db_key(con)
     now = time.monotonic()
-    hit = _DF_CACHE.get(term)
+    ck = (key, term)
+    hit = _DF_CACHE.get(ck)
     if hit and now - hit[0] < _DF_TTL:
         return hit[1]
     doc = 0
     try:
-        con.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.facts_vocab "
-                    "USING fts5vocab(main, 'facts_fts', 'row')")
+        _vocab(con)
         row = con.execute("SELECT doc FROM temp.facts_vocab WHERE term=?",
                           (term.lower(),)).fetchone()
         doc = int(row[0]) if row else 0
-    except sqlite3.Error:
-        doc = 0
-    _DF_CACHE[term] = (now, doc)
+        if stem and stem != term:
+            sk = (key, "s:" + stem)
+            sh = _DF_CACHE.get(sk)
+            if sh and now - sh[0] < _DF_TTL:
+                total = sh[1]
+            else:
+                lo = stem.lower()
+                total = int(con.execute(
+                    "SELECT coalesce(sum(doc), 0) FROM temp.facts_vocab "
+                    "WHERE term >= ?1 AND term < ?2", (lo, lo + "\uffff"),
+                ).fetchone()[0] or 0)
+                if len(_DF_CACHE) < _DF_CACHE_MAX:
+                    _DF_CACHE[sk] = (now, total)
+            doc = max(doc, total)
+    except sqlite3.Error as exc:
+        # Не кешируем неудачу: иначе «словарь не скомпилирован» тихо выключает
+        # фильтр на пять минут и снаружи неотличим от «фильтр не нужен».
+        _bump("df_fail")
+        print(f"contextd: df недоступен ({type(exc).__name__}: {exc})", flush=True)
+        return 0
+    if len(_DF_CACHE) >= _DF_CACHE_MAX:
+        _DF_CACHE.clear()
+    _DF_CACHE[ck] = (now, doc)
     return doc
 
 
 def _fts_total(con: sqlite3.Connection | None) -> int:
+    """Размер индекса в документах. Читается из docsize, а не из facts_fts.
+
+    `count(*) FROM facts_fts` — это обход всего индекса, 326–481 мс на 110k:
+    раз в пять минут (TTL) ровно один запрос платил полсекунды и на столько же
+    вставал весь event loop, потому что recall синхронный внутри async.
+    `facts_fts_docsize` — строка на документ, 94 мс; `facts` — 5 мс.
+    """
     if con is None:
         return 0
+    key = _db_key(con)
     now = time.monotonic()
-    if now - _DF_TOTAL[0] < _DF_TTL and _DF_TOTAL[1]:
-        return _DF_TOTAL[1]
-    try:
-        n = int(con.execute("SELECT count(*) FROM facts_fts").fetchone()[0])
-    except sqlite3.Error:
-        n = 0
-    _DF_TOTAL[0], _DF_TOTAL[1] = now, n
+    hit = _DF_TOTAL.get(key)
+    if hit and now - hit[0] < _DF_TTL and hit[1]:
+        return hit[1]
+    n = 0
+    for sql in ("SELECT count(*) FROM facts_fts_docsize",
+                "SELECT count(*) FROM facts"):
+        try:
+            n = int(con.execute(sql).fetchone()[0])
+            break
+        except sqlite3.Error:
+            continue
+    if n:
+        _DF_TOTAL[key] = [now, n]
     return n
 
 
@@ -865,17 +930,25 @@ def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
 
     Термы, которые есть больше чем в DF_MAX доле базы, выбрасываются: «на»,
     «какой», «про» матчат десятки тысяч записей, и по bm25 в топ пролезают
-    документы, где нужного слова нет вовсе. Замер на gold-200 (docs/research/
-    pool-and-channels.md): фильтр df ≤ 10 % дал 124 попадания против 114, MRR
-    0.377 против 0.338; на gold-human 40/40 без изменений. Если после фильтра
-    не осталось ни одного терма — возвращаем исходный список: пустой MATCH
-    означает не «ничего не нашлось», а «поиск не выполнялся».
+    документы, где нужного слова нет вовсе. Сырая проба на bm25 обещала +10
+    попаданий, в полном пайплайне этого нет (127 → 125 на лексическом канале,
+    106 → 99 на дефолтных весах), зато MRR 0.293 → 0.317 и медиана 2308 → 1102 мс
+    — замер в docs/research/pool-and-channels.md. Если после фильтра не осталось
+    ни одного терма — возвращаем исходный список: пустой MATCH означает не
+    «ничего не нашлось», а «поиск не выполнялся».
     """
-    # Слово и его усечённая основа — одна группа: df считается по целому слову,
-    # и если оно шумное, основа уходит вместе с ним. Иначе «наполнител» (основы
-    # нет в словаре, df=0) проходил бы фильтр и матчил те же 1200 записей.
+    # Слово и его усечённая основа — одна группа. Судим по максимуму из двух
+    # частот: `locale` есть в 0,2 % базы, а основа `loca*` — в 72 %, и
+    # префиксный MATCH по основе матчит всё. Обратный случай тоже ловим: если
+    # слова нет в словаре вовсе, основа всё равно проверяется сама.
     groups: list[tuple[str, list[str]]] = []
-    for t in _WORD.findall(q)[:12]:
+    for raw in _WORD.findall(q)[:12]:
+        # `_WORD` тащит точку в токен («local.», «2026.»). В словаре FTS такого
+        # терма нет → df=0 → фильтр молчит, и шумное слово возвращается через
+        # префикс. Точка по краям — пунктуация, а не часть слова.
+        t = raw.strip(".")
+        if not t:
+            continue
         forms = [t]
         if FTS_PREFIX:
             if len(t) >= 6:
@@ -891,7 +964,8 @@ def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
             # df=20 — это уже 20 %, но выкидывать его нельзя, там весь корпус
             # мал. Фильтр включается, когда база достаточно большая.
             limit = max(DF_MAX * total, DF_MIN)
-            kept_groups = [(b, f) for b, f in groups if _term_df(con, b) <= limit]
+            kept_groups = [(b, f) for b, f in groups
+                           if _term_df(con, b, f[1] if len(f) > 1 else None) <= limit]
             if not kept_groups:
                 kept_groups = groups
     kept = [form for _base, forms in kept_groups for form in forms]

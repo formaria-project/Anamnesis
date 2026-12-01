@@ -81,7 +81,9 @@ json.dump(out, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 hi = [c["cov1"] for c in out if c["rank"]]
 lo = [c["cov1"] for c in out if not c["rank"]]
 import statistics
-print(f"{len(out)} кейсов; покрытие топ-1: найдено медиана {statistics.median(hi):.2f}, промах {statistics.median(lo):.2f}")
+med_hi = f"{statistics.median(hi):.2f}" if hi else "—"
+med_lo = f"{statistics.median(lo):.2f}" if lo else "—"
+print(f"{len(out)} кейсов; покрытие топ-1: найдено медиана {med_hi}, промах {med_lo}")
 for th in (0.4, 0.5, 0.6, 0.7, 0.8):
     keep = sum(1 for c in out if c["cov1"] >= th)
     print(f"  ≥{th}: канал «уверен» в {keep}/{len(out)}")
