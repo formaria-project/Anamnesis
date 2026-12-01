@@ -303,6 +303,80 @@ def test_temporal_w_is_clamped(mod):
     assert 0.0 <= mod.TEMPORAL_W <= 0.08
 
 
+def test_temporal_w_query_is_rejected_above_max(client):
+    """Кламп действует и на query: 0.5 — это ошибка запроса, а не тихая правка."""
+    bad = client.get("/recall", params={"q": "x", "temporal_w": 0.5})
+    assert bad.status_code == 422, bad.status_code
+    ok = client.get("/recall", params={"q": "x", "temporal_w": 0.08})
+    assert ok.status_code == 200
+    assert ok.json()["temporal_w"] == 0.08
+
+
+def test_tokens_est_never_exceeds_tight_budget(mod, client):
+    """§5.5: на связанном бюджете сумма выдач не перелезает через budget.
+
+    Проверять на 800 бессмысленно — там запас. 200 — минимальный кэп L0,
+    на котором квоты уже режут, а не округляют.
+    """
+    for i in range(20):
+        client.post("/remember", json={
+            "text": f"длинный факт номер {i} " + "слово " * 140,
+            "topic": f"tight{i % 5}", "kind": "fact", "embed": False})
+    got = client.get("/recall", params={"q": "", "limit": 20, "budget": 200, "layers": "true",
+                                        "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
+    total = sum(v["used"] for v in got["layers"].values())
+    assert got["tokens_est"] <= 200, got["tokens_est"]
+    assert total <= 200, total
+    assert got["tokens_est"] == total, (got["tokens_est"], total)
+    for layer, info in got["layers"].items():
+        assert info["used"] <= info["cap"], (layer, info)
+
+
+def test_l3_quota_caps_records_and_tokens(mod, client):
+    """L3 держит одну запись и 60 токенов, даже если протухших три."""
+    for i in range(3):
+        client.post("/remember", json={
+            "text": f"протухший факт {i} " + "тлен " * 60,
+            "topic": f"rot{i}", "kind": "fact", "embed": False})
+    con = mod._conn()
+    con.execute("UPDATE facts SET expires_at='2020-01-01T00:00:00' WHERE topic LIKE 'rot%'")
+    con.commit()
+    con.close()
+    got = client.get("/recall", params={"q": "", "limit": 20, "budget": 800, "layers": "true",
+                                        "include_expired": "true", "fts_w": 1,
+                                        "vec_w": 0, "ent_w": 0}).json()
+    l3 = got["layers"]["L3"]
+    assert l3["n"] <= mod.LAYER_MAX_N["L3"], l3
+    assert l3["used"] <= l3["cap"], l3
+    assert sum(1 for i in got["items"] if i["layer"] == "L3") <= mod.LAYER_MAX_N["L3"]
+
+
+def test_l2_crops_text(mod, client):
+    """Архив режется до 180 символов: хвост старой записи — не то, за чем пришли."""
+    long_text = "архивная запись про калибровку " + "подробность " * 40
+    client.post("/remember", json={"text": long_text, "topic": "arch", "kind": "fact",
+                                   "embed": False})
+    con = mod._conn()
+    con.execute("UPDATE facts SET valid_from='2020-01-01T00:00:00', "
+                "created_at='2020-01-01T00:00:00' WHERE topic='arch'")
+    con.commit()
+    con.close()
+    got = client.get("/recall", params={"q": "", "limit": 5, "budget": 800, "layers": "true",
+                                        "max_chars": 800, "fts_w": 1, "vec_w": 0,
+                                        "ent_w": 0}).json()
+    item = [i for i in got["items"] if i["layer"] == "L2"][0]
+    assert item["cropped"] is True
+    assert len(item["text"]) <= mod.LAYER_CHARS["L2"], len(item["text"])
+
+
+def test_layers_false_has_no_quotas(client):
+    """layers=false — поиск: кэп каждого слоя равен всему бюджету, квот нет."""
+    got = client.get("/recall", params={"q": "x", "limit": 5, "budget": 400,
+                                        "layers": "false"}).json()
+    assert got["layer_mode"] == "search"
+    assert {v["cap"] for v in got["layers"].values()} == {400}, got["layers"]
+
+
 def test_overflow_is_exact_and_keeps_total(mod, client):
     """Переток = неиспользованный кэп предыдущего слоя, ни токеном больше."""
     client.post("/remember", json={"text": "правило держать сопло чистым перед каждым заданием печати",
