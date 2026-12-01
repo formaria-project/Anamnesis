@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import statistics
 import sys
 import time
@@ -55,13 +56,41 @@ def recall(base: str, token: str, q: str, extra: dict) -> tuple[dict, float]:
     return body, (time.perf_counter() - t0) * 1000
 
 
-def rank_of(body: dict, needle: str) -> int:
-    """Позиция первой записи, где встречается игла (1-based), иначе 0."""
-    for i, it in enumerate(body.get("items") or [], 1):
-        hay = (it.get("text", "") + " " + it.get("topic", "")).lower()
-        if needle.lower() in hay:
-            return i
-    return 0
+def _norm(s: str) -> str:
+    """Слова через один пробел в нижнем регистре — для сравнения формулировок."""
+    return " ".join(re.findall(r"\w+", (s or "").lower()))
+
+
+def is_mirror(item: dict, q: str) -> bool:
+    """Запись, содержащая запрос дословно, — зеркало, а не знание.
+
+    В базе, где набор создавали, лежат следы хода с той же формулировкой вопроса
+    («Option: drop "какой порт отдаёт…"»). Для bm25 это идеальное совпадение, и
+    зеркало вытесняет настоящий факт. См. docs/research/measurement-traps.md.
+    """
+    qn = _norm(q)
+    if not qn:
+        return False
+    return qn in _norm(item.get("text", "") + " " + item.get("topic", ""))
+
+
+def rank_of(body: dict, needle: str, q: str = "") -> tuple[int, int, int]:
+    """Позиция иглы: (как есть, без зеркал, сколько зеркал вытеснено)."""
+    nq = needle.lower()
+    items = body.get("items") or []
+    rank = 0
+    for i, it in enumerate(items, 1):
+        if nq in (it.get("text", "") + " " + it.get("topic", "")).lower():
+            rank = i
+            break
+    clean = [it for it in items if not is_mirror(it, q)]
+    rank_ex = 0
+    for i, it in enumerate(clean, 1):
+        if nq in (it.get("text", "") + " " + it.get("topic", "")).lower():
+            rank_ex = i
+            break
+    # игла сама может попасть в запись-зеркало: тогда «без зеркал» — не находка
+    return rank, rank_ex, len(items) - len(clean)
 
 
 def run(base: str, token: str, gold: list[dict], extra: dict, warm: bool = True,
@@ -75,14 +104,21 @@ def run(base: str, token: str, gold: list[dict], extra: dict, warm: bool = True,
     for case in gold:
         body, ms = recall(base, token, case["q"], {"limit": limit, "budget": budget, **extra})
         lat.append(ms)
+        rank, rank_ex, mirrors = rank_of(body, case["needle"], case["q"])
         rows.append({"q": case["q"], "needle": case["needle"], "ms": round(ms),
-                     "rank": rank_of(body, case["needle"]),
+                     "rank": rank, "rank_ex": rank_ex, "mirrors": mirrors,
                      "top": (body.get("items") or [{}])[0].get("text", "")[:60],
                      "cands": (body.get("dropped") or {}).get("cands")})
     ranks = [r["rank"] for r in rows]
     hits = sum(1 for r in ranks if r)
     mrr = sum(1 / r for r in ranks if r) / len(ranks) if ranks else 0.0
+    # то же без записей, где запрос стоит дословно: мерим знание, а не зеркало
+    ranks_ex = [r["rank_ex"] for r in rows]
+    hits_ex = sum(1 for r in ranks_ex if r)
+    mrr_ex = sum(1 / r for r in ranks_ex if r) / len(ranks_ex) if ranks_ex else 0.0
     return {"rows": rows, "hits": hits, "n": len(rows), "mrr": round(mrr, 3),
+            "hits_ex": hits_ex, "mrr_ex": round(mrr_ex, 3),
+            "mirror_cases": sum(1 for r in rows if r["mirrors"]),
             "med": round(statistics.median(lat)), "p90": round(_p90(lat))}
 
 
@@ -144,21 +180,28 @@ def main() -> int:
         except ValueError:
             forced[k.strip()] = v   # не только веса: layers=true, include_expired=true
     configs = CONFIGS if args.compare else [("default", forced)]
-    print(f"{'config':<10} {'hits':>6} {'MRR':>6} {'med,ms':>7} {'p90,ms':>7}")
+    print(f"{'config':<10} {'hits':>6} {'MRR':>6} {'hits*':>6} {'MRR*':>6} "
+          f"{'зерк':>5} {'med,ms':>7} {'p90,ms':>7}")
     for name, extra in configs:
         res = run(base, token, gold, extra, budget=args.budget, limit=args.limit)
         if "error" in res:
             print(f"{name:<10} ошибка: {res['error']}")
             continue
         out["runs"][name] = res
-        print(f"{name:<10} {res['hits']}/{res['n']:<4} {res['mrr']:>6} {res['med']:>7} {res['p90']:>7}")
+        print(f"{name:<10} {res['hits']:>3}/{res['n']:<3} {res['mrr']:>6} "
+              f"{res['hits_ex']:>3}/{res['n']:<3} {res['mrr_ex']:>6} "
+              f"{res['mirror_cases']:>5} {res['med']:>7} {res['p90']:>7}")
+    print("hits*/MRR* — без записей, содержащих запрос дословно; "
+          "«зерк» — сколько кейсов такие записи задели")
 
     for name, res in out["runs"].items():
         if not args.compare:
             print(f"\n[{name}] построчно (rank — позиция иглы, 0 = не нашлось):")
             for r in res["rows"]:
                 mark = "ok " if r["rank"] else "MISS"
-                print(f"  {mark} rank={r['rank']} {r['ms']:>5}ms cands={r['cands']!s:<3} "
+                extra_bit = f" зерк={r['mirrors']}" if r["mirrors"] else ""
+                print(f"  {mark} rank={r['rank']}/{r['rank_ex']} {r['ms']:>5}ms "
+                      f"cands={r['cands']!s:<3}{extra_bit} "
                       f"{r['q'][:34]:<34} → {r['needle']}")
 
     for q in args.noise:

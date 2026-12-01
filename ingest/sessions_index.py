@@ -321,8 +321,13 @@ def run(dry: bool, force: bool, limit: int | None, since: str | None) -> int:
     frozen = frozen_sessions(c)
     for sid in frozen:
         rec = state["sessions"].setdefault(sid, {"chat": 0, "trace": 0})
-        if rec.get("chat"):
-            rec["chat"] = 0  # старый индекс замерзал на гигантском сообщении — перечесть
+        # Сброс — однократный. Раньше водяной знак обнулялся на каждом проходе,
+        # и залипшая сессия с гигантским сообщением переиндексировалась целиком
+        # каждые 5 минут: 1,29 млн строк очереди (93 % всего журнала) из одного
+        # источника. Один пересчёт после починки — да, вечный цикл — нет.
+        if rec.get("chat") and not rec.get("froz_fix"):
+            rec["chat"] = 0
+            rec["froz_fix"] = 1
 
     rows = c.execute(
         """select s.id, coalesce(s.title, s.display_name, ''),

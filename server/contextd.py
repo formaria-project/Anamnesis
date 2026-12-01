@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import struct
+import time
 import threading
 import unicodedata
 from contextlib import asynccontextmanager
@@ -323,13 +324,19 @@ TEMPORAL_TAU_BY_KIND = {
 }
 TEMPORAL_TAU_DEFAULT = 90
 
-# Пул кандидатов. При limit=8 старый множитель давал 24 строки FTS и 16
-# вектора — recall@10 упирался в размер пула, а не в качество матча. Нижняя
-# граница 200 стоит на замере: дешёвый SQL, а RRF всё равно сожмёт лишнее.
 # Пул кандидатов на канал. 200 задумывалось ради recall@10, но замер на gold-200
 # (docs/research/pool-and-channels.md) показал: 15/60/200 дают 144/138/139 попаданий
 # — это шум, — а p90 растёт с 4010 до 4686 мс. Поэтому 60: время лучше, полнота та же.
 POOL_MIN = int(os.environ.get("CONTEXTD_POOL_MIN", "60"))
+
+# Отсев частых термов в FTS-запросе: доля базы, выше которой слово считается
+# шумом и в MATCH не попадает. 0 — выключить фильтр. Обоснование и замеры —
+# в docstring `_fts_match`.
+DF_MAX = float(os.environ.get("CONTEXTD_DF_MAX", "0.0"))
+DF_MIN = 500  # абсолютный порог: на маленькой базе фильтр не включается
+_DF_TTL = 300.0
+_DF_CACHE: dict[str, tuple[float, int]] = {}
+_DF_TOTAL: list = [0.0, 0]
 
 # --- слои выдачи L0–L3 ---
 # Кэп слоя ограничивает токены, а не записи: тема чата не должна вытеснять
@@ -710,6 +717,21 @@ def _migrate(con: sqlite3.Connection) -> None:
     if orphan:
         con.execute("DELETE FROM fact_keys WHERE fact_id NOT IN (SELECT id FROM facts)")
         print(f"contextd: миграция — убрано {orphan} ключей от удалённых фактов", flush=True)
+    # Очередь была журналом: обработанные строки лежали вечно. На боевой базе это
+    # 1,39 млн строк и 927 МБ — больше, чем сами факты. Держим только хвост для
+    # диагностики: всё, что завершилось больше суток назад, не нужно никому.
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
+    stale = con.execute(
+        "SELECT count(*) FROM ingest_queue WHERE state IN ('done','error') "
+        "AND coalesce(finished_at, created_at) < ?", (cutoff,)
+    ).fetchone()[0]
+    if stale:
+        con.execute(
+            "DELETE FROM ingest_queue WHERE state IN ('done','error') "
+            "AND coalesce(finished_at, created_at) < ?", (cutoff,)
+        )
+        con.commit()
+        print(f"contextd: миграция — убрано {stale} старых строк очереди", flush=True)
     try:
         orphan_ent = con.execute(
             "SELECT count(*) FROM fact_entity WHERE fact_id NOT IN (SELECT id FROM facts)"
@@ -775,22 +797,85 @@ def _shorten(text: str, limit: int) -> str:
     return cut.rstrip(" ,.;:-—") + " …"
 
 
-def _fts_match(q: str) -> str:
+def _term_df(con: sqlite3.Connection | None, term: str) -> int:
+    """Сколько документов содержит терм. 0 — терма нет в словаре или нет связи.
+
+    Нужен чтобы отбросить слова, которые есть почти везде: префиксный OR по ним
+    матчит половину базы и топ тонет в шуме. Источник — fts5vocab, он читает
+    словарь индекса, а не документы: 0,2–1 мс на терм.
+    """
+    if con is None:
+        return 0
+    now = time.monotonic()
+    hit = _DF_CACHE.get(term)
+    if hit and now - hit[0] < _DF_TTL:
+        return hit[1]
+    doc = 0
+    try:
+        con.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.facts_vocab "
+                    "USING fts5vocab(main, 'facts_fts', 'row')")
+        row = con.execute("SELECT doc FROM temp.facts_vocab WHERE term=?",
+                          (term.lower(),)).fetchone()
+        doc = int(row[0]) if row else 0
+    except sqlite3.Error:
+        doc = 0
+    _DF_CACHE[term] = (now, doc)
+    return doc
+
+
+def _fts_total(con: sqlite3.Connection | None) -> int:
+    if con is None:
+        return 0
+    now = time.monotonic()
+    if now - _DF_TOTAL[0] < _DF_TTL and _DF_TOTAL[1]:
+        return _DF_TOTAL[1]
+    try:
+        n = int(con.execute("SELECT count(*) FROM facts_fts").fetchone()[0])
+    except sqlite3.Error:
+        n = 0
+    _DF_TOTAL[0], _DF_TOTAL[1] = now, n
+    return n
+
+
+def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
     """OR по словам с префиксным совпадением.
 
     Без `*` FTS5 различает словоформы: «сопла» не находило «сопло», и промах
     выглядел как «в памяти ничего нет». Для каждого токена берём сам токен и
     усечённую основу — обе с префиксом, FTS5 добирает падежи и окончания.
+
+    Термы, которые есть больше чем в DF_MAX доле базы, выбрасываются: «на»,
+    «какой», «про» матчат десятки тысяч записей, и по bm25 в топ пролезают
+    документы, где нужного слова нет вовсе. Замер на gold-200 (docs/research/
+    pool-and-channels.md): фильтр df ≤ 10 % дал 124 попадания против 114, MRR
+    0.377 против 0.338; на gold-human 40/40 без изменений. Если после фильтра
+    не осталось ни одного терма — возвращаем исходный список: пустой MATCH
+    означает не «ничего не нашлось», а «поиск не выполнялся».
     """
-    terms: list[str] = []
+    # Слово и его усечённая основа — одна группа: df считается по целому слову,
+    # и если оно шумное, основа уходит вместе с ним. Иначе «наполнител» (основы
+    # нет в словаре, df=0) проходил бы фильтр и матчил те же 1200 записей.
+    groups: list[tuple[str, list[str]]] = []
     for t in _WORD.findall(q)[:12]:
-        esc = t.replace('"', '""')
-        terms.append(f'"{esc}"*')
+        forms = [t]
         if len(t) >= 6:
-            terms.append(f'"{t[:-2].replace(chr(34), chr(34) * 2)}"*')
+            forms.append(t[:-2])
         elif len(t) == 5:
-            terms.append(f'"{t[:-1].replace(chr(34), chr(34) * 2)}"*')
-    return " OR ".join(terms)
+            forms.append(t[:-1])
+        groups.append((t, forms))
+    kept_groups = groups
+    if con is not None and DF_MAX > 0:
+        total = _fts_total(con)
+        if total:
+            # Порог по доле и по абсолюту: на базе в сотню записей слово с
+            # df=20 — это уже 20 %, но выкидывать его нельзя, там весь корпус
+            # мал. Фильтр включается, когда база достаточно большая.
+            limit = max(DF_MAX * total, DF_MIN)
+            kept_groups = [(b, f) for b, f in groups if _term_df(con, b) <= limit]
+            if not kept_groups:
+                kept_groups = groups
+    kept = [form for _base, forms in kept_groups for form in forms]
+    return " OR ".join(f'"{t.replace(chr(34), chr(34) * 2)}"*' for t in kept)
 
 
 async def _embed(text: str):
@@ -1354,8 +1439,14 @@ def _queue_mark(qid: int, state: str, err: str = "") -> None:
     con = _conn()
     try:
         with _lock:
-            con.execute("UPDATE ingest_queue SET state=?, err=?, finished_at=? WHERE id=?",
-                        (state, err, _now(), qid))
+            if state == "done":
+                # Успешно разобранная строка больше не нужна: факт уже в facts,
+                # а копия payload в очереди только раздувает базу (на боевой —
+                # 927 МБ журнала против 61 МБ текста самих фактов).
+                con.execute("DELETE FROM ingest_queue WHERE id=?", (qid,))
+            else:
+                con.execute("UPDATE ingest_queue SET state=?, err=?, finished_at=? WHERE id=?",
+                            (state, err, _now(), qid))
             con.commit()
     except Exception as exc:
         print(f"contextd: queue mark failed ({exc})", flush=True)
@@ -1628,7 +1719,7 @@ async def _recall_run(
     ent_map: dict[int, float] = {}
     con = _conn()
     try:
-        match = _fts_match(q)
+        match = _fts_match(q, con)
         if match:
             cur = con.execute(
                 "SELECT f.*, bm25(facts_fts) AS score FROM facts_fts "
