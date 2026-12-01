@@ -96,7 +96,11 @@ def rank_of(body: dict, needle: str, q: str = "") -> tuple[int, int, int]:
 
 
 def run(base: str, token: str, gold: list[dict], extra: dict, warm: bool = True,
-        budget: int = 400, limit: int = 5) -> dict:
+        budget: int = 400, limit: int = 5, k: int = 5) -> dict:
+    """k — по какой позиции считать попадание. Раньше hits значило «нашлось
+    где угодно в выдаче», поэтому прогон с limit=8 давал 170 против 140 при
+    limit=5 и выглядел улучшением, ничего не измеряя."""
+    kk = min(k, limit)
     if warm:  # первый вызов всегда медленный: прогрев модели эмбеддингов
         try:
             recall(base, token, "прогрев", {"limit": 1, "budget": 100})
@@ -112,13 +116,13 @@ def run(base: str, token: str, gold: list[dict], extra: dict, warm: bool = True,
                      "top": (body.get("items") or [{}])[0].get("text", "")[:60],
                      "cands": (body.get("dropped") or {}).get("cands")})
     ranks = [r["rank"] for r in rows]
-    hits = sum(1 for r in ranks if r)
+    hits = sum(1 for r in ranks if 0 < r <= kk)
     mrr = sum(1 / r for r in ranks if r) / len(ranks) if ranks else 0.0
     # то же без записей, где запрос стоит дословно: мерим знание, а не зеркало
     ranks_ex = [r["rank_ex"] for r in rows]
-    hits_ex = sum(1 for r in ranks_ex if r)
+    hits_ex = sum(1 for r in ranks_ex if 0 < r <= kk)
     mrr_ex = sum(1 / r for r in ranks_ex if r) / len(ranks_ex) if ranks_ex else 0.0
-    return {"rows": rows, "hits": hits, "n": len(rows), "mrr": round(mrr, 3),
+    return {"rows": rows, "hits": hits, "n": len(rows), "mrr": round(mrr, 3), "k": kk,
             "hits_ex": hits_ex, "mrr_ex": round(mrr_ex, 3),
             "mirror_cases": sum(1 for r in rows if r["mirrors"]),
             "med": round(statistics.median(lat)), "p90": round(_p90(lat))}
@@ -153,6 +157,9 @@ def main() -> int:
     ap.add_argument("--budget", type=int, default=400,
                     help="бюджет ответа: 400 — регресс-контроль, 800 — целевой")
     ap.add_argument("--limit", type=int, default=5, help="сколько записей просить")
+    ap.add_argument("--k", type=int, default=5,
+                    help="по какой позиции считать попадание (hits@k); "
+                         "независимо от --limit, чтобы прогоны были сравнимы")
     ap.add_argument("--weights", default="", metavar="k=v,...",
                     help="переопределить веса каналов: fts_w=1,vec_w=0,ent_w=0,temporal_w=0")
     args = ap.parse_args()
@@ -182,10 +189,12 @@ def main() -> int:
         except ValueError:
             forced[k.strip()] = v   # не только веса: layers=true, include_expired=true
     configs = CONFIGS if args.compare else [("default", forced)]
+    print(f"hits@{args.k}, limit={args.limit}")
     print(f"{'config':<10} {'hits':>6} {'MRR':>6} {'hits*':>6} {'MRR*':>6} "
           f"{'зерк':>5} {'med,ms':>7} {'p90,ms':>7}")
     for name, extra in configs:
-        res = run(base, token, gold, extra, budget=args.budget, limit=args.limit)
+        res = run(base, token, gold, extra, budget=args.budget, limit=args.limit,
+                  k=args.k)
         if "error" in res:
             print(f"{name:<10} ошибка: {res['error']}")
             continue
