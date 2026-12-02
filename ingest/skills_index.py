@@ -8,7 +8,8 @@
 
     python skills_index.py            # инкрементально
     python skills_index.py --dry      # показать, что будет залито
-    python skills_index.py --force    # переиндексировать всё
+    python skills_index.py --refresh  # дозалить изменённое, не теряя id и hits
+    python skills_index.py --force    # переиндексировать всё (удаляет старое)
     python skills_index.py --limit 50 # первые N файлов
 """
 from __future__ import annotations
@@ -28,7 +29,11 @@ ROOTS = [
     os.path.join(HERMES, "skills"),
     os.path.join(HOME, ".config", "opencode", "skills"),
 ]
-STATE = os.path.join(HERMES, "agent-hooks", "skills_index.state.json")
+# Оба пути переопределяемы: без этого нельзя ни прогнать индексатор против
+# тестового инстанса (он не должен писать в боевой state и стирать его ids),
+# ни запустить два индексатора на разные базы.
+STATE = os.environ.get("CONTEXTD_SKILLS_STATE") or os.path.join(
+    HERMES, "agent-hooks", "skills_index.state.json")
 ENV_FILE = os.path.join(HOME, ".hermes_srv_ai.env")
 
 CTXD = os.environ.get("CONTEXTD_URL", "http://127.0.0.1:8090")
@@ -57,7 +62,7 @@ def load_env() -> dict[str, str]:
     return env
 
 
-TOKEN = load_env().get("CTXD_TOKEN", "")
+TOKEN = os.environ.get("CTXD_TOKEN") or load_env().get("CTXD_TOKEN", "")
 
 
 def api(path: str, payload=None, method: str = "POST", timeout: float = 120.0):
@@ -247,10 +252,26 @@ def push_items(items: list[dict], depth: int = 0) -> tuple[list[int], int, int]:
         return [], 0, 1
 
 
+def stale_ids(old_ids: list[int], new_ids: list[int]) -> list[int]:
+    """Чанки, которые были в файле и пропали. Порядок — как в файле (старый).
+
+    Сравнение по id, а не по тексту: перезалитый чанк с тем же текстом вернёт
+    тот же id (sha-дубль), а изменённый — новый, поэтому «нет в new» означает
+    «этого чанка в файле больше нет», и только их надо забывать.
+    """
+    keep = set(new_ids)
+    return [int(x) for x in old_ids if int(x) not in keep]
+
+
 def main() -> int:
     args = set(sys.argv[1:])
     dry = "--dry" in args
     force = "--force" in args
+    # --refresh: дозалить, ничего не удаляя заранее. Совпавшие по sha чанки
+    # получают провенанс через дозаполнение и сохраняют свой id, hits и pinned;
+    # уходят только те, которых в файле больше нет. --force сначала удаляет
+    # старые чанки, поэтому историю обращений он теряет — это не то же самое.
+    refresh = "--refresh" in args
     limit = None
     for a in args:
         if a.startswith("--limit"):
@@ -298,11 +319,12 @@ def main() -> int:
             print("skip", path, exc)
             continue
         old_ids = (state.get(path) or {}).get("ids") or []
-        for fid in old_ids:
-            try:
-                api(f"/forget?id={fid}", method="DELETE", timeout=30)
-            except (urllib.error.URLError, urllib.error.HTTPError, ValueError):
-                pass
+        if not refresh:
+            for fid in old_ids:
+                try:
+                    api(f"/forget?id={fid}", method="DELETE", timeout=30)
+                except (urllib.error.URLError, urllib.error.HTTPError, ValueError):
+                    pass
         new_ids: list[int] = []
         topic = f"skill/{skill}"
         ok = True
@@ -325,6 +347,12 @@ def main() -> int:
         if not ok:
             print(f"  ! {path}: часть чанков не залилась, повтор в следующий прогон")
             continue
+        if refresh:
+            for fid in stale_ids(old_ids, new_ids):
+                try:
+                    api(f"/forget?id={fid}", method="DELETE", timeout=30)
+                except (urllib.error.URLError, urllib.error.HTTPError, ValueError):
+                    pass
         state[path] = {"hash": digest, "ids": new_ids, "chunks": len(chunks),
                        "skill": skill, "rel": rel}
 
