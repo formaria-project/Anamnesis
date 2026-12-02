@@ -112,6 +112,7 @@ def run(base: str, token: str, gold: list[dict], extra: dict, warm: bool = True,
         lat.append(ms)
         rank, rank_ex, mirrors = rank_of(body, case["needle"], case["q"])
         rows.append({"q": case["q"], "needle": case["needle"], "ms": round(ms),
+                     "items": len(body.get("items") or []),
                      "rank": rank, "rank_ex": rank_ex, "mirrors": mirrors,
                      "top": (body.get("items") or [{}])[0].get("text", "")[:60],
                      "cands": (body.get("dropped") or {}).get("cands")})
@@ -122,7 +123,11 @@ def run(base: str, token: str, gold: list[dict], extra: dict, warm: bool = True,
     ranks_ex = [r["rank_ex"] for r in rows]
     hits_ex = sum(1 for r in ranks_ex if 0 < r <= kk)
     mrr_ex = sum(1 / r for r in ranks_ex if r) / len(ranks_ex) if ranks_ex else 0.0
+    # Полнота выдачи: если бюджет её режет, hits@5 меряет не ранжирование, а
+    # сколько записей вообще доехало. При budget=400 это было 4 вместо 5.
+    full = sum(1 for r in rows if r["items"] >= min(limit, 5))
     return {"rows": rows, "hits": hits, "n": len(rows), "mrr": round(mrr, 3), "k": kk,
+            "full": full,
             "hits_ex": hits_ex, "mrr_ex": round(mrr_ex, 3),
             "mirror_cases": sum(1 for r in rows if r["mirrors"]),
             "med": round(statistics.median(lat)), "p90": round(_p90(lat))}
@@ -191,7 +196,7 @@ def main() -> int:
     configs = CONFIGS if args.compare else [("default", forced)]
     print(f"hits@{args.k}, limit={args.limit}")
     print(f"{'config':<10} {'hits':>6} {'MRR':>6} {'hits*':>6} {'MRR*':>6} "
-          f"{'зерк':>5} {'med,ms':>7} {'p90,ms':>7}")
+          f"{'зерк':>5} {'полн':>5} {'med,ms':>7} {'p90,ms':>7}")
     for name, extra in configs:
         res = run(base, token, gold, extra, budget=args.budget, limit=args.limit,
                   k=args.k)
@@ -201,9 +206,11 @@ def main() -> int:
         out["runs"][name] = res
         print(f"{name:<10} {res['hits']:>3}/{res['n']:<3} {res['mrr']:>6} "
               f"{res['hits_ex']:>3}/{res['n']:<3} {res['mrr_ex']:>6} "
-              f"{res['mirror_cases']:>5} {res['med']:>7} {res['p90']:>7}")
+              f"{res['mirror_cases']:>5} {res['full']:>3}/{res['n']:<3} "
+              f"{res['med']:>7} {res['p90']:>7}")
     print("hits*/MRR* — без записей, содержащих запрос дословно; "
-          "«зерк» — сколько кейсов такие записи задели")
+          "«зерк» — сколько кейсов такие записи задели; "
+          "«полн» — сколько выдач доехало целиком (бюджет их не резал)")
 
     for name, res in out["runs"].items():
         if not args.compare:
