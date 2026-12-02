@@ -233,6 +233,13 @@ TTL_DAYS_BY_KIND = {
     "architecture": int(os.environ.get("CONTEXTD_TTL_ARCHITECTURE", "365")),
     "bugfix": int(os.environ.get("CONTEXTD_TTL_BUGFIX", "365")),
     "policy": int(os.environ.get("CONTEXTD_TTL_POLICY", "365")),
+    # Следовые классы. Это не знания, а шум хода: «прогнал тест, упало»,
+    # «вызвал тул». Замер состава памяти: 73,7 % базы — ровно они, у всех
+    # hits=0 и из выдачи они исключены. Держать их дольше недели незачем, но
+    # и стирать сразу нельзя: по свежим следам разбирают, что было.
+    "reasoning": int(os.environ.get("CONTEXTD_TTL_REASONING", "7")),
+    "tool": int(os.environ.get("CONTEXTD_TTL_TOOL", "7")),
+    "code": int(os.environ.get("CONTEXTD_TTL_CODE", "7")),
 }
 # Когда показать факт человеку на ревью. Всегда меньше TTL: просроченный
 # review — это «посмотри, ещё верно?», а не «удаляю».
@@ -2598,94 +2605,143 @@ async def context(
     return {"context": "\n".join(lines), "tokens_est": used, "budget": budget}
 
 
-def _purge_facts(ids: list[int]) -> int:
-    """Снести записи и их следы в индексах. Возвращает число удалённых строк.
-
-    Тот же путь, что у `/forget`: сначала сами факты, потом `fact_vec`,
-    `fact_keys`, `fact_entity` (каждая таблица отдельно и в `try` — какая-то
-    из них могла не создаться), в конце qdrant. Порядок важен: пока факт есть,
-    поиск может его вернуть, а после удаления вектора без факта — уже нет.
-    """
-    if not ids:
-        return 0
-    con = _conn()
-    try:
-        with _lock:
-            marks = ",".join("?" * len(ids))
-            deleted = con.execute(f"DELETE FROM facts WHERE id IN ({marks})", ids).rowcount
-            con.commit()
-            for fid in ids:
-                for tbl in ("fact_vec", "fact_keys", "fact_entity"):
-                    try:
-                        con.execute(f"DELETE FROM {tbl} WHERE fact_id=?", (fid,))
-                    except Exception:
-                        pass
-            con.commit()
-    finally:
-        con.close()
-    for fid in ids:
-        _q_delete(fid)
-    return deleted
-
-
-@app.get("/source", dependencies=[Depends(require_token)])
-async def source(
-    path: str = Query(..., min_length=3, max_length=512),
-    limit: int = Query(200, ge=1, le=2000),
-    max_chars: int = Query(250, ge=60, le=8000),
-):
-    """Все живые чанки одного файла по порядку строк.
-
-    Нужно, когда в памяти нашли кусок, а читать надо источник: склеенные чанки
-    идут по `source_line`, так что текст восстанавливается как в файле, без
-    поиска и без весов. Пустой ответ — честный `reason: not_indexed`.
-    """
-    con = _conn()
-    try:
-        rows = con.execute(
-            "SELECT id, text, topic, kind, source_line, created_at FROM facts "
-            "WHERE source_path=? AND invalid_at IS NULL "
-            "AND (expires_at IS NULL OR expires_at='' OR expires_at>?) "
-            "ORDER BY source_line, id LIMIT ?",
-            (path, _now(), limit),
-        ).fetchall()
-        total = con.execute(
-            "SELECT count(*) FROM facts WHERE source_path=? AND invalid_at IS NULL",
-            (path,),
-        ).fetchone()[0]
-    finally:
-        con.close()
-    items = []
-    for r in rows:
-        text = r["text"] or ""
-        if max_chars and len(text) > max_chars:
-            text = text[:max_chars].rstrip() + "…"
-        items.append({"id": r["id"], "topic": r["topic"], "kind": r["kind"],
-                      "source_line": int(r["source_line"] or 0), "text": text,
-                      "created_at": r["created_at"] or ""})
-    return {"path": path, "count": len(items), "total_live": total,
-            "items": items, "reason": "ok" if items else "not_indexed"}
-
-
-@app.post("/source/forget", dependencies=[Depends(require_token)])
-async def source_forget(path: str = Query(..., min_length=3, max_length=512),
-                        dry_run: bool = Query(False)):
-    """Удалить из памяти все чанки файла — для удалённых и переименованных.
-
-    Без `dry_run` удаляет физически, как `/forget`: держать в памяти текст файла,
-    которого больше нет, значит отвечать про удалённый код как про живой.
-    """
-    con = _conn()
-    try:
-        ids = [int(r["id"]) for r in con.execute(
-            "SELECT id FROM facts WHERE source_path=?", (path,))]
-    finally:
-        con.close()
-    if dry_run:
-        return {"ok": True, "path": path, "dry_run": True, "would_delete": len(ids)}
-    return {"ok": True, "path": path, "deleted": _purge_facts(ids)}
-
-
+def _purge_facts(ids: list[int]) -> int:
+    """Снести записи и их следы в индексах. Возвращает число удалённых строк.
+
+    Тот же путь, что у `/forget`: сначала сами факты, потом `fact_vec`,
+    `fact_keys`, `fact_entity` (каждая таблица отдельно и в `try` — какая-то
+    из них могла не создаться), в конце qdrant. Порядок важен: пока факт есть,
+    поиск может его вернуть, а после удаления вектора без факта — уже нет.
+    """
+    if not ids:
+        return 0
+    con = _conn()
+    try:
+        with _lock:
+            marks = ",".join("?" * len(ids))
+            deleted = con.execute(f"DELETE FROM facts WHERE id IN ({marks})", ids).rowcount
+            con.commit()
+            for fid in ids:
+                for tbl in ("fact_vec", "fact_keys", "fact_entity"):
+                    try:
+                        con.execute(f"DELETE FROM {tbl} WHERE fact_id=?", (fid,))
+                    except Exception:
+                        pass
+            con.commit()
+    finally:
+        con.close()
+    for fid in ids:
+        _q_delete(fid)
+    return deleted
+
+
+@app.get("/source", dependencies=[Depends(require_token)])
+async def source(
+    path: str = Query(..., min_length=3, max_length=512),
+    limit: int = Query(200, ge=1, le=2000),
+    max_chars: int = Query(250, ge=60, le=8000),
+):
+    """Все живые чанки одного файла по порядку строк.
+
+    Нужно, когда в памяти нашли кусок, а читать надо источник: склеенные чанки
+    идут по `source_line`, так что текст восстанавливается как в файле, без
+    поиска и без весов. Пустой ответ — честный `reason: not_indexed`.
+    """
+    con = _conn()
+    try:
+        rows = con.execute(
+            "SELECT id, text, topic, kind, source_line, created_at FROM facts "
+            "WHERE source_path=? AND invalid_at IS NULL "
+            "AND (expires_at IS NULL OR expires_at='' OR expires_at>?) "
+            "ORDER BY source_line, id LIMIT ?",
+            (path, _now(), limit),
+        ).fetchall()
+        total = con.execute(
+            "SELECT count(*) FROM facts WHERE source_path=? AND invalid_at IS NULL",
+            (path,),
+        ).fetchone()[0]
+    finally:
+        con.close()
+    items = []
+    for r in rows:
+        text = r["text"] or ""
+        if max_chars and len(text) > max_chars:
+            text = text[:max_chars].rstrip() + "…"
+        items.append({"id": r["id"], "topic": r["topic"], "kind": r["kind"],
+                      "source_line": int(r["source_line"] or 0), "text": text,
+                      "created_at": r["created_at"] or ""})
+    return {"path": path, "count": len(items), "total_live": total,
+            "items": items, "reason": "ok" if items else "not_indexed"}
+
+
+@app.post("/source/forget", dependencies=[Depends(require_token)])
+async def source_forget(path: str = Query(..., min_length=3, max_length=512),
+                        dry_run: bool = Query(False)):
+    """Удалить из памяти все чанки файла — для удалённых и переименованных.
+
+    Без `dry_run` удаляет физически, как `/forget`: держать в памяти текст файла,
+    которого больше нет, значит отвечать про удалённый код как про живой.
+    """
+    con = _conn()
+    try:
+        ids = [int(r["id"]) for r in con.execute(
+            "SELECT id FROM facts WHERE source_path=?", (path,))]
+    finally:
+        con.close()
+    if dry_run:
+        return {"ok": True, "path": path, "dry_run": True, "would_delete": len(ids)}
+    return {"ok": True, "path": path, "deleted": _purge_facts(ids)}
+
+
+@app.post("/expire", dependencies=[Depends(require_token)])
+async def expire(
+    kinds: str = Query("reasoning,tool,code"),
+    days: int = Query(7, ge=1, le=3650),
+    limit: int = Query(50000, ge=1, le=1000000),
+    dry_run: bool = Query(True),
+):
+    """Проставить срок задним числом следовым записям — архив, не удаление.
+
+    TTL работает только для новых записей: ставить `expires_at` старым фактам
+    при миграции значило бы разом погасить часть памяти, которую никто не просил
+    трогать. Это отдельное решение и отдельный вызов, по умолчанию `dry_run`.
+
+    Записи не удаляются: у них появляется `expires_at`, и дальше их не видно в
+    выдаче, но `/source`, `sqlite3` и повторный `/expire` с `days` побольше
+    вернут их обратно. `pinned` не трогаем — закреплённое переживает срок.
+    """
+    kl = [k.strip() for k in kinds.split(",") if k.strip()]
+    if not kl:
+        raise HTTPException(status_code=400, detail="give kinds")
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+    marks = ",".join("?" * len(kl))
+    con = _conn()
+    try:
+        where = (f"kind IN ({marks}) AND pinned=0 "
+                 f"AND (expires_at IS NULL OR expires_at='') AND created_at < ?")
+        args = [*kl, cutoff]
+        victims = con.execute(
+            f"SELECT id FROM facts WHERE {where} LIMIT ?", (*args, limit)
+        ).fetchall()
+        ids = [int(r["id"]) for r in victims]
+        if dry_run:
+            return {"ok": True, "dry_run": True, "kinds": kl, "days": days,
+                    "cutoff": cutoff, "would_expire": len(ids), "sample": ids[:20]}
+        if not ids:
+            return {"ok": True, "dry_run": False, "kinds": kl, "days": days,
+                    "cutoff": cutoff, "expired": 0}
+        with _lock:
+            con.execute(
+                f"UPDATE facts SET expires_at=? WHERE id IN ({','.join('?' * len(ids))})",
+                [_now(), *ids],
+            )
+            con.commit()
+    finally:
+        con.close()
+    return {"ok": True, "dry_run": False, "kinds": kl, "days": days,
+            "cutoff": cutoff, "expired": len(ids)}
+
+
 @app.post("/pin", dependencies=[Depends(require_token)])
 async def pin(id: int, pinned: bool = True):
     con = _conn()
