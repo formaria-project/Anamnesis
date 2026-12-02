@@ -1854,7 +1854,11 @@ async def _recall_run(
     finally:
         con.close()
 
-    if q.strip():
+    if q.strip() and vec_w > 0:
+        # vec_w=0 обязан означать «канала нет», а не «канал с нулевым вкладом»:
+        # иначе найденные вектором записи вливаются в выдачу со скором 0 и молча
+        # вытесняют лексические хиты (замер: 152 против 158 попаданий), а
+        # эмбеддинг запроса всё равно считается — 412 мс против 157.
         vec = await _embed(q)
         if vec is not None:
             hits = _q_search(vec, max(limit * 2, POOL_MIN)) if _q_ready else []
