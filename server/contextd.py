@@ -2523,6 +2523,57 @@ async def recall_hook(body: HookIn):
     }
 
 
+@app.get("/episode", dependencies=[Depends(require_token)])
+async def episode(
+    id: int = Query(..., ge=1),
+    limit: int = Query(8, ge=1, le=50),
+    max_chars: int = Query(250, ge=60, le=8000),
+):
+    """Соседи найденного чанка: тот же эпизод, ближайшие по строке.
+
+    Провенанс сам по себе — метка; польза начинается здесь: нашли кусок файла
+    или сообщение в сессии — можно посмотреть, что вокруг. Формат намеренно
+    беднее `/recall`: это навигация по источнику, а не поиск. Без провенанса
+    у записи (ручная заметка) отдаём `reason: no_episode`, а не соседей
+    «по теме в целом» — иначе выдача выглядит как связь, которой нет.
+    """
+    con = _conn()
+    try:
+        row = con.execute(
+            "SELECT id, episode_id, source_path, source_line, topic FROM facts WHERE id=?",
+            (id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="нет такой записи")
+        ep = row["episode_id"] or ""
+        path = row["source_path"] or ""
+        if not ep and not path:
+            return {"id": id, "episode_id": "", "source_path": "", "line": 0,
+                    "count": 0, "items": [], "reason": "no_episode"}
+        where, args = ("episode_id=?", [ep]) if ep else ("source_path=?", [path])
+        line = int(row["source_line"] or 0)
+        rows = con.execute(
+            f"SELECT id, text, topic, kind, source_path, source_line, created_at "
+            f"FROM facts WHERE {where} AND id<>? AND invalid_at IS NULL "
+            f"AND (expires_at IS NULL OR expires_at='' OR expires_at>?) "
+            f"ORDER BY ABS(source_line-?), source_line, id LIMIT ?",
+            (*args, id, _now(), line, limit),
+        ).fetchall()
+    finally:
+        con.close()
+    items = []
+    for r in rows:
+        text = r["text"] or ""
+        if max_chars and len(text) > max_chars:
+            text = text[:max_chars].rstrip() + "…"
+        items.append({"id": r["id"], "topic": r["topic"], "kind": r["kind"],
+                      "text": text, "source_path": r["source_path"] or "",
+                      "source_line": int(r["source_line"] or 0),
+                      "created_at": r["created_at"] or ""})
+    return {"id": id, "episode_id": ep, "source_path": path, "line": line,
+            "count": len(items), "items": items, "reason": "ok"}
+
+
 @app.get("/context", dependencies=[Depends(require_token)])
 async def context(
     budget: int = Query(DEFAULT_BUDGET, ge=100, le=8000),
@@ -2547,6 +2598,94 @@ async def context(
     return {"context": "\n".join(lines), "tokens_est": used, "budget": budget}
 
 
+def _purge_facts(ids: list[int]) -> int:
+    """Снести записи и их следы в индексах. Возвращает число удалённых строк.
+
+    Тот же путь, что у `/forget`: сначала сами факты, потом `fact_vec`,
+    `fact_keys`, `fact_entity` (каждая таблица отдельно и в `try` — какая-то
+    из них могла не создаться), в конце qdrant. Порядок важен: пока факт есть,
+    поиск может его вернуть, а после удаления вектора без факта — уже нет.
+    """
+    if not ids:
+        return 0
+    con = _conn()
+    try:
+        with _lock:
+            marks = ",".join("?" * len(ids))
+            deleted = con.execute(f"DELETE FROM facts WHERE id IN ({marks})", ids).rowcount
+            con.commit()
+            for fid in ids:
+                for tbl in ("fact_vec", "fact_keys", "fact_entity"):
+                    try:
+                        con.execute(f"DELETE FROM {tbl} WHERE fact_id=?", (fid,))
+                    except Exception:
+                        pass
+            con.commit()
+    finally:
+        con.close()
+    for fid in ids:
+        _q_delete(fid)
+    return deleted
+
+
+@app.get("/source", dependencies=[Depends(require_token)])
+async def source(
+    path: str = Query(..., min_length=3, max_length=512),
+    limit: int = Query(200, ge=1, le=2000),
+    max_chars: int = Query(250, ge=60, le=8000),
+):
+    """Все живые чанки одного файла по порядку строк.
+
+    Нужно, когда в памяти нашли кусок, а читать надо источник: склеенные чанки
+    идут по `source_line`, так что текст восстанавливается как в файле, без
+    поиска и без весов. Пустой ответ — честный `reason: not_indexed`.
+    """
+    con = _conn()
+    try:
+        rows = con.execute(
+            "SELECT id, text, topic, kind, source_line, created_at FROM facts "
+            "WHERE source_path=? AND invalid_at IS NULL "
+            "AND (expires_at IS NULL OR expires_at='' OR expires_at>?) "
+            "ORDER BY source_line, id LIMIT ?",
+            (path, _now(), limit),
+        ).fetchall()
+        total = con.execute(
+            "SELECT count(*) FROM facts WHERE source_path=? AND invalid_at IS NULL",
+            (path,),
+        ).fetchone()[0]
+    finally:
+        con.close()
+    items = []
+    for r in rows:
+        text = r["text"] or ""
+        if max_chars and len(text) > max_chars:
+            text = text[:max_chars].rstrip() + "…"
+        items.append({"id": r["id"], "topic": r["topic"], "kind": r["kind"],
+                      "source_line": int(r["source_line"] or 0), "text": text,
+                      "created_at": r["created_at"] or ""})
+    return {"path": path, "count": len(items), "total_live": total,
+            "items": items, "reason": "ok" if items else "not_indexed"}
+
+
+@app.post("/source/forget", dependencies=[Depends(require_token)])
+async def source_forget(path: str = Query(..., min_length=3, max_length=512),
+                        dry_run: bool = Query(False)):
+    """Удалить из памяти все чанки файла — для удалённых и переименованных.
+
+    Без `dry_run` удаляет физически, как `/forget`: держать в памяти текст файла,
+    которого больше нет, значит отвечать про удалённый код как про живой.
+    """
+    con = _conn()
+    try:
+        ids = [int(r["id"]) for r in con.execute(
+            "SELECT id FROM facts WHERE source_path=?", (path,))]
+    finally:
+        con.close()
+    if dry_run:
+        return {"ok": True, "path": path, "dry_run": True, "would_delete": len(ids)}
+    return {"ok": True, "path": path, "deleted": _purge_facts(ids)}
+
+
 @app.post("/pin", dependencies=[Depends(require_token)])
 async def pin(id: int, pinned: bool = True):
     con = _conn()
