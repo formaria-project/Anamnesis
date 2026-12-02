@@ -1,0 +1,1402 @@
+[
+ {
+  "q": "где написано про misses.append",
+  "needle": "misses.append",
+  "id": 24305,
+  "topic": "skill/srv-ai-context",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с сложилось",
+  "needle": "сложилось",
+  "id": 79195,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про OneSideToExtentDefinition",
+  "needle": "OneSideToExtentDefinition",
+  "id": 1343,
+  "topic": "skill/fusion360-scripting",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с defs.setdefault",
+  "needle": "defs.setdefault",
+  "id": 81476,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про соседнем",
+  "needle": "соседнем",
+  "id": 55819,
+  "topic": "skill/local-browser-tool",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про surf.mesh",
+  "needle": "surf.mesh",
+  "id": 77703,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про d.close",
+  "needle": "d.close",
+  "id": 74468,
+  "topic": "code/fusion_bracket_par.py",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про validate_model_spec",
+  "needle": "validate_model_spec",
+  "id": 195,
+  "topic": "skill/cad-modeling-fusion",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про медиасегмент",
+  "needle": "медиасегмент",
+  "id": 81644,
+  "topic": "code/cdn_speed.py",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про self.fd",
+  "needle": "self.fd",
+  "id": 3655,
+  "topic": "skill/grounded-citations",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про b.fill.tries",
+  "needle": "b.fill.tries",
+  "id": 76620,
+  "topic": "code/plate_only.test.js",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про translate.cache.v14",
+  "needle": "translate.cache.v14",
+  "id": 71862,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про axs.ravel",
+  "needle": "axs.ravel",
+  "id": 77329,
+  "topic": "code/figure.py",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про objs.append",
+  "needle": "objs.append",
+  "id": 41227,
+  "topic": "skill/fdm-first-layer-calibration",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про заказан",
+  "needle": "заказан",
+  "id": 6770,
+  "topic": "infra",
+  "kind": "fact"
+ },
+ {
+  "q": "напомни, что было про export_requested",
+  "needle": "export_requested",
+  "id": 242,
+  "topic": "skill/cad-modeling-fusion",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про w.writerow",
+  "needle": "w.writerow",
+  "id": 41505,
+  "topic": "skill/stl-reverse-modeling",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про host_permissions",
+  "needle": "host_permissions",
+  "id": 81143,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про ExecuteEvent",
+  "needle": "ExecuteEvent",
+  "id": 822,
+  "topic": "skill/fusion360-scripting",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про difflib.unified_diff",
+  "needle": "difflib.unified_diff",
+  "id": 82250,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про res.sort",
+  "needle": "res.sort",
+  "id": 77225,
+  "topic": "code/probe3.py",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про p.write_bytes",
+  "needle": "p.write_bytes",
+  "id": 78388,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про new_start",
+  "needle": "new_start",
+  "id": 3299,
+  "topic": "skill/microsoft-office",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про sketch.arc.three_point",
+  "needle": "sketch.arc.three_point",
+  "id": 3978,
+  "topic": "skill/solidcraft-checking",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про time_max",
+  "needle": "time_max",
+  "id": 2902,
+  "topic": "skill/google-workspace",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с elements_2ddecda37399475a9bdab2632c1a7f49.json",
+  "needle": "elements_2ddecda37399475a9bdab2632c1a7f49.json",
+  "id": 71526,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про useSomething.js",
+  "needle": "useSomething.js",
+  "id": 4309,
+  "topic": "skill/nuxt-frontend",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про problems.append",
+  "needle": "problems.append",
+  "id": 3485,
+  "topic": "skill/pdf",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про альтернатив",
+  "needle": "альтернатив",
+  "id": 75186,
+  "topic": "code/recall_bench.py",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про warnings.warn",
+  "needle": "warnings.warn",
+  "id": 156745,
+  "topic": "code/metrics.py",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про пересчитана",
+  "needle": "пересчитана",
+  "id": 77626,
+  "topic": "code/probe_pose.py",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с setCenterlineState",
+  "needle": "setCenterlineState",
+  "id": 1148,
+  "topic": "skill/fusion360-scripting",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про экструзиям",
+  "needle": "экструзиям",
+  "id": 82130,
+  "topic": "code/05-objections.md",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про патентная",
+  "needle": "патентная",
+  "id": 151877,
+  "topic": "skill/repo-licensing",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про наоткрывал",
+  "needle": "наоткрывал",
+  "id": 72536,
+  "topic": "code/text",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про main.get",
+  "needle": "main.get",
+  "id": 79403,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про old_sliced_print.gcode.3mf",
+  "needle": "old_sliced_print.gcode.3mf",
+  "id": 150400,
+  "topic": "skill/orcaslicer-validation",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про знаковая",
+  "needle": "знаковая",
+  "id": 17713,
+  "topic": "skill/stl-reverse-modeling",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про exports.get",
+  "needle": "exports.get",
+  "id": 420,
+  "topic": "skill/cad-modeling-fusion",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про brief.md",
+  "needle": "brief.md",
+  "id": 2868,
+  "topic": "skill/google-workspace",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с никакое",
+  "needle": "никакое",
+  "id": 80441,
+  "topic": "code/05-outside-view.md",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с multibody.md",
+  "needle": "multibody.md",
+  "id": 61719,
+  "topic": "skill/stl-reverse-modeling",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про b.Current.IsEnabled",
+  "needle": "b.Current.IsEnabled",
+  "id": 81219,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про моментом",
+  "needle": "моментом",
+  "id": 77259,
+  "topic": "code/probe8.py",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с setViewCubeOnce",
+  "needle": "setViewCubeOnce",
+  "id": 78201,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про перекрывалось",
+  "needle": "перекрывалось",
+  "id": 75051,
+  "topic": "code/patch_xray.py",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с o.cantileverMm",
+  "needle": "o.cantileverMm",
+  "id": 82783,
+  "topic": "code/detect.js",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про args.attendees",
+  "needle": "args.attendees",
+  "id": 2905,
+  "topic": "skill/google-workspace",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с штангенсу",
+  "needle": "штангенсу",
+  "id": 163731,
+  "topic": "skill/printer-camera-srv-ai",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про keyframed",
+  "needle": "keyframed",
+  "id": 1987,
+  "topic": "skill/ascii-video",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с Автопереключение",
+  "needle": "Автопереключение",
+  "id": 7638,
+  "topic": "infra",
+  "kind": "constraint"
+ },
+ {
+  "q": "что сказано про args.message_id",
+  "needle": "args.message_id",
+  "id": 2893,
+  "topic": "skill/google-workspace",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про oklab_to_oklch",
+  "needle": "oklab_to_oklch",
+  "id": 1843,
+  "topic": "skill/ascii-video",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про gms_versions.html",
+  "needle": "gms_versions.html",
+  "id": 75226,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про glow_falloff",
+  "needle": "glow_falloff",
+  "id": 1975,
+  "topic": "skill/ascii-video",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про def.commandCreated",
+  "needle": "def.commandCreated",
+  "id": 709,
+  "topic": "skill/fusion360-scripting",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про Mastercam",
+  "needle": "Mastercam",
+  "id": 497,
+  "topic": "skill/fusion360-expert",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про гранная",
+  "needle": "гранная",
+  "id": 77457,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с дозапись",
+  "needle": "дозапись",
+  "id": 81129,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про translate.cache.v7",
+  "needle": "translate.cache.v7",
+  "id": 71838,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про кулдауном",
+  "needle": "кулдауном",
+  "id": 23293,
+  "topic": "infra",
+  "kind": "settings"
+ },
+ {
+  "q": "что сказано про tok.casefold",
+  "needle": "tok.casefold",
+  "id": 165892,
+  "topic": "code/make_gold.py",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с отступает",
+  "needle": "отступает",
+  "id": 82943,
+  "topic": "code/orca-compare.mjs",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про Conn_ugol40_x",
+  "needle": "Conn_ugol40_x",
+  "id": 74943,
+  "topic": "code/final_step3.py",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про line.lower",
+  "needle": "line.lower",
+  "id": 81491,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про mp.items",
+  "needle": "mp.items",
+  "id": 74723,
+  "topic": "code/rename_chunks.py",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про пропускают",
+  "needle": "пропускают",
+  "id": 55478,
+  "topic": "skill/fdm-design-engineer",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про opt.json",
+  "needle": "opt.json",
+  "id": 149955,
+  "topic": "code/orca-support-compare.mjs",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с здоровья",
+  "needle": "здоровья",
+  "id": 61824,
+  "topic": "skill/xray-transit-tunnel",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про args.data_only",
+  "needle": "args.data_only",
+  "id": 3314,
+  "topic": "skill/microsoft-office",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с pyramids",
+  "needle": "pyramids",
+  "id": 2260,
+  "topic": "skill/baoyu-infographic",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с bbox_px",
+  "needle": "bbox_px",
+  "id": 82991,
+  "topic": "code/orca-layers.mjs",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про random.uniform",
+  "needle": "random.uniform",
+  "id": 2084,
+  "topic": "skill/ascii-video",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про windowWidth",
+  "needle": "windowWidth",
+  "id": 2543,
+  "topic": "skill/p5js",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про купонов",
+  "needle": "купонов",
+  "id": 80428,
+  "topic": "code/04-minimal-sufficiency.md",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про spectral",
+  "needle": "spectral",
+  "id": 1767,
+  "topic": "skill/ascii-video",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про plane.min",
+  "needle": "plane.min",
+  "id": 26736,
+  "topic": "skill/orcaslicer-validation",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про meta.push",
+  "needle": "meta.push",
+  "id": 76497,
+  "topic": "code/_p_fill_fix.mjs",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про OBSIDIAN_VAULT_PATH",
+  "needle": "OBSIDIAN_VAULT_PATH",
+  "id": 2839,
+  "topic": "skill/obsidian",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про manager.ts",
+  "needle": "manager.ts",
+  "id": 156850,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с MSO_SHAPE_TYPE.PICTURE",
+  "needle": "MSO_SHAPE_TYPE.PICTURE",
+  "id": 3371,
+  "topic": "skill/microsoft-office",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про wallGap",
+  "needle": "wallGap",
+  "id": 80146,
+  "topic": "code/probe_angle.mjs",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про edgeRoot",
+  "needle": "edgeRoot",
+  "id": 81613,
+  "topic": "code/debloat2.ps1",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с assignee",
+  "needle": "assignee",
+  "id": 4036,
+  "topic": "skill/solidcraft-contributing",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про прошедшей",
+  "needle": "прошедшей",
+  "id": 163599,
+  "topic": "skill/fdm-first-layer-calibration",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про подкупает",
+  "needle": "подкупает",
+  "id": 77606,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про out.gizmoDetached",
+  "needle": "out.gizmoDetached",
+  "id": 78040,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про eng_team",
+  "needle": "eng_team",
+  "id": 156560,
+  "topic": "code/_build.py",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про heckin",
+  "needle": "heckin",
+  "id": 75403,
+  "topic": "code/gmsfix_late.sh",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про im.load",
+  "needle": "im.load",
+  "id": 80125,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про useMutation",
+  "needle": "useMutation",
+  "id": 59878,
+  "topic": "skill/hermes-agent",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с script.is_file",
+  "needle": "script.is_file",
+  "id": 81798,
+  "topic": "code/server.py",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про FAILED.append",
+  "needle": "FAILED.append",
+  "id": 74183,
+  "topic": "code/test_rebuild_suite.py",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про ctxd_payload.json",
+  "needle": "ctxd_payload.json",
+  "id": 80526,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про computer_use_eb34c4d003b94cc8a6555403d33b798e.png",
+  "needle": "computer_use_eb34c4d003b94cc8a6555403d33b798e.png",
+  "id": 71787,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про check_requirements",
+  "needle": "check_requirements",
+  "id": 1579,
+  "topic": "skill/hermes-agent",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про old_hint",
+  "needle": "old_hint",
+  "id": 78643,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про ложилась",
+  "needle": "ложилась",
+  "id": 165087,
+  "topic": "code/roadmap.md",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про простыми",
+  "needle": "простыми",
+  "id": 23885,
+  "topic": "skill/hermes-agent",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про C348823B",
+  "needle": "C348823B",
+  "id": 1263,
+  "topic": "skill/fusion360-scripting",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про app_dec",
+  "needle": "app_dec",
+  "id": 62360,
+  "topic": "skill/android-adb-debugging",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про FFF8F0",
+  "needle": "FFF8F0",
+  "id": 2284,
+  "topic": "skill/baoyu-infographic",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про customFeatureCompute",
+  "needle": "customFeatureCompute",
+  "id": 941,
+  "topic": "skill/fusion360-scripting",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про обновлением",
+  "needle": "обновлением",
+  "id": 57136,
+  "topic": "skill/windows-host-config",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с switcher",
+  "needle": "switcher",
+  "id": 71139,
+  "topic": "skill/computer-use",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про r.startswith",
+  "needle": "r.startswith",
+  "id": 156742,
+  "topic": "code/metrics.py",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про convert.exe",
+  "needle": "convert.exe",
+  "id": 55715,
+  "topic": "skill/web-app-branding",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про python_Wed_Nov_25_23_27_19_20832.log",
+  "needle": "python_Wed_Nov_25_23_27_19_20832.log",
+  "id": 82561,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про тестовое",
+  "needle": "тестовое",
+  "id": 74939,
+  "topic": "code/final_step2.py",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про why.length",
+  "needle": "why.length",
+  "id": 75966,
+  "topic": "code/probe_d.mjs",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про cut_pts",
+  "needle": "cut_pts",
+  "id": 80642,
+  "topic": "code/probe_v3.py",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про зализанный",
+  "needle": "зализанный",
+  "id": 41310,
+  "topic": "skill/fdm-material-profile-manager",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про trailBuffer.fill",
+  "needle": "trailBuffer.fill",
+  "id": 2591,
+  "topic": "skill/p5js",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про current_body.name",
+  "needle": "current_body.name",
+  "id": 285,
+  "topic": "skill/cad-modeling-fusion",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про noiseScale",
+  "needle": "noiseScale",
+  "id": 4361,
+  "topic": "skill/p5js",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с поплывшего",
+  "needle": "поплывшего",
+  "id": 163117,
+  "topic": "skill/fdm-material-profile-manager",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с c.replace",
+  "needle": "c.replace",
+  "id": 79808,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про rollout",
+  "needle": "rollout",
+  "id": 3786,
+  "topic": "skill/github",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про trail_chars",
+  "needle": "trail_chars",
+  "id": 1922,
+  "topic": "skill/ascii-video",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про clear.map",
+  "needle": "clear.map",
+  "id": 75967,
+  "topic": "code/probe_d.mjs",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про дальнейшей",
+  "needle": "дальнейшей",
+  "id": 79269,
+  "topic": "code/01-scope.md",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про t2.ToString",
+  "needle": "t2.ToString",
+  "id": 81303,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про атрибутами",
+  "needle": "атрибутами",
+  "id": 79805,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про Component_findBRepUsingRay.htm",
+  "needle": "Component_findBRepUsingRay.htm",
+  "id": 1007,
+  "topic": "skill/fusion360-scripting",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про d.pilot",
+  "needle": "d.pilot",
+  "id": 78721,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про cp.deepcopy",
+  "needle": "cp.deepcopy",
+  "id": 3366,
+  "topic": "skill/microsoft-office",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про dbg.updateLabels",
+  "needle": "dbg.updateLabels",
+  "id": 54023,
+  "topic": "skill/local-browser-tool",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про exact.items",
+  "needle": "exact.items",
+  "id": 73706,
+  "topic": "code/inspect_ctx.py",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про tup.elts",
+  "needle": "tup.elts",
+  "id": 156669,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с downFaces",
+  "needle": "downFaces",
+  "id": 79615,
+  "topic": "code/probe_low.mjs",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про td_api",
+  "needle": "td_api",
+  "id": 156798,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с first_nonempty_line",
+  "needle": "first_nonempty_line",
+  "id": 192,
+  "topic": "skill/cad-modeling-fusion",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с payload.percent",
+  "needle": "payload.percent",
+  "id": 71574,
+  "topic": "code/plugin.js",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про strict_route",
+  "needle": "strict_route",
+  "id": 73334,
+  "topic": "code/sb_client.json",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про backend.port",
+  "needle": "backend.port",
+  "id": 2766,
+  "topic": "skill/himalaya",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про old_pill",
+  "needle": "old_pill",
+  "id": 78167,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про declarationsInsideLoopishBlock",
+  "needle": "declarationsInsideLoopishBlock",
+  "id": 80456,
+  "topic": "code/04b-facts.md",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про молчаливыми",
+  "needle": "молчаливыми",
+  "id": 76931,
+  "topic": "code/05-objections.md",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про fatigue",
+  "needle": "fatigue",
+  "id": 55468,
+  "topic": "skill/fdm-design-engineer",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с store.append",
+  "needle": "store.append",
+  "id": 156655,
+  "topic": "code/_build.py",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про pathInfoArray",
+  "needle": "pathInfoArray",
+  "id": 79294,
+  "topic": "code/display.ps1",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с AnimationGroup",
+  "needle": "AnimationGroup",
+  "id": 2421,
+  "topic": "skill/manim-video",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про Scene2",
+  "needle": "Scene2",
+  "id": 2395,
+  "topic": "skill/manim-video",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с d.lower",
+  "needle": "d.lower",
+  "id": 72766,
+  "topic": "code/skills_index.py",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с patch.box",
+  "needle": "patch.box",
+  "id": 76736,
+  "topic": "code/facepatch.test.js",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про rs.Polyline",
+  "needle": "rs.Polyline",
+  "id": 74306,
+  "topic": "code/test_rebuild_suite.py",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про Buffer.alloc",
+  "needle": "Buffer.alloc",
+  "id": 82862,
+  "topic": "code/png.js",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с RX_IPPORT.finditer",
+  "needle": "RX_IPPORT.finditer",
+  "id": 166196,
+  "topic": "code/proto2.py",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с zs.push",
+  "needle": "zs.push",
+  "id": 79841,
+  "topic": "code/probe3.mjs",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про инженерная",
+  "needle": "инженерная",
+  "id": 62538,
+  "topic": "skill/headless-browser-cdp",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про comment.author",
+  "needle": "comment.author",
+  "id": 3405,
+  "topic": "skill/microsoft-office",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про project.git",
+  "needle": "project.git",
+  "id": 3819,
+  "topic": "skill/github",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с наводит",
+  "needle": "наводит",
+  "id": 74914,
+  "topic": "code/render_shot.py",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про SweepFeatureInput",
+  "needle": "SweepFeatureInput",
+  "id": 1208,
+  "topic": "skill/fusion360-scripting",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про img_path",
+  "needle": "img_path",
+  "id": 3459,
+  "topic": "skill/pdf",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про n_tool",
+  "needle": "n_tool",
+  "id": 73711,
+  "topic": "code/audit_ctx.py",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про pts.extend",
+  "needle": "pts.extend",
+  "id": 81758,
+  "topic": "code/thumbs.py",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про inprof",
+  "needle": "inprof",
+  "id": 74821,
+  "topic": "code/solve2.py",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про ALLOWED_MATERIALS",
+  "needle": "ALLOWED_MATERIALS",
+  "id": 406,
+  "topic": "skill/cad-modeling-fusion",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про Ta.reshape",
+  "needle": "Ta.reshape",
+  "id": 77296,
+  "topic": "code/probe14.py",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про rec.tobytes",
+  "needle": "rec.tobytes",
+  "id": 77298,
+  "topic": "code/probe14.py",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про delete_object",
+  "needle": "delete_object",
+  "id": 82626,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про quadMesh",
+  "needle": "quadMesh",
+  "id": 82885,
+  "topic": "code/analytic-wall.mjs",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про транспортам",
+  "needle": "транспортам",
+  "id": 61813,
+  "topic": "skill/xray-transit-tunnel",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про fusion_mcp_update",
+  "needle": "fusion_mcp_update",
+  "id": 23653,
+  "topic": "skill/fusion360-scripting",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про просочились",
+  "needle": "просочились",
+  "id": 61474,
+  "topic": "skill/local-browser-tool",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про приступами",
+  "needle": "приступами",
+  "id": 81733,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про ExportOptions",
+  "needle": "ExportOptions",
+  "id": 1095,
+  "topic": "skill/fusion360-scripting",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с car_wash",
+  "needle": "car_wash",
+  "id": 2984,
+  "topic": "skill/maps",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с согласуются",
+  "needle": "согласуются",
+  "id": 62393,
+  "topic": "skill/android-adb-debugging",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про pats.finditer",
+  "needle": "pats.finditer",
+  "id": 73497,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с апдейтер",
+  "needle": "апдейтер",
+  "id": 58829,
+  "topic": "skill/xray-transit-tunnel",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про stl_out.stat",
+  "needle": "stl_out.stat",
+  "id": 78579,
+  "topic": "code/rebuild_refit.py",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с releasing.md",
+  "needle": "releasing.md",
+  "id": 4345,
+  "topic": "skill/solidcraft-packaging",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про извлечением",
+  "needle": "извлечением",
+  "id": 156416,
+  "topic": "code/build_features.py",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про несуществующего",
+  "needle": "несуществующего",
+  "id": 58620,
+  "topic": "skill/reimpact-support-print",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про ретраить",
+  "needle": "ретраить",
+  "id": 62404,
+  "topic": "skill/android-adb-debugging",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про площадях",
+  "needle": "площадях",
+  "id": 159190,
+  "topic": "skill/reimpact-support-print",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про приёмом",
+  "needle": "приёмом",
+  "id": 150611,
+  "topic": "skill/srv-ai-context",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про System.Windows.Automation.SelectionItemPattern",
+  "needle": "System.Windows.Automation.SelectionItemPattern",
+  "id": 81463,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про rules_path",
+  "needle": "rules_path",
+  "id": 73062,
+  "topic": "code/apply-direct.sh",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про shape.copy",
+  "needle": "shape.copy",
+  "id": 239,
+  "topic": "skill/cad-modeling-fusion",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про names.Count",
+  "needle": "names.Count",
+  "id": 81455,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про mo.end",
+  "needle": "mo.end",
+  "id": 41460,
+  "topic": "skill/stl-reverse-modeling",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про do_hex",
+  "needle": "do_hex",
+  "id": 77380,
+  "topic": "code/mesh_report.py",
+  "kind": "code"
+ },
+ {
+  "q": "где написано про displayLength",
+  "needle": "displayLength",
+  "id": 726,
+  "topic": "skill/fusion360-scripting",
+  "kind": "skill"
+ },
+ {
+  "q": "что известно про audited_ref",
+  "needle": "audited_ref",
+  "id": 156533,
+  "topic": "code/letta-ai__letta.json",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про onValidate",
+  "needle": "onValidate",
+  "id": 958,
+  "topic": "skill/fusion360-scripting",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про рискован",
+  "needle": "рискован",
+  "id": 62337,
+  "topic": "skill/android-adb-debugging",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с NITPICK",
+  "needle": "NITPICK",
+  "id": 4295,
+  "topic": "skill/code-review-project",
+  "kind": "skill"
+ },
+ {
+  "q": "как обстоит дело с h.partition",
+  "needle": "h.partition",
+  "id": 75608,
+  "topic": "code/mitm_srv.py",
+  "kind": "code"
+ },
+ {
+  "q": "что сказано про gapText",
+  "needle": "gapText",
+  "id": 80151,
+  "topic": "code/probe_angle.mjs",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про etree.SubElement",
+  "needle": "etree.SubElement",
+  "id": 3330,
+  "topic": "skill/microsoft-office",
+  "kind": "skill"
+ },
+ {
+  "q": "где написано про таймстемпы",
+  "needle": "таймстемпы",
+  "id": 153156,
+  "topic": "skill/windows-host-config",
+  "kind": "skill"
+ },
+ {
+  "q": "напомни, что было про вставлено",
+  "needle": "вставлено",
+  "id": 77808,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про memory__tree.json",
+  "needle": "memory__tree.json",
+  "id": 156821,
+  "topic": "code/execute_code",
+  "kind": "code"
+ },
+ {
+  "q": "как обстоит дело с test_toc_and_page_numbers_via_edit",
+  "needle": "test_toc_and_page_numbers_via_edit",
+  "id": 3344,
+  "topic": "skill/microsoft-office",
+  "kind": "skill"
+ },
+ {
+  "q": "что сказано про R.pick_axis",
+  "needle": "R.pick_axis",
+  "id": 78766,
+  "topic": "code/probe_b5.py",
+  "kind": "code"
+ },
+ {
+  "q": "напомни, что было про пофиксил",
+  "needle": "пофиксил",
+  "id": 71964,
+  "topic": "code/extra_ru.txt",
+  "kind": "code"
+ },
+ {
+  "q": "что известно про a.row_step",
+  "needle": "a.row_step",
+  "id": 28128,
+  "topic": "skill/fdm-first-layer-calibration",
+  "kind": "skill"
+ }
+]

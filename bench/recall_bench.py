@@ -76,19 +76,30 @@ def is_mirror(item: dict, q: str) -> bool:
     return qn in _norm(item.get("text", "") + " " + item.get("topic", ""))
 
 
-def rank_of(body: dict, needle: str, q: str = "") -> tuple[int, int, int]:
-    """Позиция иглы: (как есть, без зеркал, сколько зеркал вытеснено)."""
-    nq = needle.lower()
+def rank_of(body: dict, needle: str, q: str = "", fact_id: int | None = None) -> tuple[int, int, int]:
+    """Позиция иглы: (как есть, без зеркал, сколько зеркал вытеснено).
+
+    `fact_id` — точная проверка: золотой набор v2 помнит id нужной записи, и
+    «нашёл термин в другом факте» попаданием не считается. Подстрочный поиск
+    остаётся для старых наборов, где id не сохранён.
+    """
+    nq = (needle or "").lower()
+
+    def matched(it: dict) -> bool:
+        if fact_id is not None:
+            return int(it.get("id") or 0) == int(fact_id)
+        return nq in (it.get("text", "") + " " + it.get("topic", "")).lower()
+
     items = body.get("items") or []
     rank = 0
     for i, it in enumerate(items, 1):
-        if nq in (it.get("text", "") + " " + it.get("topic", "")).lower():
+        if matched(it):
             rank = i
             break
     clean = [it for it in items if not is_mirror(it, q)]
     rank_ex = 0
     for i, it in enumerate(clean, 1):
-        if nq in (it.get("text", "") + " " + it.get("topic", "")).lower():
+        if matched(it):
             rank_ex = i
             break
     # игла сама может попасть в запись-зеркало: тогда «без зеркал» — не находка
@@ -110,7 +121,7 @@ def run(base: str, token: str, gold: list[dict], extra: dict, warm: bool = True,
     for case in gold:
         body, ms = recall(base, token, case["q"], {"limit": limit, "budget": budget, **extra})
         lat.append(ms)
-        rank, rank_ex, mirrors = rank_of(body, case["needle"], case["q"])
+        rank, rank_ex, mirrors = rank_of(body, case["needle"], case["q"], case.get("id"))
         rows.append({"q": case["q"], "needle": case["needle"], "ms": round(ms),
                      "items": len(body.get("items") or []),
                      "rank": rank, "rank_ex": rank_ex, "mirrors": mirrors,

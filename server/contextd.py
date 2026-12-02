@@ -314,6 +314,12 @@ RERANK_URL = os.environ.get("CONTEXTD_RERANK_URL", "http://127.0.0.1:8083/rerank
 FTS_W = float(os.environ.get("CONTEXTD_FTS_W", "1.0"))
 VEC_W = float(os.environ.get("CONTEXTD_VEC_W", "0.5"))
 RECENCY_W = float(os.environ.get("CONTEXTD_RECENCY_W", "0.0"))
+# Амплитуда веса по kind — см. _final_score. 1.0 = исторические 0.5–1.5,
+# 0 = приоритет не влияет на порядок.
+PRIO_W = float(os.environ.get("CONTEXTD_PRIO_W", "1.0"))
+# Канал редких термов: вес и порог «редкости» (в записях базы).
+RARE_W = float(os.environ.get("CONTEXTD_RARE_W", "1.0"))
+RARE_DF = int(os.environ.get("CONTEXTD_RARE_DF", "20"))
 RECENCY_DAYS = float(os.environ.get("CONTEXTD_RECENCY_DAYS", "14"))
 CHAT_W = float(os.environ.get("CONTEXTD_CHAT_W", "1.0"))
 ENT_W = float(os.environ.get("CONTEXTD_ENT_W", "0.8"))
@@ -613,9 +619,15 @@ def _temporal_ts(fact: dict) -> float:
 
 def _final_score(pair: tuple[dict, float], recency_w: float | None = None,
                  days: float | None = None, chat_w: float = 1.0,
-                 temporal_w: float = 0.0, max_rrf: float = 0.0) -> float:
-    """RRF, взвешенный приоритетом. Вес 0.5–1.5, чтобы важное всплывало,
-    но не переворачивало релевантность.
+                 temporal_w: float = 0.0, max_rrf: float = 0.0,
+                 prio_w: float = 1.0) -> float:
+    """RRF, взвешенный приоритетом.
+
+    `prio_w` — амплитуда веса по kind: 1.0 даёт привычные 0.5–1.5, 0 — выключает
+    совсем, 0.1 — ±5 %. Амплитуду нельзя держать большой: соседние позиции RRF
+    отличаются на 1/(60+r) − 1/(61+r), то есть на 1.6 % при r=2, а вид записи
+    (`skill` 40 → 0.90 против `code` 55 → 1.05) менял вес на 17 % и уверенно
+    переворачивал порядок. Приоритет должен сдвигать на шаг-два, а не решать.
 
     Свежесть — множитель до 1+recency_w с экспоненциальным спадом: запись
     недельной давности получает почти полный буст, месячной — около трети.
@@ -629,7 +641,8 @@ def _final_score(pair: tuple[dict, float], recency_w: float | None = None,
     prio = fact.get("priority")
     if prio is None:
         prio = PRIORITY_DEFAULT
-    weight = 0.5 + max(0, min(100, int(prio))) / 100.0
+    raw = 0.5 + max(0, min(100, int(prio))) / 100.0
+    weight = 1.0 + max(0.0, min(1.0, prio_w)) * (raw - 1.0)
     if str(fact.get("kind", "")) == "chat" and chat_w != 1.0:
         weight *= chat_w
     w = RECENCY_W if recency_w is None else recency_w
@@ -933,6 +946,68 @@ def _fts_total(con: sqlite3.Connection | None) -> int:
             continue
     if n:
         _DF_TOTAL[key] = [now, n]
+    return n
+
+
+_PHRASE_DF: dict[tuple[str, str], tuple[float, int]] = {}
+# Слова вопроса, которые редки по df, но указателем не являются: «напомни»
+# встречается в переписке реже, чем идентификатор детали, и без этого списка
+# канал поднимал бы случайные реплики.
+RARE_SKIP = {
+    "напомни", "обстоит", "сказано", "написано", "известно", "дело", "когда",
+    "какой", "какая", "какие", "каком", "почему", "зачем", "сколько", "пожалуйста",
+    "the", "and", "for", "with", "from",
+}
+
+
+def _rare_terms(q: str, con: sqlite3.Connection, max_df: int) -> list[str]:
+    """Термы запроса, встречающиеся в единицах фактов — указатели, а не шум.
+
+    bm25 в OR-запросе суммирует вклад всех термов, поэтому «что» (df 15 205)
+    и уникальный идентификатор весят сопоставимо, и на коротких чанках выигрывает
+    тот, где больше служебных слов. Отдельный канал по редким термам возвращает
+    лексике то, что она теряет: если в вопросе назван термин из пяти записей,
+    эти записи должны быть впереди, а не на шестом месте из-за вида (`kind`).
+
+    Частота считается у ФРАЗЫ, а не у слова: FTS5 режет `validate_model_spec`
+    на три токена (`validate` 344, `model` 5 305, `spec` 1 345), и по словам
+    термин выглядит обыденным, хотя целиком встречается в 6 записях. Поэтому
+    для многосоставных — count по `"validate model spec"`, кешированный на
+    `_DF_TTL` секунд: словарь индекса фраз не знает.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in _WORD.findall(q)[:12]:
+        t = raw.strip(".")
+        parts = [p for p in re.findall(r"[^\W_]+", t, re.UNICODE) if p]
+        if not parts or len(t) < 4 or t.lower() in RARE_SKIP:
+            continue
+        phrase = " ".join(parts)
+        if phrase in seen:
+            continue
+        seen.add(phrase)
+        if len(parts) == 1:
+            d = _term_df(con, parts[0])
+        else:
+            d = _phrase_df(con, phrase)
+        if 0 < d <= max_df:
+            out.append(phrase)
+    return out
+
+
+def _phrase_df(con: sqlite3.Connection, phrase: str) -> int:
+    """Сколько документов содержит фразу целиком (кеш на _DF_TTL секунд)."""
+    key = (_db_key(con), phrase)
+    now = time.monotonic()
+    hit = _PHRASE_DF.get(key)
+    if hit and now - hit[0] < _DF_TTL:
+        return hit[1]
+    try:
+        n = int(con.execute("SELECT count(*) FROM facts_fts WHERE facts_fts MATCH ?",
+                            ('"' + phrase.replace('"', '""') + '"',)).fetchone()[0])
+    except sqlite3.Error:
+        n = 0
+    _PHRASE_DF[key] = (now, n)
     return n
 
 
@@ -1771,6 +1846,9 @@ async def _recall_run(
     rerank: bool = False,
     rerank_n: int = 12,
     chat_w: float = CHAT_W,
+    prio_w: float = PRIO_W,
+    rare_w: float = RARE_W,
+    rare_df: int = RARE_DF,
     traces: bool = False,
     as_of: str = "",
     include_superseded: bool = False,
@@ -1830,7 +1908,7 @@ async def _recall_run(
         exp_f = " AND (f.expires_at IS NULL OR f.expires_at='' OR f.expires_at > ?)"
         exp_b = " AND (expires_at IS NULL OR expires_at='' OR expires_at > ?)"
         epar_f = epar_b = (now,)
-    fts_hits = vec_hits = 0
+    fts_hits = vec_hits = rare_hits = 0
     ent_map: dict[int, float] = {}
     con = _conn()
     try:
@@ -1853,6 +1931,30 @@ async def _recall_run(
         fts_hits = len(merged)
     finally:
         con.close()
+
+    if q.strip() and rare_w > 0:
+        # Канал редких термов: слово из двух-тридцати записей — точный указатель,
+        # который bm25 размывает в общем OR (см. _rare_terms).
+        con = _conn()
+        try:
+            rare = _rare_terms(q, con, rare_df)
+            if rare:
+                rmatch = " OR ".join(f'"{t}"' for t in rare)
+                cur = con.execute(
+                    "SELECT f.* FROM facts_fts JOIN facts f ON f.id=facts_fts.rowid "
+                    "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f +
+                    " ORDER BY bm25(facts_fts) LIMIT ?",
+                    (rmatch, *vpar_f, *epar_f, max(limit * 2, POOL_MIN)),
+                )
+                for rank, r in enumerate(cur):
+                    add = rare_w / (60 + rank)
+                    rare_hits += 1
+                    if r["id"] in merged:
+                        merged[r["id"]][1] += add
+                    else:
+                        merged[r["id"]] = [dict(r), add]
+        finally:
+            con.close()
 
     if q.strip() and vec_w > 0:
         # vec_w=0 обязан означать «канала нет», а не «канал с нулевым вкладом»:
@@ -1913,7 +2015,7 @@ async def _recall_run(
     def _score(pair):
         return _final_score(pair, recency_w=recency_w, days=recency_days,
                             chat_w=chat_w, temporal_w=temporal_w,
-                            max_rrf=max_rrf)
+                            max_rrf=max_rrf, prio_w=prio_w)
 
     ordered = sorted(merged.values(), key=lambda x: -_score(x))
 
@@ -2160,10 +2262,12 @@ async def _recall_run(
         "as_of": as_of or "",
         # Честный промах: пустой запрос — это «дай свежее», непустой без
         # попаданий ни в одном канале — «не найдено», а не «вот что попало».
-        "matched": (not q.strip()) or bool(fts_hits or vec_hits or ent_map),
+        "matched": (not q.strip()) or bool(fts_hits or vec_hits or ent_map or rare_hits),
         "reason": ("empty_query" if not q.strip()
-                   else ("ok" if (fts_hits or vec_hits or ent_map) else "no_channel_hit")),
-        "channels": {"fts": fts_hits, "vector": vec_hits, "entity": len(ent_map)},
+                   else ("ok" if (fts_hits or vec_hits or ent_map or rare_hits)
+                         else "no_channel_hit")),
+        "channels": {"fts": fts_hits, "vector": vec_hits, "entity": len(ent_map),
+                     "rare": rare_hits},
         # Сколько слою досталось бюджета и сколько записей он занял. `used: 0` при
         # непустом cap — это не пустой слой, а «упёрлись в limit раньше».
         "layers": layer_info,
@@ -2192,6 +2296,9 @@ async def recall(
     rerank: bool = Query(False),
     rerank_n: int = Query(12, ge=2, le=40),
     chat_w: float = Query(1.0, ge=0.0, le=1.0),
+    prio_w: float = Query(PRIO_W, ge=0.0, le=1.0),
+    rare_w: float = Query(RARE_W, ge=0.0, le=3.0),
+    rare_df: int = Query(RARE_DF, ge=1, le=5000),
     traces: bool = Query(False),
     as_of: str = Query("", max_length=40),
     include_superseded: bool = Query(False),
@@ -2204,6 +2311,7 @@ async def recall(
                              temporal_w=temporal_w, layered=layers,
                              recency_w=recency_w, recency_days=recency_days,
                              rerank=rerank, rerank_n=rerank_n, chat_w=chat_w,
+                             prio_w=prio_w, rare_w=rare_w, rare_df=rare_df,
                              traces=traces, as_of=as_of,
                              include_superseded=include_superseded,
                              include_expired=include_expired,
