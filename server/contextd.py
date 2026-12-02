@@ -83,7 +83,8 @@ CREATE TABLE IF NOT EXISTS facts(
   source_line INTEGER NOT NULL DEFAULT 0,
   episode_id TEXT NOT NULL DEFAULT ''
 );
-CREATE UNIQUE INDEX IF NOT EXISTS ux_facts ON facts(topic, kind, text);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_facts
+  ON facts(topic, kind, text, source_path);
 CREATE INDEX IF NOT EXISTS ix_facts_topic ON facts(topic);
 CREATE TABLE IF NOT EXISTS fact_keys(
   fact_id INTEGER PRIMARY KEY,
@@ -290,6 +291,11 @@ def _nkey(text: str) -> str:
     «[ran tool: ...]» — без нормализации это три разных записи. Если после
     чистки не осталось ни слова, ключ делается уникальным, иначе весь мусор
     схлопнется в одну группу.
+
+    Источник в ключ не входит: одинаковый текст — один ключ. Различие файлов
+    решает вызывающий код, который видит `source_path` кандидатов: скрипт,
+    скопированный в два скила, получает две записи, а не одну на первый
+    пришедший (иначе `/source` по второму файлу пуст).
     """
     t = _TOOL_RX.sub(" ", text or "")
     t = _ROLE_RX.sub("", t).lower().replace("ё", "е")
@@ -741,6 +747,18 @@ def _migrate(con: sqlite3.Connection) -> None:
             print(f"contextd: миграция — facts.{name} (провенанс)", flush=True)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_episode ON facts(episode_id) "
                 "WHERE episode_id <> ''")
+    # Индекс уникальности до провенанса не различал файлы: одинаковый текст из
+    # двух скилов схлопывался в одну запись, и второй путь терялся. Пересобираем
+    # — на старой базе это единственный способ, `CREATE IF NOT EXISTS` старый
+    # индекс не тронет. Колонка source_path к этому месту уже добавлена.
+    row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name='ux_facts'"
+    ).fetchone()
+    if row and "source_path" not in (row[0] or ""):
+        con.execute("DROP INDEX ux_facts")
+        con.execute("CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path)")
+        con.commit()
+        print("contextd: миграция — ux_facts учитывает source_path", flush=True)
     con.execute("CREATE TABLE IF NOT EXISTS fact_entity(fact_id INTEGER NOT NULL, "
                 "entity TEXT NOT NULL, etype TEXT NOT NULL DEFAULT '', "
                 "weight REAL NOT NULL DEFAULT 1.0, PRIMARY KEY(fact_id, entity)) WITHOUT ROWID")
@@ -766,7 +784,7 @@ def _migrate(con: sqlite3.Connection) -> None:
     ).fetchone()[0]
     if missing:
         rows = con.execute(
-            "SELECT f.id, f.text, f.kind FROM facts f "
+            "SELECT f.id, f.text, f.kind, f.source_path FROM facts f "
             "LEFT JOIN fact_keys k ON k.fact_id=f.id WHERE k.fact_id IS NULL"
         ).fetchall()
         con.executemany(
@@ -1369,15 +1387,41 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
     try:
         # 0. точный повтор по содержимому (sha256): один и тот же файл, команда,
         # кусок рассуждения может прийти из разных сессий.
+        src = (item.source_path or "").strip()
         if sha:
-            hit = con.execute("SELECT fact_id FROM fact_hash WHERE sha=?", (sha,)).fetchone()
+            # Тот же текст из другого файла — другой факт. Скрипт, скопированный
+            # в два скила, не должен получать id первого: иначе `/source` по
+            # второму файлу пуст, а его путь склеен в один. Поэтому совпадение
+            # по sha засчитывается, когда источник тот же или у старой записи
+            # пути ещё нет (заливка до провенанса — дозаполняем).
+            hit = con.execute(
+                "SELECT h.fact_id, x.source_path FROM fact_hash h "
+                "JOIN facts x ON x.id=h.fact_id WHERE h.sha=? AND (x.source_path='' OR x.source_path=?)",
+                (sha, src),
+            ).fetchone()
             if hit:
                 _fill_provenance(con, hit["fact_id"], item)
                 con.commit()
                 return {"id": hit["fact_id"], "action": "sha-duplicate"}
         with _lock:
-            # 1. тот же факт в другой обёртке («U:», «>», пробелы, [ran tool: …])
-            hit = con.execute("SELECT fact_id FROM fact_keys WHERE nkey=?", (nk,)).fetchone()
+            # 1. тот же факт в другой обёртке («U:», «>», пробелы, [ran tool: …]).
+            # Кандидатов может быть несколько: одинаковый текст из разных файлов
+            # живёт отдельными записями. Берём с тем же путём; если такого нет —
+            # запись без пути (дозаполним); иначе это другой источник, новый факт.
+            cands = con.execute(
+                "SELECT k.fact_id, x.source_path FROM fact_keys k "
+                "JOIN facts x ON x.id=k.fact_id WHERE k.nkey=? ORDER BY x.id", (nk,)
+            ).fetchall()
+            hit = None
+            if cands:
+                same = [c for c in cands if src and c["source_path"] == src]
+                blank = [c for c in cands if not c["source_path"]]
+                if same:
+                    hit = same[0]
+                elif not src:
+                    hit = cands[0]
+                elif blank:
+                    hit = blank[0]
             if hit:
                 fid = hit["fact_id"]
                 con.execute(
@@ -1444,7 +1488,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "created_at,updated_at,valid_from,expires_at,review_after,"
                     "source_path,source_line,episode_id) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(topic,kind,text) DO UPDATE SET "
+                    "ON CONFLICT(topic,kind,text,source_path) DO UPDATE SET "
                     "tags=excluded.tags, source=excluded.source, "
                     "pinned=max(facts.pinned, excluded.pinned), "
                     "priority=max(facts.priority, excluded.priority), "

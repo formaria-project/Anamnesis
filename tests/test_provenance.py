@@ -83,6 +83,11 @@ def test_migration_adds_columns_to_old_db(tmp_path, mod):
     i = old_schema.index("  ent_at TEXT,")
     j = old_schema.index(");", i)
     old_schema = old_schema[:i] + "  ent_at TEXT" + nl + old_schema[j:]
+    # Индекс уникальности в текущей схеме уже учитывает source_path — в «старой»
+    # его быть не может, иначе executescript упадёт на отсутствующей колонке.
+    old_schema = old_schema.replace(
+        "ON facts(topic, kind, text, source_path)", "ON facts(topic, kind, text)"
+    )
 
     path = tmp_path / "old.db"
     con = sqlite3.connect(path)

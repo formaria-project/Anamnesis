@@ -28,9 +28,20 @@ CREATE TABLE facts(
   duplicate_count INTEGER NOT NULL DEFAULT 0,  -- сколько раз приезжала повторно
   revision_count INTEGER NOT NULL DEFAULT 0    -- какая это версия утверждения
 );
-CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text);   -- точный дубль невозможен
+CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path);
 CREATE INDEX ix_facts_topic ON facts(topic);
 CREATE INDEX ix_facts_priority ON facts(priority DESC);
+
+**`source_path` — часть идентичности.** Один и тот же чанк из двух файлов
+(скрипт, скопированный в два скила; синхронизированные копии
+`~/.config/opencode/skills` и `~/AppData/Local/hermes/skills`) — две записи, а не
+одна. Иначе второй файл получал id первого, `/source` по нему отвечал
+`not_indexed`, а путь оставался один — на первый пришедший. Запись без пути
+(ручной `/remember`, чат) дедуплицируется по тексту, как раньше.
+
+Индекс `ux_facts` пересобирается миграцией на старте, если в нём нет
+`source_path`: `CREATE UNIQUE INDEX IF NOT EXISTS` старый индекс не тронет,
+нужен явный `DROP`.
 
 -- нормализованный ключ «того же самого факта»
 CREATE TABLE fact_keys(
