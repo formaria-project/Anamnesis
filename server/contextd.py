@@ -74,7 +74,14 @@ CREATE TABLE IF NOT EXISTS facts(
   review_after TEXT,
   duplicate_count INTEGER NOT NULL DEFAULT 0,
   revision_count INTEGER NOT NULL DEFAULT 0,
-  ent_at TEXT
+  ent_at TEXT,
+  -- Провенанс до чанка. source говорит «кто прислал» (skills-index, chat),
+  -- а эти три — откуда буквально: файл, строка начала чанка и эпизод
+  -- (сессия, документ), чтобы из выдачи можно было открыть источник, а не
+  -- поверить на слово. Пустые значения = источник не записан.
+  source_path TEXT NOT NULL DEFAULT '',
+  source_line INTEGER NOT NULL DEFAULT 0,
+  episode_id TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_facts ON facts(topic, kind, text);
 CREATE INDEX IF NOT EXISTS ix_facts_topic ON facts(topic);
@@ -716,6 +723,17 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.commit()
         print("contextd: миграция — facts.ent_at (сущности)", flush=True)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_ent ON facts(id) WHERE ent_at IS NULL")
+    # Провенанс до чанка. Колонки добавляются пустыми: у старых записей пути
+    # нет, и выдумывать его нельзя — пустая строка честно говорит «неизвестно».
+    for name, ddl in (("source_path", "TEXT NOT NULL DEFAULT ''"),
+                      ("source_line", "INTEGER NOT NULL DEFAULT 0"),
+                      ("episode_id", "TEXT NOT NULL DEFAULT ''")):
+        if name not in cols:
+            con.execute(f"ALTER TABLE facts ADD COLUMN {name} {ddl}")
+            con.commit()
+            print(f"contextd: миграция — facts.{name} (провенанс)", flush=True)
+    con.execute("CREATE INDEX IF NOT EXISTS ix_facts_episode ON facts(episode_id) "
+                "WHERE episode_id <> ''")
     con.execute("CREATE TABLE IF NOT EXISTS fact_entity(fact_id INTEGER NOT NULL, "
                 "entity TEXT NOT NULL, etype TEXT NOT NULL DEFAULT '', "
                 "weight REAL NOT NULL DEFAULT 1.0, PRIMARY KEY(fact_id, entity)) WITHOUT ROWID")
@@ -1258,6 +1276,12 @@ class RememberIn(BaseModel):
     ttl_days: int | None = None      # переопределить срок жизни
     expires_at: str = ""             # явная дата протухания (ISO)
     review_after: str = ""           # явная дата ревью (ISO)
+    # Провенанс до чанка: откуда буквально пришла строка. Индексаторы обязаны
+    # заполнять хотя бы source_path — иначе из выдачи нельзя открыть источник
+    # и проверить, что запись не переврала файл.
+    source_path: str = Field("", max_length=512)
+    source_line: int = Field(0, ge=0)          # строка начала чанка, 1-based
+    episode_id: str = Field("", max_length=128)  # сессия или документ целиком
 
 
 class BulkIn(BaseModel):
@@ -1277,6 +1301,25 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="contextd", version="0.2.0", lifespan=lifespan)
+
+
+def _fill_provenance(con, fid: int, item: "RememberIn") -> None:
+    """Дозаполнить провенанс уже существующей записи, не трогая непустые поля.
+
+    Нужно для повторов: индексатор, перезаливая тот же чанк, приносит путь и
+    строку, которых у записи не было (sha-дубль и «duplicate» выходят раньше
+    основного INSERT). Затирать известный источник нельзя — только пустые.
+    """
+    if not (item.source_path or item.source_line or item.episode_id):
+        return
+    con.execute(
+        "UPDATE facts SET "
+        "source_path=CASE WHEN source_path='' THEN ? ELSE source_path END, "
+        "source_line=CASE WHEN source_line=0 THEN ? ELSE source_line END, "
+        "episode_id=CASE WHEN episode_id='' THEN ? ELSE episode_id END "
+        "WHERE id=?",
+        (item.source_path, item.source_line, item.episode_id, fid),
+    )
 
 
 async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
@@ -1322,6 +1365,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
         if sha:
             hit = con.execute("SELECT fact_id FROM fact_hash WHERE sha=?", (sha,)).fetchone()
             if hit:
+                _fill_provenance(con, hit["fact_id"], item)
+                con.commit()
                 return {"id": hit["fact_id"], "action": "sha-duplicate"}
         with _lock:
             # 1. тот же факт в другой обёртке («U:», «>», пробелы, [ran tool: …])
@@ -1337,6 +1382,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "review_after=COALESCE(NULLIF(?,''), review_after) WHERE id=?",
                     (ts, tags, 1 if item.pinned else 0, prio, expires_at, review_after, fid),
                 )
+                _fill_provenance(con, fid, item)
                 con.commit()
                 if sha:
                     con.execute(
@@ -1388,18 +1434,30 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             if fid is None:
                 cur = con.execute(
                     "INSERT INTO facts(topic,kind,text,tags,source,pinned,priority,"
-                    "created_at,updated_at,valid_from,expires_at,review_after) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "created_at,updated_at,valid_from,expires_at,review_after,"
+                    "source_path,source_line,episode_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(topic,kind,text) DO UPDATE SET "
                     "tags=excluded.tags, source=excluded.source, "
                     "pinned=max(facts.pinned, excluded.pinned), "
                     "priority=max(facts.priority, excluded.priority), "
                     "updated_at=excluded.updated_at, "
                     "expires_at=COALESCE(excluded.expires_at, facts.expires_at), "
-                    "review_after=COALESCE(excluded.review_after, facts.review_after) "
+                    "review_after=COALESCE(excluded.review_after, facts.review_after), "
+                    # Повторная запись без провенанса не должна затирать уже
+                    # известный источник: «приехало из чата» не отменяет того,
+                    # что раньше запись пришла из конкретного файла.
+                    "source_path=CASE WHEN excluded.source_path<>'' "
+                    "THEN excluded.source_path ELSE facts.source_path END, "
+                    "source_line=CASE WHEN excluded.source_line>0 "
+                    "THEN excluded.source_line ELSE facts.source_line END, "
+                    "episode_id=CASE WHEN excluded.episode_id<>'' "
+                    "THEN excluded.episode_id ELSE facts.episode_id END "
                     "RETURNING id, (created_at = ?) AS created",
                     (topic, kind, text, tags, item.source, 1 if item.pinned else 0,
-                     prio, ts, ts, ts, expires_at or None, review_after or None, ts),
+                     prio, ts, ts, ts, expires_at or None, review_after or None,
+                     item.source_path or "", int(item.source_line or 0),
+                     item.episode_id or "", ts),
                 )
                 row = cur.fetchone()
                 fid = row["id"]
@@ -1579,7 +1637,7 @@ async def remember_bulk(body: BulkIn):
 # возвращаются в 'new' в _migrate(), порядок — по prio (важное раньше).
 
 PAYLOAD_KEYS = ("text", "topic", "kind", "tags", "source", "pinned", "priority",
-                "embed")
+                "embed", "source_path", "source_line", "episode_id")
 
 
 class IngestItem(BaseModel):
@@ -1591,6 +1649,9 @@ class IngestItem(BaseModel):
     sha: str = ""
     priority: int | None = None
     embed: bool = True
+    source_path: str = Field("", max_length=512)
+    source_line: int = Field(0, ge=0)
+    episode_id: str = Field("", max_length=128)
 
 
 class IngestIn(BaseModel):
@@ -1712,7 +1773,8 @@ async def ingest(body: IngestIn):
         rows.append((json.dumps(
             {"text": text, "topic": it.topic, "kind": it.kind, "tags": it.tags,
              "source": it.source, "sha": it.sha, "priority": prio,
-             "embed": bool(it.embed)},
+             "embed": bool(it.embed), "source_path": it.source_path,
+             "source_line": it.source_line, "episode_id": it.episode_id},
             ensure_ascii=False), prio, ts))
     con = _conn()
     try:
@@ -2209,6 +2271,12 @@ async def _recall_run(
                 "duplicate_count": fact.get("duplicate_count") or 0,
                 "revision_count": fact.get("revision_count") or 0,
                 "superseded_by": fact.get("superseded_by"),
+                # Провенанс: откуда строка пришла буквально. Пустая строка —
+                # источник не записан (старые записи, ручной /remember).
+                "source": fact.get("source") or "",
+                "source_path": fact.get("source_path") or "",
+                "source_line": fact.get("source_line") or 0,
+                "episode_id": fact.get("episode_id") or "",
                 # ent=1 — факт пришёл (или подтвердился) каналом сущностей:
                 # точное совпадение идентификатора. Хуку это нужно, чтобы
                 # пропустить такой хит мимо порога min_score.

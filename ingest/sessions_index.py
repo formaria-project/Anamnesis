@@ -125,19 +125,30 @@ def fences(text: str):
             yield (m.group(1) or "").strip() or "text", code
 
 
-def entry(text: str, topic: str, kind: str, tags: str, embed: bool = True) -> dict:
+def entry(text: str, topic: str, kind: str, tags: str, embed: bool = True,
+          episode_id: str = "", source_path: str = "", source_line: int = 0) -> dict:
+    """Запись для /ingest.
+
+    Провенанс здесь не файловый: источник — база сессий, поэтому source_line
+    всегда 0, а точная привязка идёт через episode_id (id сессии) и tags
+    (`m<id>` — номер сообщения). Выдавать номер строки в тексте сообщения
+    значило бы называть строкой файла то, что ею не является.
+    """
     return {"text": text, "topic": topic, "kind": kind, "tags": tags, "source": SOURCE,
-            "sha": sha(text), "embed": embed}
+            "sha": sha(text), "embed": embed, "episode_id": episode_id,
+            "source_path": source_path, "source_line": source_line}
 
 
-def code_items(path: str, code: str, lang: str, tags: str, out: list, cap: int = 12) -> None:
+def code_items(path: str, code: str, lang: str, tags: str, out: list,
+               cap: int = 12, episode_id: str = "") -> None:
     """Код → чанки kind=code с sha256 по каждому чанку."""
     slug = re.sub(r"[^A-Za-z0-9_.\-]+", "-", os.path.basename(path or "snippet"))[:40] or "snippet"
     head = f"# {path or 'фрагмент ответа'}" + (f" [{lang}]" if lang else "")
-    for n, ch in enumerate(si.chunk_text(code), 1):
+    for n, (ch, _ln) in enumerate(si.chunk_text(code), 1):
         if n > cap:
             break
-        out.append(entry(f"{head}\n{ch}", f"code/{slug}", "code", tags))
+        out.append(entry(f"{head}\n{ch}", f"code/{slug}", "code", tags,
+                         episode_id=episode_id, source_path=DB))
 
 
 def pop_call(pending: list, name: str):
@@ -176,11 +187,13 @@ def session_items(c, sid: str, month: str, chat_id: int, trace_id: int) -> tuple
         if role in ("user", "assistant"):
             if mid > chat_id and len(text) >= MIN_MSG and not text.startswith(SKIP_PREFIX):
                 tag = "U" if role == "user" else "A"
-                for ch in si.chunk_text(text):
-                    items.append(entry(f"{tag}: {ch}", f"chat/{month}", "chat", tags))
+                for ch, _ln in si.chunk_text(text):
+                    items.append(entry(f"{tag}: {ch}", f"chat/{month}", "chat", tags,
+                                       episode_id=sid, source_path=DB))
             if mid > trace_id:
                 for lang, code in fences(text):
-                    code_items(f"{short}/{lang or 'snippet'}", code, lang, tags + "/fence", items)
+                    code_items(f"{short}/{lang or 'snippet'}", code, lang, tags + "/fence",
+                               items, episode_id=sid)
                 if reasoning:
                     think = redact(reasoning).strip()
                     if len(think) > MAX_REASONING:
@@ -189,9 +202,10 @@ def session_items(c, sid: str, month: str, chat_id: int, trace_id: int) -> tuple
                                  + "\n…[середина потока мыслей вырезана]…\n"
                                  + think[-REASONING_TAIL:])
                     if len(think) >= FENCE_MIN:
-                        for ch in si.chunk_text(think):
+                        for ch, _ln in si.chunk_text(think):
                             items.append(entry(ch, f"reasoning/{month}", "reasoning",
-                                               tags + "/think", embed=False))
+                                               tags + "/think", embed=False,
+                                               episode_id=sid, source_path=DB))
         elif role == "tool":
             if mid <= trace_id:
                 continue

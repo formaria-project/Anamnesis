@@ -126,40 +126,69 @@ def collect(limit: int | None = None) -> list[tuple[str, str, str]]:
 
 # ------------------------------------------------------------------ чанкер
 
-def chunk_text(text: str, size: int = CHUNK) -> list[str]:
+def chunk_text(text: str, size: int = CHUNK) -> list[tuple[str, int]]:
+    """Режет текст на чанки и возвращает (текст, номер первой строки, 1-based).
+
+    Строка нужна для провенанса: по ней из выдачи открывается место в файле,
+    а не «где-то в скиле». Считаем по исходнику до склейки блоков, поэтому
+    склеенные блоки дают строку первого из них.
+    """
     text = text.replace("\r\n", "\n").replace("\t", "    ")
-    blocks = [b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()]
-    out: list[str] = []
+    raw = text.split("\n")
+    blocks: list[tuple[int, str]] = []
+    i = 0
+    while i < len(raw):
+        if not raw[i].strip():
+            i += 1
+            continue
+        start = i + 1
+        buf: list[str] = []
+        while i < len(raw) and raw[i].strip():
+            buf.append(raw[i])
+            i += 1
+        blocks.append((start, "\n".join(buf)))
+
+    out: list[tuple[str, int]] = []
     cur = ""
-    for block in blocks:
+    cur_start = 1
+    for start, block in blocks:
         if len(cur) + len(block) + 2 <= size:
+            if not cur:
+                cur_start = start
             cur = f"{cur}\n\n{block}" if cur else block
             continue
         if cur:
-            out.append(cur)
+            out.append((cur, cur_start))
             cur = ""
         while len(block) > size:
             cut = block.rfind("\n", 0, size)
             if cut < size // 2:
                 cut = block.rfind(". ", 0, size)
                 cut = cut + 1 if cut > 0 else size
-            out.append(block[:cut].strip())
-            block = block[cut:].lstrip()
+            piece = block[:cut].strip()
+            out.append((piece, start))
+            rest = block[cut:]
+            body = rest.lstrip()
+            # строки, ушедшие в остаток вместе с оставшимся переводом строки,
+            # тоже сдвигают начало следующего чанка
+            start += (block[:cut] + rest[:len(rest) - len(body)]).count("\n")
+            block = body
         cur = block
+        cur_start = start
     if cur:
-        out.append(cur)
-    return [c for c in out if len(c) >= MIN_CHUNK]
+        out.append((cur, cur_start))
+    return [(c, ln) for c, ln in out if len(c) >= MIN_CHUNK]
 
 
-def make_chunks(path: str, skill: str, rel: str) -> list[str]:
+def make_chunks(path: str, skill: str, rel: str) -> list[tuple[str, int]]:
     with open(path, encoding="utf-8", errors="replace") as fh:
         text = fh.read()
     if not text.strip():
         return []
     head = f"{skill} · {rel}" if rel != "SKILL.md" else skill
-    chunks = chunk_text(text)
-    # в первом чанке держим frontmatter-заголовок, чтобы поиск ловил описание скила
-    return [f"[{head}]\n{c}" for c in chunks]
+    # заголовок повторяется в каждом чанке: без него чанк из середины файла
+    # не отвечает на вопрос «про что это», а поиск теряет имя скила
+    return [(f"[{head}]\n{c}", ln) for c, ln in chunk_text(text)]
 
 
 def file_hash(path: str) -> str:
@@ -280,8 +309,11 @@ def main() -> int:
         for start in range(0, len(chunks), BATCH):
             part = chunks[start:start + BATCH]
             items = [
-                {"text": c, "topic": topic, "kind": KIND, "source": SOURCE, "tags": rel}
-                for c in part
+                {"text": c, "topic": topic, "kind": KIND, "source": SOURCE, "tags": rel,
+                 # провенанс: файл, строка начала чанка, эпизод = сам скил
+                 "source_path": path, "source_line": ln,
+                 "episode_id": f"skill:{skill}"}
+                for c, ln in part
             ]
             ids, good, bad = push_items(items)
             new_ids += ids
