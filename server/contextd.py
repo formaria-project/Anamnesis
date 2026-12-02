@@ -327,6 +327,10 @@ ENT_W = float(os.environ.get("CONTEXTD_ENT_W", "0.8"))
 # не различает (sqlite, contextd, jaccard). Считается вживую от размера базы
 # только в /health; в канале — жёсткое число, чтобы SQL был одним запросом.
 ENT_MAX_DF = int(os.environ.get("CONTEXTD_ENT_MAX_DF", "92"))
+# Выдача без запроса: доля одного kind в пуле. В копии боевой базы свежие code
+# занимали 30 мест из 50, при порядке по priority — 48 из 50 constraint; кэп
+# держит разнообразие, не отдавая предпочтения ни тем, ни другим.
+EMPTY_KIND_CAP = float(os.environ.get("CONTEXTD_EMPTY_KIND_CAP", "0.35"))
 
 # --- temporal ---
 # Свежесть — надбавка внутри взвешенного RRF, а не четвёртый список каналов.
@@ -1920,14 +1924,49 @@ async def _recall_run(
                 "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f + " ORDER BY score LIMIT ?",
                 (match, *vpar_f, *epar_f, max(limit * 3, POOL_MIN)),
             )
+            for rank, r in enumerate(cur):
+                merged[r["id"]] = [dict(r), fts_w / (60 + rank)]
         else:
+            # Пустой запрос — это «дай базовый контекст», а не «последнее».
+            # Раньше здесь стоял ORDER BY updated_at DESC, и свежие записи
+            # класса code забирали 30 из 50 мест (замер на копии боевой базы:
+            # code 30, settings 17, constraint 2). Правила и решения полезнее
+            # в начале сессии, чем случайный свежий кусок кода, поэтому
+            # порядок по приоритету и частоте обращений, а однотипность
+            # ограничена кэпом на kind: иначе 48 мест занимают constraint.
+            pool = max(limit * 3, POOL_MIN)
+            cap = max(1, math.ceil(pool * EMPTY_KIND_CAP))
             cur = con.execute(
                 "SELECT * FROM facts WHERE 1=1" + skip_b + valid_b + exp_b +
-                " ORDER BY pinned DESC, updated_at DESC LIMIT ?",
-                (*vpar_b, *epar_b, max(limit * 3, POOL_MIN)),
+                " ORDER BY pinned DESC, priority DESC, hits DESC, updated_at DESC LIMIT ?",
+                (*vpar_b, *epar_b, max(pool * 8, 400)),
             )
-        for rank, r in enumerate(cur):
-            merged[r["id"]] = [dict(r), fts_w / (60 + rank)]
+            picked: list = []
+            rest: list = []
+            seen: dict[str, int] = {}
+            for r in cur:
+                k = r["kind"]
+                if seen.get(k, 0) < cap:
+                    seen[k] = seen.get(k, 0) + 1
+                    picked.append(r)
+                else:
+                    rest.append(r)
+            # Чередование по kind, а не пачками. Кэп ограничивает состав пула,
+            # но выдача — это первые `limit` строк, и при порядке «сначала все
+            # constraint» кэп ничего не меняет: 10 из 20 мест занимали правила.
+            # По кругу каждый класс даёт по одной записи, порядок внутри класса
+            # сохранён (свежесть и частота обращений).
+            groups: dict[str, list] = {}
+            for r in picked:
+                groups.setdefault(r["kind"], []).append(r)
+            mixed: list = []
+            while groups:
+                for k in list(groups):
+                    mixed.append(groups[k].pop(0))
+                    if not groups[k]:
+                        del groups[k]
+            for rank, r in enumerate((mixed + rest)[:pool]):
+                merged[r["id"]] = [dict(r), fts_w / (60 + rank)]
         fts_hits = len(merged)
     finally:
         con.close()
@@ -2286,9 +2325,9 @@ async def recall(
     max_chars: int = Query(250, ge=60, le=8000),
     per_topic: int = Query(2, ge=1, le=50),
     dedup: bool = Query(True),
-    fts_w: float = Query(0.3, ge=0.0, le=5.0),
-    vec_w: float = Query(1.0, ge=0.0, le=5.0),
-    ent_w: float = Query(0.8, ge=0.0, le=5.0),
+    fts_w: float = Query(FTS_W, ge=0.0, le=5.0),
+    vec_w: float = Query(VEC_W, ge=0.0, le=5.0),
+    ent_w: float = Query(ENT_W, ge=0.0, le=5.0),
     temporal_w: float = Query(TEMPORAL_W, ge=0.0, le=0.08),
     layers: bool = Query(LAYER_MODE_DEFAULT),
     recency_w: float = Query(0.0, ge=0.0, le=2.0),
