@@ -164,11 +164,31 @@ def _ensure_qdrant() -> bool:
         return False
     try:
         with httpx.Client(timeout=5) as c:
+            r = c.get(f"{QDRANT_URL}/collections/{QCOLL}")
+            if r.status_code < 300:
+                # Коллекция есть. Но «есть» не значит «наполнена»: пустая или
+                # почти пустая переключит поиск на себя и он рухнет. На проде
+                # так и вышло — 25 точек против 29 015 в sqlite-vec.
+                try:
+                    pts = int((r.json().get("result") or {}).get("points_count") or 0)
+                except Exception:
+                    pts = 0
+                floor = int(os.environ.get("CONTEXTD_QDRANT_MIN_POINTS", "1000"))
+                if pts < floor:
+                    print(
+                        f"contextd: qdrant collection {QCOLL} has {pts} points "
+                        f"(< {floor}) — остаюсь на sqlite-vec, залейте векторы /reindex",
+                        flush=True,
+                    )
+                    return False
+                return True
             r = c.put(
                 f"{QDRANT_URL}/collections/{QCOLL}",
                 json={"vectors": {"size": EMBED_DIM, "distance": "Cosine"}},
             )
-            return r.status_code < 300
+            # 409 — коллекция уже создана (повторный PUT к существующей). Это
+            # доступность, а не отказ; раньше из-за этого qdrant молча выключался.
+            return r.status_code < 300 or r.status_code == 409
     except Exception as exc:
         print(f"contextd: qdrant unavailable ({exc})", flush=True)
         return False
