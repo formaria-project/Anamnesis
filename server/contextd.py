@@ -1022,6 +1022,9 @@ def _fts_total(con: sqlite3.Connection | None) -> int:
 
 
 _PHRASE_DF: dict[tuple[str, str], tuple[float, int]] = {}
+# Предел, как у `_DF_CACHE`: без него словарь рос монотонно (истёкшие записи
+# проверяются только при чтении того же ключа), и долгий процесс копил его вечно.
+_PHRASE_DF_MAX = 20_000
 # Слова вопроса, которые редки по df, но указателем не являются: «напомни»
 # встречается в переписке реже, чем идентификатор детали, и без этого списка
 # канал поднимал бы случайные реплики.
@@ -1079,6 +1082,10 @@ def _phrase_df(con: sqlite3.Connection, phrase: str) -> int:
                             ('"' + phrase.replace('"', '""') + '"',)).fetchone()[0])
     except sqlite3.Error:
         n = 0
+    if len(_PHRASE_DF) >= _PHRASE_DF_MAX:
+        # Чистим целиком, как у `_DF_CACHE`: LRU на горячем пути поиска дороже,
+        # чем потерять кеш и посчитать частоты заново.
+        _PHRASE_DF.clear()
     _PHRASE_DF[key] = (now, n)
     return n
 
