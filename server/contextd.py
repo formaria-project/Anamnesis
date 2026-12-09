@@ -2735,12 +2735,35 @@ async def episode(
 async def context(
     budget: int = Query(DEFAULT_BUDGET, ge=100, le=8000),
     pinned_only: bool = False,
+    include_superseded: bool = False,
+    include_expired: bool = False,
+    traces: bool = False,
 ):
+    """Постоянный блок «что известно» — только живое и содержательное.
+
+    До этой правки здесь был `SELECT * FROM facts` без фильтров: в блок
+    попадали погашенные утверждения (устаревшие решения), протухшее по TTL и
+    следы хода, которых `/recall` сознательно не выдаёт. То есть «всегда
+    включённый контекст» мог утверждать то, что уже перестало быть правдой.
+    История и следы доступны явными флагами, как в `/recall`.
+    """
+    conds, args = ["text<>''"], []
+    if pinned_only:
+        conds.append("pinned=1")
+    if not include_superseded:
+        conds.append("invalid_at IS NULL")
+    if not include_expired:
+        conds.append("(expires_at IS NULL OR expires_at='' OR expires_at>?)")
+        args.append(_now())
+    if not traces and TRACE_KINDS:
+        marks = ",".join("?" * len(TRACE_KINDS))
+        conds.append(f"kind NOT IN ({marks})")
+        args.extend(sorted(TRACE_KINDS))
     con = _conn()
     try:
-        where = "WHERE pinned=1" if pinned_only else ""
         rows = [dict(r) for r in con.execute(
-            f"SELECT * FROM facts {where} ORDER BY pinned DESC, updated_at DESC LIMIT 300"
+            f"SELECT * FROM facts WHERE {' AND '.join(conds)} "
+            "ORDER BY pinned DESC, updated_at DESC LIMIT 300", args
         )]
     finally:
         con.close()
