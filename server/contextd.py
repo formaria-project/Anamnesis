@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import struct
+import sys
 import time
 import threading
 import unicodedata
@@ -1313,6 +1314,34 @@ def require_token(request: Request) -> None:
         raise HTTPException(status_code=401, detail="invalid or missing token")
 
 
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def _check_exposure() -> None:
+    """Не подниматься с пустым токеном на внешнем адресе.
+
+    Пустой `CONTEXTD_TOKEN` штатно выключает проверку токена — это нужно тестам.
+    В бою так нельзя: пропущенная строка в env-файле превращает службу памяти в
+    открытую книгу для всей сети. Поэтому смотрим, на каком адресе слушаем:
+    loopback (или запуск без `--host`, как у TestClient) — можно, любой другой
+    адрес без токена — отказ на старте, с понятным сообщением в журнале.
+    """
+    if TOKEN:
+        return
+    host = ""
+    argv = sys.argv[1:]
+    for i, arg in enumerate(argv):
+        if arg == "--host" and i + 1 < len(argv):
+            host = argv[i + 1]
+        elif arg.startswith("--host="):
+            host = arg.split("=", 1)[1]
+    if host and host not in LOOPBACK_HOSTS:
+        raise RuntimeError(
+            "contextd: CONTEXTD_TOKEN пуст, а служба слушает %s — это открытая "
+            "память для всей сети. Задайте токен в env-файле или слушайте "
+            "127.0.0.1." % host)
+
+
 class RememberIn(BaseModel):
     text: str = Field(min_length=1)
     topic: str = "general"
@@ -1339,6 +1368,7 @@ class BulkIn(BaseModel):
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    _check_exposure()
     init_db()
     global _wake
     _wake = asyncio.Event()

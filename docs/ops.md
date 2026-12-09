@@ -36,6 +36,11 @@ CONTEXTD_VEC_W=0.5
 python3 -c 'import secrets;print(secrets.token_urlsafe(32))'
 ```
 
+Пустой `CONTEXTD_TOKEN` штатно выключает проверку токена (это для тестов), но
+на внешнем адресе служба с ним **не стартует**: `_check_exposure()` в `lifespan`
+видит `--host 0.0.0.0` без токена и падает с сообщением в журнале. Так пропущенная
+строка в env-файле — это отказ стартовать, а не открытая память для всей сети.
+
 Юнит `deploy/contextd.service`: `Restart=always`, `StartLimitBurst=5`,
 `EnvironmentFile=/etc/contextd/contextd.env`, uvicorn с `--no-access-log`
 (доступ пишется в journal и там же теряется в шуме).
