@@ -688,6 +688,28 @@ def _priority_for(kind: str, pinned: bool) -> int:
     return PRIORITY_BY_KIND.get(kind, PRIORITY_DEFAULT)
 
 
+QUEUE_KEEP_DAYS = int(os.environ.get("CONTEXTD_QUEUE_KEEP_DAYS", "1"))
+
+
+def _queue_prune(con: sqlite3.Connection, days: int | None = None) -> int:
+    """Убрать из очереди строки, которые уже никто не разберёт.
+
+    Успешная строка удаляется сразу в `_queue_mark`, поэтому копятся только
+    `error` и застрявшие `running` (воркер упал посреди пачки). До этой правки
+    их подбирала лишь миграция на старте: между рестартами журнал рос, а на
+    боевой базе он дорос до 1,39 млн строк и 927 МБ против 61 МБ текста фактов.
+    `CONTEXTD_QUEUE_KEEP_DAYS=0` отключает снос.
+    """
+    keep = QUEUE_KEEP_DAYS if days is None else int(days)
+    if keep <= 0:
+        return 0
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=keep)).strftime("%Y-%m-%dT%H:%M:%S")
+    cur = con.execute(
+        "DELETE FROM ingest_queue WHERE state IN ('done','error','running') "
+        "AND coalesce(finished_at, started_at, created_at) < ?", (cutoff,))
+    return int(cur.rowcount or 0)
+
+
 def _migrate(con: sqlite3.Connection) -> None:
     """Доводит рабочую базу до текущей схемы. Идемпотентно, на каждом старте."""
     cols = {r[1] for r in con.execute("PRAGMA table_info(facts)")}
@@ -812,19 +834,9 @@ def _migrate(con: sqlite3.Connection) -> None:
     if orphan:
         con.execute("DELETE FROM fact_keys WHERE fact_id NOT IN (SELECT id FROM facts)")
         print(f"contextd: миграция — убрано {orphan} ключей от удалённых фактов", flush=True)
-    # Очередь была журналом: обработанные строки лежали вечно. На боевой базе это
-    # 1,39 млн строк и 927 МБ — больше, чем сами факты. Держим только хвост для
-    # диагностики: всё, что завершилось больше суток назад, не нужно никому.
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
-    stale = con.execute(
-        "SELECT count(*) FROM ingest_queue WHERE state IN ('done','error') "
-        "AND coalesce(finished_at, created_at) < ?", (cutoff,)
-    ).fetchone()[0]
+    # Хвост для диагностики: строки старше QUEUE_KEEP_DAYS суток не нужны никому.
+    stale = _queue_prune(con)
     if stale:
-        con.execute(
-            "DELETE FROM ingest_queue WHERE state IN ('done','error') "
-            "AND coalesce(finished_at, created_at) < ?", (cutoff,)
-        )
         con.commit()
         print(f"contextd: миграция — убрано {stale} старых строк очереди", flush=True)
     try:
@@ -1760,9 +1772,25 @@ def _queue_mark(qid: int, state: str, err: str = "") -> None:
         con.close()
 
 
+QUEUE_PRUNE_EVERY = float(os.environ.get("CONTEXTD_QUEUE_PRUNE_EVERY", "600"))
+
+
+def _queue_prune_pass() -> int:
+    """Снос хвоста своей короткой транзакцией — для вызова из воркера."""
+    con = _conn()
+    try:
+        with _lock:
+            n = _queue_prune(con)
+            con.commit()
+        return n
+    finally:
+        con.close()
+
+
 async def _queue_worker() -> None:
     global Q_DEFER
     print("contextd: ingest worker up", flush=True)
+    pruned_at = time.monotonic()
     while True:
         try:
             batch = _claim(Q_BATCH)
@@ -1771,6 +1799,14 @@ async def _queue_worker() -> None:
             await asyncio.sleep(2)
             continue
         if not batch:
+            if QUEUE_PRUNE_EVERY > 0 and time.monotonic() - pruned_at >= QUEUE_PRUNE_EVERY:
+                pruned_at = time.monotonic()
+                try:
+                    n = _queue_prune_pass()
+                    if n:
+                        print(f"contextd: queue pruned {n} stale rows", flush=True)
+                except Exception as exc:
+                    print(f"contextd: queue prune failed ({exc})", flush=True)
             try:
                 await asyncio.wait_for(_wake.wait(), timeout=2.0)
             except Exception:
