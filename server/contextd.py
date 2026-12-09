@@ -343,6 +343,11 @@ RARE_W = float(os.environ.get("CONTEXTD_RARE_W", "1.0"))
 RARE_DF = int(os.environ.get("CONTEXTD_RARE_DF", "20"))
 RECENCY_DAYS = float(os.environ.get("CONTEXTD_RECENCY_DAYS", "14"))
 CHAT_W = float(os.environ.get("CONTEXTD_CHAT_W", "1.0"))
+# Лимит обрезки для чанков истории чата. Замер 09.12.2026 на 50 реальных
+# вопросах: при общем лимите 250 символов hits@5 = 0.20, при 900 для chat —
+# 0.64 при той же латентности; ответ лежит в середине чанка, а не в первых
+# строках (docs/research/chat-chunking.md). 0 — обрезать как всё остальное.
+CHAT_MAX_CHARS = int(os.environ.get("CONTEXTD_CHAT_MAX_CHARS", "900"))
 ENT_W = float(os.environ.get("CONTEXTD_ENT_W", "0.8"))
 # Порог «хаба»: сущность, встречающаяся в базе чаще, чем в 1% фактов, ничего
 # не различает (sqlite, contextd, jaccard). Считается вживую от размера базы
@@ -906,6 +911,10 @@ def _shorten(text: str, limit: int) -> str:
     Суть записи почти всегда в первых строках, а чанки истории чата бывают по
     600–700 символов: одна такая запись съедала половину бюджета recall и
     вытесняла остальные. Обрезка — только в выдаче, в базе текст целый.
+
+    Для истории чата лимит другой (`CHAT_MAX_CHARS`): замер 09.12.2026 показал,
+    что ответ лежит в середине/хвосте чанка, и обрезка до 250 символов теряла
+    его в 44 случаях из 50 при неизменной латентности.
     """
     text = text or ""
     if limit <= 0 or len(text) <= limit:
@@ -914,7 +923,7 @@ def _shorten(text: str, limit: int) -> str:
     sp = cut.rfind(" ")
     if sp > int(limit * 0.6):
         cut = cut[:sp]
-    return cut.rstrip(" ,.;:-—") + " …"
+    return cut.rstrip(" ,.;:—-") + " …"
 
 
 def _db_key(con: sqlite3.Connection | None) -> str:
@@ -2085,6 +2094,7 @@ async def _recall_run(
     include_expired: bool = False,
     track_hits: bool = True,
     layered: bool = LAYER_MODE_DEFAULT,
+    chat_max_chars: int = CHAT_MAX_CHARS,
 ) -> dict:
     """Гибридный поиск: FTS (OR по словам) + вектор, RRF с весом priority.
 
@@ -2381,6 +2391,10 @@ async def _recall_run(
         # тексты до 180–220 символов и выбрасывал хвосты, где лежит ответ
         # (7 попаданий из 220 на gold-200).
         chars = max_chars if not layered else min(max_chars, LAYER_CHARS[layer])
+        if fact["kind"] == "chat" and chat_max_chars > chars:
+            # Замер 09.12.2026 (docs/research/chat-chunking.md): при лимите 250
+            # hits@5 по реальным вопросам 0.20, при 900 — 0.64, латентность та же.
+            chars = chat_max_chars
         text = _shorten(fact["text"], chars)
         line = f"[{topic}/{fact['kind']}] {text}"
         if layered:
@@ -2575,6 +2589,7 @@ async def recall(
     include_superseded: bool = Query(False),
     include_expired: bool = Query(False),
     track_hits: bool = Query(True),
+    chat_max_chars: int = Query(CHAT_MAX_CHARS, ge=0, le=4000),
 ):
     return await _recall_run(q=q, limit=limit, budget=budget, max_chars=max_chars,
                              per_topic=per_topic, dedup=dedup, fts_w=fts_w, vec_w=vec_w,
@@ -2586,6 +2601,7 @@ async def recall(
                              traces=traces, as_of=as_of,
                              include_superseded=include_superseded,
                              include_expired=include_expired,
+                             chat_max_chars=chat_max_chars,
                              track_hits=track_hits)
 
 
