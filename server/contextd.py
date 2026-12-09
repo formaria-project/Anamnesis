@@ -849,6 +849,18 @@ def _migrate(con: sqlite3.Connection) -> None:
                   flush=True)
     except sqlite3.Error:
         pass
+    try:
+        # sha-строки, оставшиеся от удалённых фактов: держат sha мёртвого id и
+        # мешают новой записи занять место в fact_hash (INSERT OR IGNORE).
+        orphan_hash = con.execute(
+            "SELECT count(*) FROM fact_hash WHERE fact_id NOT IN (SELECT id FROM facts)"
+        ).fetchone()[0]
+        if orphan_hash:
+            con.execute("DELETE FROM fact_hash WHERE fact_id NOT IN (SELECT id FROM facts)")
+            print(f"contextd: миграция — убрано {orphan_hash} sha-строк от удалённых фактов",
+                  flush=True)
+    except sqlite3.Error:
+        pass
     con.commit()
 
 
@@ -1725,6 +1737,14 @@ Q_BATCH = int(os.environ.get("CONTEXTD_Q_BATCH", "16"))
 
 
 def _claim(n: int) -> list:
+    """Взять до n задач. Битую строку снимаем с разбора, а не вешаем в running.
+
+    Раньше `state='running'` коммитился для всей пачки, и только потом шёл
+    `json.loads`. Один испорченный payload ронял разбор всей пачки: строки
+    висели в `running` до рестарта, `_migrate` возвращал их в `new`, и цикл
+    повторялся на каждом старте. Поэтому сначала разбираем, потом помечаем:
+    нечитаемое — в `error` с причиной, остальное — в работу.
+    """
     con = _conn()
     try:
         with _lock:
@@ -1734,12 +1754,32 @@ def _claim(n: int) -> list:
             ).fetchall()
             if not rows:
                 return []
-            con.executemany(
-                "UPDATE ingest_queue SET state='running', started_at=?, tries=tries+1 WHERE id=?",
-                [(_now(), r["id"]) for r in rows],
-            )
+            parsed: list = []
+            bad: list = []
+            for r in rows:
+                try:
+                    payload = json.loads(r["payload"])
+                except ValueError:
+                    bad.append((r["id"], "bad payload: not JSON"))
+                    continue
+                if not isinstance(payload, dict):
+                    bad.append((r["id"], "bad payload: not an object"))
+                    continue
+                parsed.append((int(r["id"]), payload))
+            if bad:
+                ts = _now()
+                con.executemany(
+                    "UPDATE ingest_queue SET state='error', err=?, finished_at=? WHERE id=?",
+                    [(err, ts, qid) for qid, err in bad],
+                )
+            if parsed:
+                con.executemany(
+                    "UPDATE ingest_queue SET state='running', started_at=?, tries=tries+1 "
+                    "WHERE id=?",
+                    [(_now(), qid) for qid, _ in parsed],
+                )
             con.commit()
-        return [(r["id"], json.loads(r["payload"])) for r in rows]
+        return parsed
     finally:
         con.close()
 
@@ -2702,7 +2742,7 @@ def _purge_facts(ids: list[int]) -> int:
             deleted = con.execute(f"DELETE FROM facts WHERE id IN ({marks})", ids).rowcount
             con.commit()
             for fid in ids:
-                for tbl in ("fact_vec", "fact_keys", "fact_entity"):
+                for tbl in ("fact_vec", "fact_keys", "fact_entity", "fact_hash"):
                     try:
                         con.execute(f"DELETE FROM {tbl} WHERE fact_id=?", (fid,))
                     except Exception:
@@ -2874,6 +2914,13 @@ async def forget(id: int | None = None, topic: str | None = None):
                     con.execute("DELETE FROM fact_entity WHERE fact_id=?", (fid,))
                 except Exception:
                     pass
+                try:
+                    # sha-строка переживала удаление: повторная запись того же
+                    # текста не могла занять своё место в fact_hash и теряла
+                    # sha-дедуп навсегда.
+                    con.execute("DELETE FROM fact_hash WHERE fact_id=?", (fid,))
+                except Exception:
+                    pass
             con.commit()
     finally:
         con.close()
@@ -2931,6 +2978,10 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
                 ph = ",".join("?" * len(part))
                 con.execute(f"DELETE FROM facts WHERE id IN ({ph})", part)
                 con.execute(f"DELETE FROM fact_keys WHERE fact_id IN ({ph})", part)
+                try:
+                    con.execute(f"DELETE FROM fact_hash WHERE fact_id IN ({ph})", part)
+                except Exception:
+                    pass
                 try:
                     con.execute(f"DELETE FROM fact_entity WHERE fact_id IN ({ph})", part)
                 except Exception:

@@ -194,9 +194,19 @@ select (select count(*) from facts) as facts,
 select count(*) from fact_keys where fact_id not in (select id from facts);
 -- 0
 
+select count(*) from fact_hash where fact_id not in (select id from facts);
+-- 0
+
 select count(*) from facts where priority not between 1 and 100;
 -- 0
 ```
+
+`fact_hash` — таблица sha-дедупа, и строка в ней живёт ровно столько, сколько её
+факт: `/forget`, `/source/forget`, `/dedupe` и `_purge_facts` удаляют её вместе с
+`fact_keys`, а `_migrate()` сносит сирот на старте. Без этого `INSERT OR IGNORE`
+не мог занять место в `fact_hash` для повторно добавленного текста — sha-дедуп
+для этого текста ломался навсегда, а таблица копила строки-трупы
+(`tests/test_fact_hash.py`).
 
 Про `fact_vec` — отдельный разговор.
 
