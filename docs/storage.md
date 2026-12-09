@@ -26,7 +26,11 @@ CREATE TABLE facts(
   expires_at TEXT,                        -- когда перестаёт выдаваться (NULL = бессрочно)
   review_after TEXT,                      -- когда показать на ревью
   duplicate_count INTEGER NOT NULL DEFAULT 0,  -- сколько раз приезжала повторно
-  revision_count INTEGER NOT NULL DEFAULT 0    -- какая это версия утверждения
+  revision_count INTEGER NOT NULL DEFAULT 0,   -- какая это версия утверждения
+  ent_at TEXT,                -- когда посчитаны сущности (NULL = ещё нет)
+  source_path TEXT,           -- файл-источник чанка (часть идентичности)
+  source_line INTEGER,        -- строка начала чанка, 1-based
+  episode_id TEXT             -- сессия или документ целиком
 );
 CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path);
 CREATE INDEX ix_facts_topic ON facts(topic);

@@ -19,11 +19,16 @@ CONTEXTD_BUDGET=800
 CONTEXTD_EMBED_URL=http://127.0.0.1:8081/v1/embeddings
 CONTEXTD_EMBED_MODEL=bge-m3
 CONTEXTD_EMBED_DIM=1024
-CONTEXTD_FTS_W=0.3
-CONTEXTD_VEC_W=1.0
+CONTEXTD_FTS_W=1.0
+CONTEXTD_VEC_W=0.5
 # CONTEXTD_RERANK_URL=http://127.0.0.1:8083/rerank
 # CONTEXTD_QDRANT_URL=http://127.0.0.1:6333
 ```
+
+Веса `1.0 / 0.5` — дефолты кода. Пара `0.3 / 1.0` встречается в ранних замерах
+и старых конфигах: это прежний дефолт, снятый после замеров
+`docs/research/measurement-traps.md` §4.6. Переопределять их без своего замера
+не стоит — состав выдачи меняется заметно.
 
 Токен генерируется один раз:
 
