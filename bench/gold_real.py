@@ -62,7 +62,8 @@ text+topic+tags). hits@1 / hits@5 — доли кейсов, MRR — средн�
 Режимы и коды возврата
 ----------------------
 0 — прогон/сравнение прошли; 1 — hits@5 ниже `--fail-under`; 2 — ошибка
-входа (файл, параметры, токен, недоступный /health).
+входа (файл, параметры, токен, недоступный /health, все запросы упали).
+В режиме сравнения двух файлов гейт применяется ко второму (текущему).
 """
 from __future__ import annotations
 
@@ -783,11 +784,14 @@ def print_comparison(diff: dict, baseline_label: str,
 
 def write_json(path: str, document: dict) -> None:
     directory = os.path.dirname(os.path.abspath(path))
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(document, fh, ensure_ascii=False, indent=1)
-        fh.write("\n")
+    try:
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(document, fh, ensure_ascii=False, indent=1)
+            fh.write("\n")
+    except OSError as exc:
+        raise CliError(f"--json {path}: не записывается ({exc})") from exc
     print(f"JSON: {path}")
 
 
