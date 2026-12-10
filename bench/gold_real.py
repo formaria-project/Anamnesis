@@ -355,10 +355,30 @@ def query_params(case: dict, args: argparse.Namespace,
 # --- HTTP --------------------------------------------------------------------
 
 def recall_once(base: str, token: str, params: dict[str, str],
-                timeout: float, retries: int) -> tuple[dict | None, float, str | None]:
-    """Один GET /recall. Возвращает (тело, латентность мс, ошибка|None)."""
-    url = f"{base}/recall?" + urllib.parse.urlencode(params)
-    request = urllib.request.Request(url, headers={"X-Context-Token": token})
+                timeout: float, retries: int,
+                endpoint: str = "recall") -> tuple[dict | None, float, str | None]:
+    """Один запрос к сервису: GET /recall или POST /recall_hook.
+
+    `endpoint="hook"` нужен, чтобы мерить путь, которым реально ходит агент:
+    у хука свои дефолты (limit/budget/max_chars) и своя пост-фильтрация по
+    основам слов, поэтому подменять его `/recall` нельзя.
+    """
+    if endpoint == "hook":
+        body_in = json.dumps({
+            "q": params.get("q", ""),
+            "limit": as_int(params.get("limit")) or 4,
+            "budget": as_int(params.get("budget")) or 350,
+            "max_chars": as_int(params.get("max_chars")) or 900,
+            "min_score": float(params.get("min_score") or 0.015),
+            "stem_boost": float(params.get("stem_boost") or 0.02),
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            f"{base}/recall_hook", data=body_in, method="POST",
+            headers={"X-Context-Token": token,
+                     "Content-Type": "application/json"})
+    else:
+        url = f"{base}/recall?" + urllib.parse.urlencode(params)
+        request = urllib.request.Request(url, headers={"X-Context-Token": token})
     last_error = ""
     for attempt in range(retries + 1):
         started = time.perf_counter()
@@ -369,9 +389,9 @@ def recall_once(base: str, token: str, params: dict[str, str],
             try:
                 body = json.loads(raw.decode("utf-8", "replace"))
             except json.JSONDecodeError:
-                return None, ms, "ответ /recall не JSON"
+                return None, ms, f"ответ /{endpoint} не JSON"
             if not isinstance(body, dict):
-                return None, ms, f"ответ /recall не объект ({type(body).__name__})"
+                return None, ms, f"ответ /{endpoint} не объект ({type(body).__name__})"
             return body, ms, None
         except urllib.error.HTTPError as exc:
             ms = (time.perf_counter() - started) * 1000.0
@@ -464,10 +484,11 @@ def run_live(base: str, token: str, cases: list[dict],
     health = None if args.no_health else fetch_health(base, token, args.timeout)
 
     rows: list[dict] = []
+    endpoint = getattr(args, "endpoint", "recall") or "recall"
     for case in cases:
         body, ms, error = recall_once(base, token,
                                       query_params(case, args, weights, extra),
-                                      args.timeout, args.retries)
+                                      args.timeout, args.retries, endpoint)
         row: dict = {
             "i": case["i"],
             "q": case["q"],
@@ -486,8 +507,14 @@ def run_live(base: str, token: str, cases: list[dict],
             "top_score": None,
         }
         if error is None and body is not None:
-            items = body.get("items")
-            items = items if isinstance(items, list) else []
+            if endpoint == "hook":
+                # Хук отдаёт один текстовый блок, а не список записей: позиция
+                # иглы в нём — 1, если вообще нашлась.
+                context = str(body.get("context") or "")
+                items = [{"text": context, "topic": "", "tags": ""}] if context else []
+            else:
+                items = body.get("items")
+                items = items if isinstance(items, list) else []
             rank, item, how = match_rank(items, case)
             row.update({
                 "rank": rank,
@@ -897,7 +924,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="вес свежести 0..0.08 (по умолчанию — серверный)")
     parser.add_argument("--param", action="append", default=[], metavar="K=V",
                         help="доп. query-параметр /recall (можно несколько), "
-                             "например layers=false")
+                             "например layers=false; для --endpoint hook это "
+                             "min_score/stem_boost")
+    parser.add_argument("--endpoint", choices=("recall", "hook"), default="recall",
+                        help="что мерить: GET /recall (по умолчанию) или "
+                             "POST /recall_hook — реальный путь агента")
     parser.add_argument("--baseline", metavar="PATH",
                         help="сохранённый прогон (--json) для сравнения; "
                              "с --compare — первый из двух файлов")

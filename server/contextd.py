@@ -2660,6 +2660,7 @@ async def recall_hook(body: HookIn):
     res = await _recall_run(q=q, limit=max(body.limit * 3, 8),
                             budget=body.budget * 3,
                             max_chars=min(body.max_chars, 500),
+                            chat_max_chars=min(body.max_chars, CHAT_MAX_CHARS),
                             traces=body.traces, track_hits=False)
     q_stems = _stems(q)
     if not q_stems:
@@ -2684,7 +2685,12 @@ async def recall_hook(body: HookIn):
     lines: list[str] = []
     total = 0
     for _, overlap, it in scored[: body.limit]:
-        line = f"- [{it['topic']}] {_shorten(it['text'], per_line)}"
+        # Чат уже обрезан своим лимитом (`chat_max_chars`) внутри `_recall_run`;
+        # вторичная обрезка до `per_line` съедала ровно тот хвост, где лежит
+        # ответ: замер 10.12.2026 — hits 0.12 при per_line 225 против 0.64 при
+        # полноразмерной строке (docs/research/chat-chunking.md).
+        text = it["text"] if it["kind"] == "chat" else _shorten(it["text"], per_line)
+        line = f"- [{it['topic']}] {text}"
         if total + len(line) > body.max_chars and lines:
             continue
         total += len(line) + 1

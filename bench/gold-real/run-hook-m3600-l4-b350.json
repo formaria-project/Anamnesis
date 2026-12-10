@@ -1,0 +1,1006 @@
+{
+ "schema": "gold_real/1",
+ "mode": "live",
+ "generated_at": "2026-12-10T06:56:17+00:00",
+ "url": "http://192.168.88.161:8090",
+ "health": {
+  "ok": true,
+  "facts": 121434,
+  "pinned": 3,
+  "expired": 0,
+  "due_review": 0,
+  "with_ttl": 2,
+  "entities": 245560,
+  "entities_pending": 0,
+  "vectors": true,
+  "qdrant": false,
+  "qdrant_points": null,
+  "sqlite_vec": true,
+  "vec_error": "",
+  "vec_rows": 31965,
+  "vec_orphans": 0,
+  "metrics": {},
+  "db": "/srv/contextd/context.db"
+ },
+ "params": {
+  "limit": 4,
+  "budget": 350,
+  "max_chars": 3600,
+  "weights": {},
+  "extra": {},
+  "track_hits": false
+ },
+ "gold": {
+  "path": "bench\\gold-real\\gold-50-needle.json",
+  "n": 50
+ },
+ "metrics": {
+  "n": 50,
+  "hits@1": 0.64,
+  "hits@5": 0.64,
+  "mrr": 0.64,
+  "k5": 4,
+  "hits@1_n": 32,
+  "hits@5_n": 32,
+  "latency_ms": {
+   "median": 447.1,
+   "p90": 565.9,
+   "max": 784.1
+  },
+  "empty": 0,
+  "errors": 0,
+  "wall_s": 23.69
+ },
+ "cases": [
+  {
+   "i": 1,
+   "q": "так у меня вопрос всё что пишется тут остаётся только тут ? если я зайду в этот акк с другого пк то этот чат не появится ?",
+   "needles": [
+    "хранится локально на этом ПК"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 420.8,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 2,
+   "q": "какой порт у nextcloud снаружи? одной строкой",
+   "needles": [
+    "ответила `8444`"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 368.7,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 3,
+   "q": "он используется только для чата OpenCode, а в этом чате другой конфиг ?",
+   "needles": [
+    "OpenCode-файл не читается"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 474.1,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 4,
+   "q": "вот о чём я с тобой говорил про соответствии тех отверстий ? у тебя контекст ещё должен быть",
+   "needles": [
+    "не по прямоугольнику"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 606.3,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 5,
+   "q": "ладно забудь про координаты вопрос про нахождения видеокарты я какой называл - дословно",
+   "needles": [
+    "параллельно перегородке, лицом влево"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 445.3,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 6,
+   "q": "вызови memory_stats и скажи одной строкой сколько фактов в памяти srv-ai и сколько тем",
+   "needles": [
+    "45 фактов, 18 тем"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 514.9,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 7,
+   "q": "стой, а ты мне Hiddify не понял на сервере ?",
+   "needles": [
+    "Hiddify Manager v14.2.0"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 437.7,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 8,
+   "q": "Подожди, не раздувай. У нас же суть матер модели - это уже собрания конструкция из разных частей, верно ?",
+   "needles": [
+    "53 пары не «допуском»"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 443.3,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 9,
+   "q": "в памяти посмотри от srv-ai, данные должны быть. что мне тога вебку к srv-ai подключить ?",
+   "needles": [
+    "hostname: srv-ai"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 484.2,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 10,
+   "q": "глянь в памяти сведения про мой телик",
+   "needles": [
+    "настоящий Play Маркет не поднимается"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 473.6,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 11,
+   "q": "а напомни какие я варианты названия проекта предлагал",
+   "needles": [
+    "ELM — ease long memory"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 376.0,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 12,
+   "q": "в смысле обрезана ? у меня плата atx стандарт",
+   "needles": [
+    "неудачное слово"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 455.8,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 13,
+   "q": "так t-slot у нас 20 на 20 ?",
+   "needles": [
+    "паз 10 мм, сухари 10,4×10×5,4"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 707.3,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 14,
+   "q": "эта деталь сколько на сколько ?",
+   "needles": [
+    "obj_2` 20×56,57×56,57"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 390.3,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 15,
+   "q": "а посмотри что не так с программой, я вот выдавливаю одну из сторон и почему то не нажимается ок что бы потвердеть действие",
+   "needles": [
+    "Sketch_face_XP"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 565.9,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 16,
+   "q": "а почему скетч не лежит на Body1 ?",
+   "needles": [
+    "создавались `{origin,x_dir,y_dir}`"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 429.7,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 17,
+   "q": "слушай а в Fusion есть такое ? если нет давай тогда я продолжу работу во Fusion и смогу ли я потом это проект открыть в solidcraft",
+   "needles": [
+    "зрелое ядро (Autodesk ShapeManager)"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 506.9,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 18,
+   "q": "а ты к нему сможешь подключится ? лежит тут C:\\!1\\FusionPortable\\",
+   "needles": [
+    "напрямую подключиться к нему нельзя"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 784.1,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 19,
+   "q": "а что это за объекты obj_2, obj_5 ?",
+   "needles": [
+    "две пластины из набора Structure"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 546.4,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 20,
+   "q": "так а где я могу взять stl профиля 2020",
+   "needles": [
+    "библиотека STL в C:/Users/boot8"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 394.2,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 21,
+   "q": "а посмотри почему у меня solidCraft жрёт так много оперативы",
+   "needles": [
+    "1.55 ГБ резидентной памяти"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 420.8,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 22,
+   "q": "Вопрос у меня есть старенький пк на котором стоит i3-3240T, 32 гб озу и видео карта rx550 4g. вопрос таков могули я на нём развернуть какую нибудь локальную ии модель ?",
+   "needles": [
+    "локальный ИИ для лёгких задач"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 477.8,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 23,
+   "q": "какие модели я могу на нём поднять с учётом того что часть я могу сгрузить в озу",
+   "needles": [
+    "пропускная способность памяти"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 526.7,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 24,
+   "q": "то есть у меня процессор вразы быстрее видеокарты ?",
+   "needles": [
+    "112 ГБ/с памяти"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 409.4,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 25,
+   "q": "так а карточка Nvidia Tesla K40 за 6к тема ?",
+   "needles": [
+    "Kepler, sm_35"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 393.8,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 26,
+   "q": "так слушай а почуствую ли я разницу между 9b и 14b ?",
+   "needles": [
+    "не там, где ждёте"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 444.0,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 27,
+   "q": "ладно теперь такой вопрос что лучше купить и какой будет профит 2 карты р104-100 8гб - за 6к или 2 карты р102-100 10гб примерно за 10-12к?",
+   "needles": [
+    "дают ёмкость, а не скорость"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 607.2,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 28,
+   "q": "так слушай а насколько сильная разница между 14b q6 и 24b q4",
+   "needles": [
+    "24B выигрывает почти везде"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 422.7,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 29,
+   "q": "окей жду ответ слушай а rx 580 на 8 гб , шлапа ведь ? я насколько слышал старые amd под ии не взлетают",
+   "needles": [
+    "Не шлапа как карта"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 485.2,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 30,
+   "q": "а есть ли какой нибудь аналог tesla v100 16 gb из не дорогих ? к примеру какойнибудь костыль по типу P104",
+   "needles": [
+    "Это **CMP 100-210**"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 448.9,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 31,
+   "q": "какая видеокарта у нас в плане? ответь одной строкой",
+   "needles": [
+    "как тест всей цепочки"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 474.5,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 32,
+   "q": "у меня сейчас в локальной сети подключен микротик проверь он сброшен до зоводских",
+   "needles": [
+    "192.168.50.155"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 485.8,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 33,
+   "q": "а посмотри что с настройками микрота , потому что до микротика всё было нормально",
+   "needles": [
+    "ни VPN, ни прокси, ни mangle"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 522.1,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 34,
+   "q": "а может DDoS защита и просаживает мне интернет ?",
+   "needles": [
+    "315 Мбит/с"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 430.6,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 35,
+   "q": "да ну нахуй, серьезно ? я ж блять тебе об этом уже говорил. а тебя никак не напрягает что в сетевухе прописан только 1 адресс, а не на 2 ?!",
+   "needles": [
+    "в netplan только `.13`"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 428.4,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 36,
+   "q": "а посмотри что с микротиком по провду нет инета",
+   "needles": [
+    "как слеза комсомолки"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 559.7,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 37,
+   "q": "а проверька что у меня на телефоне стучится на китайские адреса",
+   "needles": [
+    "китайская прошивка, которая дома"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 449.6,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 38,
+   "q": "а чё там ipv6 открыто ?",
+   "needles": [
+    "провайдер его не выдаёт"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 359.8,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 39,
+   "q": "ты смотри зона ru оказывается довольна большая, а можем ли мы просто добавить все под сети ru региона и их отпинывать на домашний хостинг ?",
+   "needles": [
+    "86 КБ файла"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 430.4,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 40,
+   "q": "пойдёт а оно нормально будет печататся на принтере ?",
+   "needles": [
+    "просто нажал и пошло"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 406.0,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 41,
+   "q": "так ты же знаешь что у меня за 3д принтер ?",
+   "needles": [
+    "соплом 0.4, стол 220x220x220"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 422.3,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 42,
+   "q": "стой какая то халупа, у меня пытается печать в воздухе",
+   "needles": [
+    "голова поднята на Z=20"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 492.3,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 43,
+   "q": "что сперва лучше кофициент потока или скорость потока ?",
+   "needles": [
+    "сначала коэффициент потока"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 367.6,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 44,
+   "q": "так что за значение надо поправить в конфиге принтера которое отвечает за выдавливание прутка. помню что есть формула для вычисления этого числа. короче выдавливаешь 100 мм прутка и переешь затем что то с чем то умножаешь и правишь число. короче я выдавил 100 мм, но по факту выдавилось около 99 мм",
+   "needles": [
+    "Это `rotation_distance` в секции"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 577.0,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 45,
+   "q": "ты этот тест на каком потоке печатал ?",
+   "needles": [
+    "Итого максимум ~19.8 мм³/с"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 404.5,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 46,
+   "q": "так а температура для пластика из ocra ?",
+   "needles": [
+    "Orca берёт дефолт 80"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 388.6,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 47,
+   "q": "понял берем открытое а чё про это скажешь хуйня или нет Sunshine + Moonlight ? или тип для отклика можно скрестить несколько проектов в один, чисто пиздатого монстра собрать )",
+   "needles": [
+    "лучший опенсорс на планете"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 436.6,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 48,
+   "q": "посмотри что за странная фигня у меня к пк подключен микрофон по usb и он почему то отключается и подлкючается",
+   "needles": [
+    "Микрофон — Thronmax MDrill One Pro"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 553.8,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 49,
+   "q": "можно ли использовать obscura.sh как обычный браузер ?",
+   "needles": [
+    "без GUI, без адресной строки"
+   ],
+   "must_id": null,
+   "rank": 1,
+   "id": null,
+   "score": null,
+   "matched_by": "needle",
+   "ms": 347.1,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  },
+  {
+   "i": 50,
+   "q": "смотри нашел баг короче ингда почему-то в сесси чат листается вверх и нет проверки орфографии на русском языке",
+   "needles": [
+    "в самом приложении, не в конфиге"
+   ],
+   "must_id": null,
+   "rank": 0,
+   "id": null,
+   "score": null,
+   "matched_by": null,
+   "ms": 484.0,
+   "items": 1,
+   "reason": "",
+   "empty": false,
+   "error": null,
+   "top_id": null,
+   "top_score": null
+  }
+ ]
+}
