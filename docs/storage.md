@@ -213,6 +213,10 @@ select count(*) from facts where priority not between 1 and 100;
 для этого текста ломался навсегда, а таблица копила строки-трупы
 (`tests/test_fact_hash.py`).
 
+`meta` — служебные key/value: `embed_model` и `embed_dim` (какой моделью считаны
+векторы; расхождение с env поднимает `embed_mismatch` и блокирует инкрементальный
+`/reindex`, см. `docs/ops.md`), плюс будущие версии схемы.
+
 Про `fact_vec` — отдельный разговор.
 
 ## Известная утечка: векторы удалённых фактов

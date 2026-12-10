@@ -34,6 +34,14 @@ DEFAULT_BUDGET = int(os.environ.get("CONTEXTD_BUDGET", "800"))
 QDRANT_URL = os.environ.get("CONTEXTD_QDRANT_URL", "").strip().rstrip("/")
 QCOLL = os.environ.get("CONTEXTD_QDRANT_COLLECTION", "contextd")
 
+# Моделью, которой считаны векторы, нельзя управлять «на глаз»: у bge-m3 и
+# другой модели пространства несовместимы. Что записано в базе, а что в env —
+# сверяется на старте (`_sync_embed_meta`), и расхождение блокирует
+# инкрементальный `/reindex`, пока векторы не пересчитаны (`force=true`).
+EMBED_MODEL_STORED = ""
+EMBED_DIM_STORED = 0
+EMBED_MISMATCH = False
+
 # Следы хода (поток мыслей, вывод инструментов) — не факты: длинные простыни
 # вытесняют из /recall настоящие записи, поэтому в обычную выдачу они не идут.
 TRACE_KINDS = {"reasoning", "tool", "trace"}
@@ -141,11 +149,74 @@ CREATE TABLE IF NOT EXISTS fact_hash(
   kind TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
+-- Служебные метаданные базы: какой моделью считаны векторы, схема, версия.
+CREATE TABLE IF NOT EXISTS meta(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 """
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _meta_get(con: sqlite3.Connection, key: str) -> str:
+    try:
+        row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    except sqlite3.Error:
+        return ""
+    return str(row["value"]) if row else ""
+
+
+def _meta_set(con: sqlite3.Connection, key: str, value: object) -> None:
+    con.execute(
+        "INSERT INTO meta(key, value) VALUES(?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+
+
+def _sync_embed_meta(con: sqlite3.Connection) -> None:
+    """Сверить модель эмбеддера из env с записанной в базе.
+
+    На первом старте фиксирует модель и размерность. Если в env другая модель
+    или размерность — поднимает `EMBED_MISMATCH`: инкрементальный `/reindex`
+    в таком состоянии запрещён, иначе в одной таблице окажутся векторы из двух
+    несовместимых пространств.
+    """
+    global EMBED_MODEL_STORED, EMBED_DIM_STORED, EMBED_MISMATCH
+    stored_model = _meta_get(con, "embed_model")
+    stored_dim = _meta_get(con, "embed_dim")
+    if not stored_model:
+        _meta_set(con, "embed_model", EMBED_MODEL)
+        _meta_set(con, "embed_dim", EMBED_DIM)
+        con.commit()
+        EMBED_MODEL_STORED = EMBED_MODEL
+        EMBED_DIM_STORED = EMBED_DIM
+        EMBED_MISMATCH = False
+        return
+    EMBED_MODEL_STORED = stored_model
+    EMBED_DIM_STORED = int(stored_dim) if stored_dim.isdigit() else 0
+    dim_changed = bool(EMBED_DIM_STORED) and EMBED_DIM_STORED != EMBED_DIM
+    EMBED_MISMATCH = stored_model != EMBED_MODEL or dim_changed
+    if EMBED_MISMATCH:
+        print(f"contextd: эмбеддер сменился ({stored_model}/{stored_dim or '?'} -> "
+              f"{EMBED_MODEL}/{EMBED_DIM}); /reindex без force запрещён, векторы "
+              f"пересчитать через POST /reindex?force=true", flush=True)
+
+
+def _q_reset_collection() -> bool:
+    """Удалить и заново создать коллекцию Qdrant (векторы другой модели)."""
+    if not _q_ready:
+        return False
+    try:
+        with httpx.Client(timeout=15) as c:
+            c.delete(f"{QDRANT_URL}/collections/{QCOLL}")
+            c.put(f"{QDRANT_URL}/collections/{QCOLL}",
+                  json={"vectors": {"size": EMBED_DIM, "distance": "Cosine"}})
+        return True
+    except Exception as exc:
+        print(f"contextd: qdrant reset failed ({exc})", flush=True)
+        return False
 
 
 def _conn() -> sqlite3.Connection:
@@ -880,6 +951,7 @@ def init_db() -> None:
     con = _conn()
     con.executescript(SCHEMA)
     _migrate(con)
+    _sync_embed_meta(con)
     try:
         import sqlite_vec
 
@@ -1750,6 +1822,13 @@ async def health():
         "vec_rows": vec_rows,
         "vec_orphans": vec_orphans,
         "metrics": dict(_metrics),
+        # Какой моделью считаны векторы и не разошлась ли она с env. Без этих
+        # двух полей «почему выдача стала мусорной» не диагностируется.
+        "embed_model": EMBED_MODEL,
+        "embed_dim": EMBED_DIM,
+        "embed_model_stored": EMBED_MODEL_STORED or None,
+        "embed_dim_stored": EMBED_DIM_STORED or None,
+        "embed_mismatch": EMBED_MISMATCH,
         "db": DB_PATH,
     }
 
@@ -2001,12 +2080,42 @@ async def ingest_stats():
 
 
 @app.post("/reindex", dependencies=[Depends(require_token)])
-async def reindex(limit: int = Query(100000, ge=1, le=1000000)):
+async def reindex(limit: int = Query(100000, ge=1, le=1000000),
+                  force: bool = Query(False)):
+    """Досчитать векторы. `force=true` — полный пересчёт с нуля.
+
+    После смены модели эмбеддера старые векторы несовместимы с новыми, поэтому
+    инкрементальный режим запрещён: иначе в `fact_vec` окажутся два пространства
+    и выдача станет мусорной. `force` стирает векторы (и коллекцию Qdrant) и
+    считает заново, заодно обновляя записанную модель.
+    """
+    global EMBED_MISMATCH
+    if EMBED_MISMATCH and not force:
+        raise HTTPException(
+            status_code=400,
+            detail=(f"эмбеддер сменился: база считана моделью {EMBED_MODEL_STORED}, "
+                    f"сейчас в env {EMBED_MODEL}. Пересчёт векторов: "
+                    f"POST /reindex?force=true, либо верните прежнюю модель."))
+    if force:
+        con = _conn()
+        try:
+            with _lock:
+                try:
+                    con.execute("DELETE FROM fact_vec")
+                except sqlite3.Error:
+                    pass
+                _meta_set(con, "embed_model", EMBED_MODEL)
+                _meta_set(con, "embed_dim", EMBED_DIM)
+                con.commit()
+        finally:
+            con.close()
+        _q_reset_collection()
+        EMBED_MISMATCH = False
     con = _conn()
     try:
         # Повторный /reindex раньше переэмбеддил всю базу с нуля (0,3 с на
         # факт). Теперь при sqlite-vec берём только то, у чего вектора нет.
-        missing_only = _vec_ready and not _q_ready
+        missing_only = _vec_ready and not _q_ready and not force
         sql = ("SELECT * FROM facts WHERE id NOT IN (SELECT fact_id FROM fact_vec) "
                "ORDER BY id LIMIT ?" if missing_only
                else "SELECT * FROM facts ORDER BY id LIMIT ?")

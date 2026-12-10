@@ -1,0 +1,96 @@
+"""Какая модель делала векторы — записано в базе, а не в голове оператора.
+
+Пункт 1.2 бэклога. Векторы bge-m3 и любой другой модели несовместимы, но база
+раньше не знала, какой моделью они посчитаны: `/health` молчал, `/reindex` мог
+смешать старые векторы с новыми, а смена модели в env давала мусорную выдачу без
+единого предупреждения.
+
+Тест держит три свойства: модель и размерность видны в `/health`; смена модели
+замечается при старте; пока расхождение не снято, инкрементальный `/reindex`
+отказывается работать, а `force=true` сбрасывает старые векторы.
+"""
+import sqlite3
+import struct
+
+import contextd
+
+
+def _meta(con):
+    return {r["key"]: r["value"] for r in con.execute("SELECT key, value FROM meta")}
+
+
+def test_health_reports_embedder(client):
+    h = client.get("/health").json()
+    assert h["embed_model"] == contextd.EMBED_MODEL, h
+    assert h["embed_dim"] == contextd.EMBED_DIM, h
+
+
+def test_startup_records_embedder_once(client):
+    con = contextd._conn()
+    try:
+        contextd._sync_embed_meta(con)
+        stored = _meta(con)
+    finally:
+        con.close()
+    assert stored.get("embed_model") == contextd.EMBED_MODEL, stored
+    assert stored.get("embed_dim") == str(contextd.EMBED_DIM), stored
+    assert contextd.EMBED_MISMATCH is False
+
+
+def test_model_change_is_detected(client, monkeypatch):
+    con = contextd._conn()
+    try:
+        con.execute("UPDATE meta SET value='old-model' WHERE key='embed_model'")
+        con.commit()
+        monkeypatch.setattr(contextd, "EMBED_MODEL", "new-model")
+        contextd._sync_embed_meta(con)
+    finally:
+        con.close()
+    try:
+        assert contextd.EMBED_MISMATCH is True
+        h = client.get("/health").json()
+        assert h["embed_mismatch"] is True, h
+        assert h["embed_model"] == "new-model"
+    finally:
+        con = contextd._conn()
+        try:
+            con.execute("UPDATE meta SET value=? WHERE key='embed_model'",
+                        (contextd.EMBED_MODEL_STORED or "bge-m3",))
+            con.commit()
+            monkeypatch.setattr(contextd, "EMBED_MISMATCH", False)
+        finally:
+            con.close()
+
+
+def test_reindex_refuses_while_mismatched(client, monkeypatch):
+    monkeypatch.setattr(contextd, "EMBED_MISMATCH", True)
+    r = client.post("/reindex", params={"force": "false"})
+    assert r.status_code == 400, r.text
+    assert "эмбеддер" in r.json()["detail"].lower()
+
+
+def test_force_reindex_clears_vectors(client, monkeypatch):
+    con = contextd._conn()
+    try:
+        con.execute("INSERT INTO facts(topic,kind,text,created_at,updated_at,valid_from)"
+                    " VALUES('t','fact','текст для вектора','2026-12-10','2026-12-10','2026-12-10')")
+        fid = con.execute("SELECT id FROM facts WHERE text='текст для вектора'").fetchone()["id"]
+        con.execute("INSERT INTO fact_vec(fact_id, embedding) VALUES(?,?)",
+                    (fid, struct.pack(f"{contextd.EMBED_DIM}f", *([0.1] * contextd.EMBED_DIM))))
+        con.commit()
+        assert con.execute("SELECT count(*) c FROM fact_vec").fetchone()["c"] == 1
+    finally:
+        con.close()
+
+    monkeypatch.setattr(contextd, "EMBED_MISMATCH", True)
+    r = client.post("/reindex", params={"force": "true"})
+    assert r.status_code == 200, r.text
+    con = contextd._conn()
+    try:
+        left = con.execute("SELECT count(*) c FROM fact_vec").fetchone()["c"]
+        stored = _meta(con)
+    finally:
+        con.close()
+    # Эмбеддера в тестах нет, поэтому после сброса векторов не появилось.
+    assert left == 0, "force должен сбросить старые векторы"
+    assert stored.get("embed_model") == contextd.EMBED_MODEL
