@@ -95,6 +95,23 @@ def is_tool_transcript(text: str) -> bool:
     return any(marker in (text or "") for marker in TOOL_MARKERS)
 
 
+# DSH сериализует некоторые вставки как repr кортежа: "('текст', 203)".
+# В памяти это лишняя обёртка и экранированные переводы строк — снимаем.
+SERIALIZED_RX = re.compile(r"^\s*\(\s*(['\"])(?P<text>.*)\1\s*(?:,\s*\d+)?\s*\)\s*$", re.S)
+ESCAPES = (("\\n", "\n"), ("\\t", "\t"), ("\\r", ""), ("\\'", "'"),
+           ('\\"', '"'), ("\\\\", "\\"))
+
+
+def unwrap_serialized(text: str) -> str:
+    """Снять обёртку repr-кортежа и развернуть экранированные переводы строк."""
+    match = SERIALIZED_RX.match(text or "")
+    if match:
+        text = match.group("text")
+        for src, dst in ESCAPES:
+            text = text.replace(src, dst)
+    return text
+
+
 def session_items(events: list[dict], start: int, traces: bool):
     """Реплики сессии начиная с события `start`. → (items, новый водяной знак)."""
     items: list = []
@@ -114,7 +131,7 @@ def session_items(events: list[dict], start: int, traces: bool):
             role = "A"
         else:
             continue
-        text = sx.redact(text_of(msg)).strip()
+        text = unwrap_serialized(sx.redact(text_of(msg)).strip())
         if not text or text.startswith(MAGIC_COMPACTION) or is_tool_transcript(text):
             continue
         month = month_of(event, header_ms)

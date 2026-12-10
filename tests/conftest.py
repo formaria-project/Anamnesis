@@ -1,7 +1,7 @@
-"""Общая обвязка тестов: изолированная БД, поднятое приложение, чистый старт.
+﻿"""РћР±С‰Р°СЏ РѕР±РІСЏР·РєР° С‚РµСЃС‚РѕРІ: РёР·РѕР»РёСЂРѕРІР°РЅРЅР°СЏ Р‘Р”, РїРѕРґРЅСЏС‚РѕРµ РїСЂРёР»РѕР¶РµРЅРёРµ, С‡РёСЃС‚С‹Р№ СЃС‚Р°СЂС‚.
 
-Модуль читает окружение на импорте, поэтому переменные выставляются здесь —
-pytest импортирует conftest раньше тестовых модулей.
+РњРѕРґСѓР»СЊ С‡РёС‚Р°РµС‚ РѕРєСЂСѓР¶РµРЅРёРµ РЅР° РёРјРїРѕСЂС‚Рµ, РїРѕСЌС‚РѕРјСѓ РїРµСЂРµРјРµРЅРЅС‹Рµ РІС‹СЃС‚Р°РІР»СЏСЋС‚СЃСЏ Р·РґРµСЃСЊ вЂ”
+pytest РёРјРїРѕСЂС‚РёСЂСѓРµС‚ conftest СЂР°РЅСЊС€Рµ С‚РµСЃС‚РѕРІС‹С… РјРѕРґСѓР»РµР№.
 """
 import os
 import pathlib
@@ -15,7 +15,6 @@ _TMP = tempfile.mkdtemp(prefix="contextd-test-")
 os.environ["CONTEXTD_DB"] = os.path.join(_TMP, "context.db")
 os.environ["CONTEXTD_TOKEN"] = ""
 os.environ.pop("CONTEXTD_EMBED_URL", None)
-os.environ.pop("CONTEXTD_QDRANT_URL", None)
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -51,3 +50,4 @@ def client():
 @pytest.fixture()
 def mod():
     return contextd
+

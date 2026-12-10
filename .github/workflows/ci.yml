@@ -10,7 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.12"]
+        # 3.12 — минимальная поддерживаемая, 3.13 — проверка вперёд.
+        # Прод работает на 3.14; отдельной джобы нет, потому что actions
+        # может не иметь этого рантайма — расхождение зафиксировано в docs/ops.md.
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

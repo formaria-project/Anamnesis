@@ -61,7 +61,7 @@ POST /remember {text, topic, kind, tags, source, pinned, priority}
   │                          {"action":"merged"}
   ├── INSERT ... ON CONFLICT(topic,kind,text) DO UPDATE
   │                          {"action":"inserted"} или {"action":"updated"}
-  └── вектор: _embed → fact_vec (rowid = fact_id) + опционально Qdrant
+  └── вектор: _embed → fact_vec (rowid = fact_id), единственный бэкенд
 ```
 
 Вектор пишется **после** коммита и отдельно: недоступный эмбеддер не блокирует

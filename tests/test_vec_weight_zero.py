@@ -1,9 +1,9 @@
-"""vec_w=0 — это «канала нет», а не «канал с нулевым вкладом».
+﻿"""vec_w=0 вЂ” СЌС‚Рѕ В«РєР°РЅР°Р»Р° РЅРµС‚В», Р° РЅРµ В«РєР°РЅР°Р» СЃ РЅСѓР»РµРІС‹Рј РІРєР»Р°РґРѕРјВ».
 
-До фикса /recall при vec_w=0 всё равно:
-  * считал эмбеддинг запроса (412 мс против 157 на том же инстансе);
-  * вливал найденные вектором факты в выдачу со скором 0.0, и они вытесняли
-    лексические хиты (замер на 220 кейсах: 152 попадания против 158 без вектора).
+Р”Рѕ С„РёРєСЃР° /recall РїСЂРё vec_w=0 РІСЃС‘ СЂР°РІРЅРѕ:
+  * СЃС‡РёС‚Р°Р» СЌРјР±РµРґРґРёРЅРі Р·Р°РїСЂРѕСЃР° (412 РјСЃ РїСЂРѕС‚РёРІ 157 РЅР° С‚РѕРј Р¶Рµ РёРЅСЃС‚Р°РЅСЃРµ);
+  * РІР»РёРІР°Р» РЅР°Р№РґРµРЅРЅС‹Рµ РІРµРєС‚РѕСЂРѕРј С„Р°РєС‚С‹ РІ РІС‹РґР°С‡Сѓ СЃРѕ СЃРєРѕСЂРѕРј 0.0, Рё РѕРЅРё РІС‹С‚РµСЃРЅСЏР»Рё
+    Р»РµРєСЃРёС‡РµСЃРєРёРµ С…РёС‚С‹ (Р·Р°РјРµСЂ РЅР° 220 РєРµР№СЃР°С…: 152 РїРѕРїР°РґР°РЅРёСЏ РїСЂРѕС‚РёРІ 158 Р±РµР· РІРµРєС‚РѕСЂР°).
 """
 
 import contextd
@@ -16,24 +16,24 @@ def _seed(client, texts):
 
 
 def test_vec_w_zero_does_not_call_embedder(client, monkeypatch):
-    _seed(client, ["альфа запись про ежиков", "бета запись про котиков"])
+    _seed(client, ["Р°Р»СЊС„Р° Р·Р°РїРёСЃСЊ РїСЂРѕ РµР¶РёРєРѕРІ", "Р±РµС‚Р° Р·Р°РїРёСЃСЊ РїСЂРѕ РєРѕС‚РёРєРѕРІ"])
 
     calls = []
 
     async def boom(text):
         calls.append(text)
-        raise AssertionError("эмбеддинг при vec_w=0 не нужен")
+        raise AssertionError("СЌРјР±РµРґРґРёРЅРі РїСЂРё vec_w=0 РЅРµ РЅСѓР¶РµРЅ")
 
     monkeypatch.setattr(contextd, "_embed", boom)
-    r = client.get("/recall", params={"q": "ежики", "vec_w": 0, "fts_w": 1,
+    r = client.get("/recall", params={"q": "РµР¶РёРєРё", "vec_w": 0, "fts_w": 1,
                                       "ent_w": 0, "track_hits": "false"})
     assert r.status_code == 200, r.text
     assert calls == []
-    assert r.json()["items"], "лексический канал обязан отдать хоть что-то"
+    assert r.json()["items"], "Р»РµРєСЃРёС‡РµСЃРєРёР№ РєР°РЅР°Р» РѕР±СЏР·Р°РЅ РѕС‚РґР°С‚СЊ С…РѕС‚СЊ С‡С‚Рѕ-С‚Рѕ"
 
 
 def test_vec_w_positive_still_embeds(client, monkeypatch):
-    _seed(client, ["дельта запись про сусликов"])
+    _seed(client, ["РґРµР»СЊС‚Р° Р·Р°РїРёСЃСЊ РїСЂРѕ СЃСѓСЃР»РёРєРѕРІ"])
     calls = []
 
     async def fake_embed(text):
@@ -41,9 +41,9 @@ def test_vec_w_positive_still_embeds(client, monkeypatch):
         return [0.0] * 1024
 
     monkeypatch.setattr(contextd, "_embed", fake_embed)
-    monkeypatch.setattr(contextd, "_q_ready", False)
     monkeypatch.setattr(contextd, "_vec_ready", False)
-    r = client.get("/recall", params={"q": "суслики", "vec_w": 0.5, "fts_w": 1,
+    r = client.get("/recall", params={"q": "СЃСѓСЃР»РёРєРё", "vec_w": 0.5, "fts_w": 1,
                                       "ent_w": 0, "track_hits": "false"})
     assert r.status_code == 200, r.text
-    assert calls == ["суслики"], "при vec_w>0 эмбеддинг обязателен"
+    assert calls == ["СЃСѓСЃР»РёРєРё"], "РїСЂРё vec_w>0 СЌРјР±РµРґРґРёРЅРі РѕР±СЏР·Р°С‚РµР»РµРЅ"
+

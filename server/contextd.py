@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """contextd - local memory service for limited-context LLMs.
 
-Facts live in SQLite (source of truth + FTS5). Vectors go to Qdrant (HNSW)
-when it is reachable, otherwise sqlite-vec is used as a fallback.
+Facts live in SQLite (source of truth + FTS5). Vectors live in sqlite-vec:
+одна база, один файл, без внешних сервисов (Qdrant убран как мёртвый код).
 """
 from __future__ import annotations
 
@@ -31,8 +31,6 @@ EMBED_URL = os.environ.get("CONTEXTD_EMBED_URL", "").strip()
 EMBED_MODEL = os.environ.get("CONTEXTD_EMBED_MODEL", "bge-m3")
 EMBED_DIM = int(os.environ.get("CONTEXTD_EMBED_DIM", "1024"))
 DEFAULT_BUDGET = int(os.environ.get("CONTEXTD_BUDGET", "800"))
-QDRANT_URL = os.environ.get("CONTEXTD_QDRANT_URL", "").strip().rstrip("/")
-QCOLL = os.environ.get("CONTEXTD_QDRANT_COLLECTION", "contextd")
 
 # Моделью, которой считаны векторы, нельзя управлять «на глаз»: у bge-m3 и
 # другой модели пространства несовместимы. Что записано в базе, а что в env —
@@ -50,7 +48,6 @@ TRACES_IN_RECALL = os.environ.get("CONTEXTD_TRACES_IN_RECALL", "0") == "1"
 _lock = threading.Lock()
 _wake = None
 _vec_ready = False
-_q_ready = False
 _vec_error = ""
 _metrics: dict[str, int] = {}
 
@@ -204,21 +201,6 @@ def _sync_embed_meta(con: sqlite3.Connection) -> None:
               f"пересчитать через POST /reindex?force=true", flush=True)
 
 
-def _q_reset_collection() -> bool:
-    """Удалить и заново создать коллекцию Qdrant (векторы другой модели)."""
-    if not _q_ready:
-        return False
-    try:
-        with httpx.Client(timeout=15) as c:
-            c.delete(f"{QDRANT_URL}/collections/{QCOLL}")
-            c.put(f"{QDRANT_URL}/collections/{QCOLL}",
-                  json={"vectors": {"size": EMBED_DIM, "distance": "Cosine"}})
-        return True
-    except Exception as exc:
-        print(f"contextd: qdrant reset failed ({exc})", flush=True)
-        return False
-
-
 def _conn() -> sqlite3.Connection:
     con = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=10)
     con.row_factory = sqlite3.Row
@@ -240,41 +222,6 @@ def _conn() -> sqlite3.Connection:
         global _vec_error
         _vec_error = f"{type(exc).__name__}: {exc}"
     return con
-
-
-def _ensure_qdrant() -> bool:
-    if not QDRANT_URL:
-        return False
-    try:
-        with httpx.Client(timeout=5) as c:
-            r = c.get(f"{QDRANT_URL}/collections/{QCOLL}")
-            if r.status_code < 300:
-                # Коллекция есть. Но «есть» не значит «наполнена»: пустая или
-                # почти пустая переключит поиск на себя и он рухнет. На проде
-                # так и вышло — 25 точек против 29 015 в sqlite-vec.
-                try:
-                    pts = int((r.json().get("result") or {}).get("points_count") or 0)
-                except Exception:
-                    pts = 0
-                floor = int(os.environ.get("CONTEXTD_QDRANT_MIN_POINTS", "1000"))
-                if pts < floor:
-                    print(
-                        f"contextd: qdrant collection {QCOLL} has {pts} points "
-                        f"(< {floor}) — остаюсь на sqlite-vec, залейте векторы /reindex",
-                        flush=True,
-                    )
-                    return False
-                return True
-            r = c.put(
-                f"{QDRANT_URL}/collections/{QCOLL}",
-                json={"vectors": {"size": EMBED_DIM, "distance": "Cosine"}},
-            )
-            # 409 — коллекция уже создана (повторный PUT к существующей). Это
-            # доступность, а не отказ; раньше из-за этого qdrant молча выключался.
-            return r.status_code < 300 or r.status_code == 409
-    except Exception as exc:
-        print(f"contextd: qdrant unavailable ({exc})", flush=True)
-        return False
 
 
 # --- дедупликация и приоритеты при записи ------------------------------------
@@ -946,7 +893,7 @@ def _migrate(con: sqlite3.Connection) -> None:
 
 
 def init_db() -> None:
-    global _vec_ready, _q_ready, _vec_error
+    global _vec_ready, _vec_error
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     con = _conn()
     con.executescript(SCHEMA)
@@ -970,8 +917,7 @@ def init_db() -> None:
         print(f"contextd: sqlite-vec disabled ({_vec_error})", flush=True)
     con.commit()
     con.close()
-    _q_ready = _ensure_qdrant()
-    print(f"contextd: vectors qdrant={_q_ready} sqlite_vec={_vec_ready}", flush=True)
+    print(f"contextd: vectors sqlite_vec={_vec_ready}", flush=True)
 
 
 def _tokens(text: str) -> int:
@@ -1232,40 +1178,115 @@ def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
     return " OR ".join(f'"{t.replace(chr(34), chr(34) * 2)}"{star}' for t in kept)
 
 
+EMBED_MANY = int(os.environ.get("CONTEXTD_EMBED_MANY", "16"))
+# bge-m3 принимает ≤512 токенов; для русского это примерно 1000 символов.
+# Текст длиннее делим на части и усредняем векторы, а не теряем запись.
+EMBED_MAX_CHARS = int(os.environ.get("CONTEXTD_EMBED_MAX_CHARS", "1000"))
+
+
+def _split_text(text: str, limit: int = EMBED_MAX_CHARS) -> list[str]:
+    """Разбить текст на части по словам, каждая не длиннее `limit`."""
+    words = (text or "").split()
+    if not words:
+        return [text or ""]
+    parts: list[str] = []
+    cur = ""
+    for word in words:
+        if cur and len(cur) + 1 + len(word) > limit:
+            parts.append(cur)
+            cur = word
+        else:
+            cur = f"{cur} {word}".strip()
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+def _mean_vec(vecs: list[list[float]]) -> list[float]:
+    """Средний вектор частей, нормализованный под косинусную близость."""
+    n = len(vecs)
+    mean = [sum(v[i] for v in vecs) / n for i in range(len(vecs[0]))]
+    norm = math.sqrt(sum(x * x for x in mean)) or 1.0
+    return [x / norm for x in mean]
+
+
+def _is_too_large(exc: Exception) -> bool:
+    text = ""
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            text = response.text
+        except Exception:
+            text = ""
+    text = f"{text} {exc}".lower()
+    return "too large" in text or "too many tokens" in text or "context length" in text
+
+
+async def _embed_raw(client: httpx.AsyncClient, text: str) -> list[float]:
+    r = await client.post(EMBED_URL, json={"model": EMBED_MODEL, "input": text})
+    r.raise_for_status()
+    return r.json()["data"][0]["embedding"]
+
+
 async def _embed(text: str):
     if not EMBED_URL:
         return None
     try:
         async with httpx.AsyncClient(timeout=30) as client:
-            r = await client.post(EMBED_URL, json={"model": EMBED_MODEL, "input": text})
-            r.raise_for_status()
-            return r.json()["data"][0]["embedding"]
+            try:
+                return await _embed_raw(client, text)
+            except Exception as exc:
+                if not _is_too_large(exc):
+                    raise
+                parts = _split_text(text)
+                if len(parts) < 2:
+                    raise
+                vecs = [await _embed_raw(client, part) for part in parts]
+                _bump("embed_split")
+                return _mean_vec(vecs)
     except Exception as exc:
         _bump("embed_fail")
         print(f"contextd: embed failed ({type(exc).__name__}: {exc})", flush=True)
         return None
 
 
-EMBED_MANY = int(os.environ.get("CONTEXTD_EMBED_MANY", "16"))
+async def _embed_batch(texts: list[str]) -> list:
+    """Один POST на пачку. Падает целиком, если хотя бы один текст велик."""
+    async with httpx.AsyncClient(timeout=180) as client:
+        r = await client.post(EMBED_URL, json={"model": EMBED_MODEL, "input": texts})
+        r.raise_for_status()
+        data = r.json().get("data") or []
+    out: list = [None] * len(texts)
+    for pos, row in enumerate(data):
+        idx = int(row.get("index", pos))
+        if 0 <= idx < len(texts):
+            out[idx] = row.get("embedding")
+    return out
 
 
 async def _embed_many(texts: list[str]) -> list:
-    """Пачка текстов одним запросом. bge-m3 считает каждый текст независимо,
-    вектор побитово тот же, что у _embed (проверено: cos=1.00000), но без
-    TCP/JSON на каждый чанк: 0,374 -> 0,300 с на текст при пачке 16."""
-    out: list = [None] * len(texts)
+    """Пачка текстов одним запросом; при сбое — по одному, чтобы не терять всё.
+
+    bge-m3 считает каждый текст независимо, вектор побитово тот же, что у
+    `_embed` (проверено: cos=1.00000), но без TCP/JSON на каждый чанк:
+    0,374 -> 0,300 с на текст при пачке 16. Если в пачке попался текст длиннее
+    лимита модели, падает весь запрос — поэтому фолбэк по одному обязателен.
+    """
     if not EMBED_URL or not texts:
-        return out
+        return [None] * len(texts)
+    out: list = [None] * len(texts)
     for start in range(0, len(texts), EMBED_MANY):
         part = texts[start:start + EMBED_MANY]
-        async with httpx.AsyncClient(timeout=180) as client:
-            r = await client.post(EMBED_URL, json={"model": EMBED_MODEL, "input": part})
-            r.raise_for_status()
-            data = r.json().get("data") or []
-        for pos, row in enumerate(data):
-            idx = int(row.get("index", pos))
-            if 0 <= idx < len(part):
-                out[start + idx] = row.get("embedding")
+        try:
+            got = await _embed_batch(part)
+        except Exception as exc:
+            print(f"contextd: batch embed failed ({type(exc).__name__}), по одной",
+                  flush=True)
+            for i, text in enumerate(part):
+                out[start + i] = await _embed(text)
+            continue
+        for i, vec in enumerate(got):
+            out[start + i] = vec
     return out
 
 
@@ -1303,80 +1324,7 @@ async def _rerank_scores(q: str, docs: list[str]) -> list[float] | None:
         return None
 
 
-Q_BUF: list = []
-Q_DEFER = False
-
-
-def _q_put(points: list) -> None:
-    with httpx.Client(timeout=30) as c:
-        c.put(
-            f"{QDRANT_URL}/collections/{QCOLL}/points?wait=true",
-            json={"points": points},
-        ).raise_for_status()
-
-
-def _q_flush() -> None:
-    """Слить накопленные точки одним PUT. Если пачка не прошла — по одной,
-    чтобы ни один вектор не потерялся молча."""
-    global Q_BUF
-    if not Q_BUF:
-        return
-    points, Q_BUF = Q_BUF, []
-    try:
-        _q_put(points)
-    except Exception as exc:
-        print(f"contextd: qdrant batch failed ({exc}), по одной", flush=True)
-        for pt in points:
-            try:
-                _q_put([pt])
-            except Exception as exc2:
-                print(f"contextd: qdrant upsert failed ({exc2})", flush=True)
-
-
-def _q_upsert(fid: int, vec: list[float], payload: dict) -> None:
-    pt = {"id": int(fid), "vector": vec, "payload": payload}
-    if Q_DEFER:
-        Q_BUF.append(pt)
-        return
-    try:
-        _q_put([pt])
-    except Exception as exc:
-        print(f"contextd: qdrant upsert failed ({exc})", flush=True)
-
-
-def _q_delete(fid: int) -> None:
-    if not _q_ready:
-        return
-    try:
-        with httpx.Client(timeout=10) as c:
-            c.post(
-                f"{QDRANT_URL}/collections/{QCOLL}/points/delete?wait=true",
-                json={"points": [int(fid)]},
-            ).raise_for_status()
-    except Exception as exc:
-        print(f"contextd: qdrant delete failed ({exc})", flush=True)
-
-
-def _q_search(vec: list[float], k: int) -> list[tuple[int, float]]:
-    if not _q_ready:
-        return []
-    try:
-        with httpx.Client(timeout=10) as c:
-            r = c.post(
-                f"{QDRANT_URL}/collections/{QCOLL}/points/search",
-                json={"vector": vec, "limit": k, "with_payload": False},
-            )
-            r.raise_for_status()
-            return [(int(p["id"]), float(p["score"])) for p in r.json().get("result", [])]
-    except Exception as exc:
-        print(f"contextd: qdrant search failed ({exc})", flush=True)
-        return []
-
-
 def _store_vector(fid: int, vec: list[float], payload: dict | None = None) -> None:
-    if _q_ready:
-        _q_upsert(fid, vec, payload or {})
-        return
     if not _vec_ready:
         _bump("vec_skipped")
         return
@@ -1393,6 +1341,31 @@ def _store_vector(fid: int, vec: list[float], payload: dict | None = None) -> No
         print(f"contextd: vector upsert failed ({exc})", flush=True)
     finally:
         con.close()
+
+
+def _vec_stats() -> dict:
+    """Единственная методика счёта векторов для /health и bench/integrity.py.
+
+    Сирота — строка `fact_vec`, чей `fact_id` отсутствует в `facts`. Раньше
+    /health и внешние отчёты считали разными запросами и цифры расходились
+    (51 383 против 50 131); теперь формула в одном месте.
+    """
+    stats = {"facts": 0, "rows": 0, "orphans": 0}
+    if not _vec_ready:
+        return stats
+    con = _conn()
+    try:
+        stats["facts"] = con.execute("SELECT count(*) c FROM facts").fetchone()["c"]
+        try:
+            stats["rows"] = con.execute("SELECT count(*) c FROM fact_vec").fetchone()["c"]
+            stats["orphans"] = con.execute(
+                "SELECT count(*) c FROM fact_vec WHERE fact_id NOT IN (SELECT id FROM facts)"
+            ).fetchone()["c"]
+        except sqlite3.Error:
+            stats["rows"] = stats["orphans"] = None
+    finally:
+        con.close()
+    return stats
 
 
 def require_token(request: Request) -> None:
@@ -1785,26 +1758,9 @@ async def health():
             ent_rows = entities_pending = None
     finally:
         con.close()
-    qpoints = None
-    if _q_ready:
-        try:
-            with httpx.Client(timeout=5) as c:
-                r = c.get(f"{QDRANT_URL}/collections/{QCOLL}")
-                qpoints = r.json().get("result", {}).get("points_count")
-        except Exception:
-            qpoints = None
-    vec_rows = vec_orphans = None
-    if _vec_ready:
-        con = _conn()
-        try:
-            vec_rows = con.execute("SELECT count(*) c FROM fact_vec").fetchone()["c"]
-            vec_orphans = con.execute(
-                "SELECT count(*) c FROM fact_vec WHERE fact_id NOT IN (SELECT id FROM facts)"
-            ).fetchone()["c"]
-        except sqlite3.Error:
-            pass
-        finally:
-            con.close()
+    vec_stats = _vec_stats()
+    vec_rows = vec_stats["rows"]
+    vec_orphans = vec_stats["orphans"]
     return {
         "ok": True,
         "facts": facts,
@@ -1814,9 +1770,7 @@ async def health():
         "with_ttl": with_ttl,
         "entities": ent_rows,
         "entities_pending": entities_pending,
-        "vectors": bool(EMBED_URL and (_q_ready or _vec_ready)),
-        "qdrant": _q_ready,
-        "qdrant_points": qpoints,
+        "vectors": bool(EMBED_URL and _vec_ready),
         "sqlite_vec": _vec_ready,
         "vec_error": _vec_error,
         "vec_rows": vec_rows,
@@ -1869,13 +1823,14 @@ class IngestItem(BaseModel):
     source_path: str = Field("", max_length=512)
     source_line: int = Field(0, ge=0)
     episode_id: str = Field("", max_length=128)
+    source_hash: str = Field("", max_length=128)
 
 
 class IngestIn(BaseModel):
     items: list[IngestItem]
 
 
-Q_BATCH = int(os.environ.get("CONTEXTD_Q_BATCH", "16"))
+Q_CLAIM_BATCH = int(os.environ.get("CONTEXTD_Q_BATCH", "16"))
 
 
 def _claim(n: int) -> list:
@@ -1970,12 +1925,11 @@ def _queue_prune_pass() -> int:
 
 
 async def _queue_worker() -> None:
-    global Q_DEFER
     print("contextd: ingest worker up", flush=True)
     pruned_at = time.monotonic()
     while True:
         try:
-            batch = _claim(Q_BATCH)
+            batch = _claim(Q_CLAIM_BATCH)
         except Exception as exc:
             print(f"contextd: queue claim failed ({exc})", flush=True)
             await asyncio.sleep(2)
@@ -2006,7 +1960,6 @@ async def _queue_worker() -> None:
                     vecs[i] = got[pos]
             except Exception as exc:
                 print(f"contextd: batch embed failed ({exc}), по одной", flush=True)
-        Q_DEFER = True
         try:
             for pos, (qid, item) in enumerate(batch):
                 try:
@@ -2024,8 +1977,7 @@ async def _queue_worker() -> None:
                     _queue_mark(qid, "error" if _tries(qid) >= 3 else "new",
                                 f"{type(exc).__name__}: {exc}"[:400])
         finally:
-            Q_DEFER = False
-            _q_flush()
+            pass
 
 
 @app.post("/ingest", dependencies=[Depends(require_token)])
@@ -2043,7 +1995,8 @@ async def ingest(body: IngestIn):
             {"text": text, "topic": it.topic, "kind": it.kind, "tags": it.tags,
              "source": it.source, "sha": it.sha, "priority": prio,
              "embed": bool(it.embed), "source_path": it.source_path,
-             "source_line": it.source_line, "episode_id": it.episode_id},
+             "source_line": it.source_line, "episode_id": it.episode_id,
+             "source_hash": it.source_hash},
             ensure_ascii=False), prio, ts))
     con = _conn()
     try:
@@ -2086,8 +2039,8 @@ async def reindex(limit: int = Query(100000, ge=1, le=1000000),
 
     После смены модели эмбеддера старые векторы несовместимы с новыми, поэтому
     инкрементальный режим запрещён: иначе в `fact_vec` окажутся два пространства
-    и выдача станет мусорной. `force` стирает векторы (и коллекцию Qdrant) и
-    считает заново, заодно обновляя записанную модель.
+    и выдача станет мусорной. `force` стирает векторы и считает заново, заодно
+    обновляя записанную модель.
     """
     global EMBED_MISMATCH
     if EMBED_MISMATCH and not force:
@@ -2109,13 +2062,12 @@ async def reindex(limit: int = Query(100000, ge=1, le=1000000),
                 con.commit()
         finally:
             con.close()
-        _q_reset_collection()
         EMBED_MISMATCH = False
     con = _conn()
     try:
         # Повторный /reindex раньше переэмбеддил всю базу с нуля (0,3 с на
         # факт). Теперь при sqlite-vec берём только то, у чего вектора нет.
-        missing_only = _vec_ready and not _q_ready and not force
+        missing_only = _vec_ready and not force
         sql = ("SELECT * FROM facts WHERE id NOT IN (SELECT fact_id FROM fact_vec) "
                "ORDER BY id LIMIT ?" if missing_only
                else "SELECT * FROM facts ORDER BY id LIMIT ?")
@@ -2129,7 +2081,7 @@ async def reindex(limit: int = Query(100000, ge=1, le=1000000),
             continue
         _store_vector(fact["id"], vec, _payload(fact))
         done += 1
-    return {"ok": True, "indexed": done, "total": len(rows), "backend": "qdrant" if _q_ready else "sqlite-vec"}
+    return {"ok": True, "indexed": done, "total": len(rows), "backend": "sqlite-vec"}
 
 
 @app.post("/entity_backfill", dependencies=[Depends(require_token)])
@@ -2247,7 +2199,7 @@ async def _recall_run(
     skip_f = "" if show_traces else " AND f.kind NOT IN ('reasoning','tool','trace')"
     skip_b = "" if show_traces else " AND kind NOT IN ('reasoning','tool','trace')"
     # Окна валидности. По умолчанию видно только действующее: погашенный факт
-    # (Q_BATCH=6, старый адрес, обратное решение) в выдачу не идёт, но и не
+    # (старый адрес, отменённое решение) в выдачу не идёт, но и не
     # теряется — as_of показывает состояние на дату, include_superseded всю историю.
     as_of = (as_of or "").strip()
     vpar_f: tuple = ()
@@ -2364,7 +2316,7 @@ async def _recall_run(
         # эмбеддинг запроса всё равно считается — 412 мс против 157.
         vec = await _embed(q)
         if vec is not None:
-            hits = _q_search(vec, max(limit * 2, POOL_MIN)) if _q_ready else []
+            hits: list = []
             if not hits and _vec_ready:
                 con = _conn()
                 try:
@@ -2938,7 +2890,7 @@ def _purge_facts(ids: list[int]) -> int:
 
     Тот же путь, что у `/forget`: сначала сами факты, потом `fact_vec`,
     `fact_keys`, `fact_entity` (каждая таблица отдельно и в `try` — какая-то
-    из них могла не создаться), в конце qdrant. Порядок важен: пока факт есть,
+    из них могла не создаться). Порядок важен: пока факт есть,
     поиск может его вернуть, а после удаления вектора без факта — уже нет.
     """
     if not ids:
@@ -2958,8 +2910,6 @@ def _purge_facts(ids: list[int]) -> int:
             con.commit()
     finally:
         con.close()
-    for fid in ids:
-        _q_delete(fid)
     return deleted
 
 
@@ -3225,8 +3175,6 @@ async def forget(id: int | None = None, topic: str | None = None):
             con.commit()
     finally:
         con.close()
-    for fid in ids:
-        _q_delete(fid)
     return {"ok": True, "deleted": deleted}
 
 
@@ -3296,7 +3244,5 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
             con.commit()
     finally:
         con.close()
-    for fid in victims:
-        _q_delete(fid)
     return {"ok": True, "dry_run": False, "deleted": len(victims), "groups": len(groups)}
 

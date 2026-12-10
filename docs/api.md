@@ -35,7 +35,7 @@
 ```json
 {"ok": true, "facts": 9212, "pinned": 3, "expired": 0, "due_review": 4,
  "with_ttl": 812, "entities": 11053, "entities_pending": 0, "vectors": true,
- "qdrant": false, "qdrant_points": null, "sqlite_vec": true,
+ "sqlite_vec": true, "vec_rows": 31962, "vec_orphans": 0,
  "db": "/srv/contextd/context.db"}
 ```
 
@@ -48,7 +48,7 @@
 `POST /entity_backfill`; ненулевой через сутки — забыли бэкфилл, и половина базы
 в сущностном канале не участвует.
 
-`qdrant: false` при `sqlite_vec: true` и `vectors: true` — рабочая конфигурация,
+`sqlite_vec: true` и `vectors: true` — рабочая конфигурация;
 а не деградация. `/health` отвечает без токена, чтобы работал мониторинг.
 
 ## POST /remember
@@ -461,7 +461,7 @@ curl -X POST "http://192.168.88.161:8090/expire?days=7&dry_run=false" -H "X-Cont
 | `dry_run` | `false` | только посчитать |
 
 Удаление физическое, как у `/forget`, вместе со следами в `fact_vec`,
-`fact_keys`, `fact_entity` и qdrant: держать в памяти текст файла, которого нет,
+`fact_keys`, `fact_entity`: держать в памяти текст файла, которого нет,
 значит отвечать про удалённый код как про живой. Возврат:
 `{"ok": true, "path": "...", "deleted": 3}` или
 `{"ok": true, "path": "...", "dry_run": true, "would_delete": 3}`.
@@ -478,8 +478,8 @@ curl -X POST "http://192.168.88.161:8090/expire?days=7&dry_run=false" -H "X-Cont
 наименьшего id. Долгий вызов на 9 тыс. записей: гонять в фоне и смотреть `/health`.
 Ответ: `{"ok":true,"indexed":N,"total":M,"backend":"sqlite-vec"}`.
 
-`?force=true` — полный пересчёт: удаляет все векторы (и пересоздаёт коллекцию
-Qdrant), обновляет записанную модель эмбеддера и считает заново с нуля. Нужен
+`?force=true` — полный пересчёт: удаляет все векторы, обновляет записанную
+модель эмбеддера и считает заново с нуля. Нужен
 после смены `CONTEXTD_EMBED_MODEL`/`_DIM`: пока расхождение не снято, обычный
 `/reindex` отвечает `400` с текстом про смену эмбеддера — иначе в `fact_vec`
 окажутся векторы из двух несовместимых пространств. `/health` показывает
