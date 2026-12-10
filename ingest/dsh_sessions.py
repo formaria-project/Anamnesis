@@ -72,7 +72,10 @@ def text_of(message: dict) -> str:
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text":
-            parts.append(str(block.get("text") or ""))
+            # DSH иногда сериализует вставку как repr кортежа. Снимаем обёртку
+            # по КАЖДОМУ блоку: в одном сообщении их может быть несколько, и
+            # склеенный текст уже не совпадёт с шаблоном целиком.
+            parts.append(unwrap_serialized(str(block.get("text") or "")))
     return "\n".join(part for part in parts if part.strip())
 
 
@@ -131,7 +134,7 @@ def session_items(events: list[dict], start: int, traces: bool):
             role = "A"
         else:
             continue
-        text = unwrap_serialized(sx.redact(text_of(msg)).strip())
+        text = sx.redact(text_of(msg)).strip()
         if not text or text.startswith(MAGIC_COMPACTION) or is_tool_transcript(text):
             continue
         month = month_of(event, header_ms)

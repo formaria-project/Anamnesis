@@ -15,6 +15,15 @@ def test_unwrap_tuple_repr():
         "Стандартный формат ATX — 305 мм, 9 отверстий.\nВторая строка")
 
 
+def test_text_of_unwraps_each_block():
+    """В сообщении несколько блоков: склеенный текст не совпадёт с шаблоном."""
+    msg = {"content": [
+        {"type": "text", "text": "('первый блок, продолжение', 7)"},
+        {"type": "text", "text": "обычный второй блок"},
+    ]}
+    assert dsh.text_of(msg) == "первый блок, продолжение\nобычный второй блок"
+
+
 def test_unwrap_double_quotes():
     assert dsh.unwrap_serialized('("текст без цифры")') == "текст без цифры"
 
