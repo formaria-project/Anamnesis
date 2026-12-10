@@ -21,6 +21,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HOME = os.path.expanduser("~")
@@ -319,14 +320,34 @@ def main() -> int:
             print("skip", path, exc)
             continue
         old_ids = (state.get(path) or {}).get("ids") or []
-        if not refresh:
-            for fid in old_ids:
-                try:
-                    api(f"/forget?id={fid}", method="DELETE", timeout=30)
-                except (urllib.error.URLError, urllib.error.HTTPError, ValueError):
-                    pass
-        new_ids: list[int] = []
         topic = f"skill/{skill}"
+        if refresh:
+            # Версионная публикация: изменённые чанки становятся новой записью,
+            # старые гаснут и остаются в истории (`as_of`/`include_superseded`),
+            # неизменившиеся сохраняют id, hits и pinned. Раньше изменённые
+            # чанки удалялись через `/forget` — вместе с историей обращений.
+            items = [
+                {"text": c, "topic": topic, "kind": KIND, "source": SOURCE, "tags": rel,
+                 "source_path": path, "source_line": ln,
+                 "episode_id": f"skill:{skill}", "source_hash": digest}
+                for c, ln in chunks
+            ]
+            res = api("/source/version?path=" + urllib.parse.quote(path, safe=""),
+                      {"items": items, "hash": digest}, timeout=300)
+            sent += int(res.get("version") or 0)
+            state[path] = {"hash": digest, "ids": res.get("ids") or [],
+                           "chunks": len(chunks), "skill": skill, "rel": rel}
+            print(f"  {skill}/{rel}: версия {digest[:8]}, +{res.get('inserted')}, "
+                  f"погашено {res.get('superseded')}")
+            continue
+        # Без --refresh старые чанки удаляются заранее: это «перезалить с нуля»,
+        # история версий тут не нужна (для неё есть --refresh и /source/version).
+        for fid in old_ids:
+            try:
+                api(f"/forget?id={fid}", method="DELETE", timeout=30)
+            except (urllib.error.URLError, urllib.error.HTTPError, ValueError):
+                pass
+        new_ids: list[int] = []
         ok = True
         for start in range(0, len(chunks), BATCH):
             part = chunks[start:start + BATCH]
@@ -347,12 +368,6 @@ def main() -> int:
         if not ok:
             print(f"  ! {path}: часть чанков не залилась, повтор в следующий прогон")
             continue
-        if refresh:
-            for fid in stale_ids(old_ids, new_ids):
-                try:
-                    api(f"/forget?id={fid}", method="DELETE", timeout=30)
-                except (urllib.error.URLError, urllib.error.HTTPError, ValueError):
-                    pass
         state[path] = {"hash": digest, "ids": new_ids, "chunks": len(chunks),
                        "skill": skill, "rel": rel}
 

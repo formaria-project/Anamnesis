@@ -82,7 +82,10 @@ CREATE TABLE IF NOT EXISTS facts(
   -- поверить на слово. Пустые значения = источник не записан.
   source_path TEXT NOT NULL DEFAULT '',
   source_line INTEGER NOT NULL DEFAULT 0,
-  episode_id TEXT NOT NULL DEFAULT ''
+  episode_id TEXT NOT NULL DEFAULT '',
+  -- Хеш версии источника: правка файла приносит новый, старые чанки гаснут,
+  -- а не удаляются. Пусто — версия источника неизвестна (ручная запись, чат).
+  source_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_facts
   ON facts(topic, kind, text, source_path);
@@ -768,7 +771,8 @@ def _migrate(con: sqlite3.Connection) -> None:
     # нет, и выдумывать его нельзя — пустая строка честно говорит «неизвестно».
     for name, ddl in (("source_path", "TEXT NOT NULL DEFAULT ''"),
                       ("source_line", "INTEGER NOT NULL DEFAULT 0"),
-                      ("episode_id", "TEXT NOT NULL DEFAULT ''")):
+                      ("episode_id", "TEXT NOT NULL DEFAULT ''"),
+                      ("source_hash", "TEXT NOT NULL DEFAULT ''")):
         if name not in cols:
             con.execute(f"ALTER TABLE facts ADD COLUMN {name} {ddl}")
             con.commit()
@@ -1376,10 +1380,18 @@ class RememberIn(BaseModel):
     source_path: str = Field("", max_length=512)
     source_line: int = Field(0, ge=0)          # строка начала чанка, 1-based
     episode_id: str = Field("", max_length=128)  # сессия или документ целиком
+    source_hash: str = Field("", max_length=128)  # версия файла-источника
 
 
 class BulkIn(BaseModel):
     items: list[RememberIn]
+
+
+class SourceVersionIn(BaseModel):
+    """Новая версия файла-источника: чанки + хеш содержимого."""
+
+    items: list[RememberIn]
+    hash: str = Field("", max_length=128)
 
 
 @asynccontextmanager
@@ -1405,15 +1417,16 @@ def _fill_provenance(con, fid: int, item: "RememberIn") -> None:
     строку, которых у записи не было (sha-дубль и «duplicate» выходят раньше
     основного INSERT). Затирать известный источник нельзя — только пустые.
     """
-    if not (item.source_path or item.source_line or item.episode_id):
+    if not (item.source_path or item.source_line or item.episode_id or item.source_hash):
         return
     con.execute(
         "UPDATE facts SET "
         "source_path=CASE WHEN source_path='' THEN ? ELSE source_path END, "
         "source_line=CASE WHEN source_line=0 THEN ? ELSE source_line END, "
-        "episode_id=CASE WHEN episode_id='' THEN ? ELSE episode_id END "
+        "episode_id=CASE WHEN episode_id='' THEN ? ELSE episode_id END, "
+        "source_hash=CASE WHEN source_hash='' THEN ? ELSE source_hash END "
         "WHERE id=?",
-        (item.source_path, item.source_line, item.episode_id, fid),
+        (item.source_path, item.source_line, item.episode_id, item.source_hash, fid),
     )
 
 
@@ -1556,8 +1569,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                 cur = con.execute(
                     "INSERT INTO facts(topic,kind,text,tags,source,pinned,priority,"
                     "created_at,updated_at,valid_from,expires_at,review_after,"
-                    "source_path,source_line,episode_id) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "source_path,source_line,episode_id,source_hash) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(topic,kind,text,source_path) DO UPDATE SET "
                     "tags=excluded.tags, source=excluded.source, "
                     "pinned=max(facts.pinned, excluded.pinned), "
@@ -1573,12 +1586,16 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "source_line=CASE WHEN excluded.source_line>0 "
                     "THEN excluded.source_line ELSE facts.source_line END, "
                     "episode_id=CASE WHEN excluded.episode_id<>'' "
-                    "THEN excluded.episode_id ELSE facts.episode_id END "
+                    "THEN excluded.episode_id ELSE facts.episode_id END, "
+                    # Версия источника обновляется вместе с содержимым файла, но
+                    # пришедший текст без хеша не должен стирать известную версию.
+                    "source_hash=CASE WHEN excluded.source_hash<>'' "
+                    "THEN excluded.source_hash ELSE facts.source_hash END "
                     "RETURNING id, (created_at = ?) AS created",
                     (topic, kind, text, tags, item.source, 1 if item.pinned else 0,
                      prio, ts, ts, ts, expires_at or None, review_after or None,
                      item.source_path or "", int(item.source_line or 0),
-                     item.episode_id or "", ts),
+                     item.episode_id or "", item.source_hash or "", ts),
                 )
                 row = cur.fetchone()
                 fid = row["id"]
@@ -1758,7 +1775,7 @@ async def remember_bulk(body: BulkIn):
 # возвращаются в 'new' в _migrate(), порядок — по prio (важное раньше).
 
 PAYLOAD_KEYS = ("text", "topic", "kind", "tags", "source", "pinned", "priority",
-                "embed", "source_path", "source_line", "episode_id")
+                "embed", "source_path", "source_line", "episode_id", "source_hash")
 
 
 class IngestItem(BaseModel):
@@ -2874,6 +2891,99 @@ async def source(
                       "created_at": r["created_at"] or ""})
     return {"path": path, "count": len(items), "total_live": total,
             "items": items, "reason": "ok" if items else "not_indexed"}
+
+
+@app.post("/source/version", dependencies=[Depends(require_token)])
+async def source_version(path: str = Query(..., min_length=3, max_length=512),
+                         body: SourceVersionIn = None):
+    """Опубликовать новую версию файла-источника.
+
+    Изменившиеся чанки становятся новой записью, а старые **гаснут**
+    (`invalid_at`/`superseded_by`) и остаются в истории — вместо `/forget`,
+    который стирал версию вместе с её `hits` и `pinned`. Неизменившиеся чанки
+    сохраняют id и счётчики (upsert по тексту и пути), изменившиеся получают
+    `hits`/`pinned` от старой записи с той же строки начала. Идемпотентно:
+    повтор той же версии не создаёт новых записей и ничего не гасит.
+    """
+    if body is None:
+        raise HTTPException(status_code=400, detail="нужен body {items, hash}")
+    path = path.strip()
+    digest = (body.hash or "").strip()
+    stamp = _now()
+
+    con = _conn()
+    try:
+        old = [dict(r) for r in con.execute(
+            "SELECT id, source_line, hits, pinned FROM facts "
+            "WHERE source_path=? AND invalid_at IS NULL", (path,))]
+    finally:
+        con.close()
+
+    pairs: list[tuple[RememberIn, int]] = []
+    inserted = 0
+    for item in body.items:
+        item.source_path = path
+        if digest:
+            item.source_hash = digest
+        try:
+            res = await _remember_one(item, strict=False)
+        except Exception as exc:  # одна плохая запись не должна рушить версию
+            print(f"contextd: source_version remember failed ({exc})", flush=True)
+            continue
+        fid = res.get("id")
+        if fid is None:
+            continue
+        pairs.append((item, int(fid)))
+        if res.get("action") in ("inserted", "merged", "superseded"):
+            inserted += 1
+
+    old_by_id = {int(o["id"]): o for o in old}
+    old_by_line = {int(o["source_line"] or 0): o
+                   for o in old if int(o["source_line"] or 0) > 0}
+    new_by_line: dict[int, int] = {}
+    for item, fid in pairs:
+        line = int(item.source_line or 0)
+        if line > 0 and line not in new_by_line:
+            new_by_line[line] = fid
+
+    con = _conn()
+    try:
+        with _lock:
+            # Хеш версии — свойство нынешнего содержимого файла: у обновлённого
+            # чанка он обязан стать новым, даже если текст не менялся (upsert и
+            # дозаполнение провенанса старый хеш намеренно не затирают).
+            if digest:
+                con.executemany("UPDATE facts SET source_hash=? WHERE id=?",
+                                [(digest, fid) for _, fid in pairs])
+            # Счётчики и закрепление переезжают на изменившийся чанк той же строки.
+            for item, fid in pairs:
+                prev = old_by_line.get(int(item.source_line or 0))
+                if prev and int(prev["id"]) != fid:
+                    con.execute(
+                        "UPDATE facts SET pinned=max(pinned, ?), hits=max(hits, ?), "
+                        "source_hash=CASE WHEN ?<>'' THEN ? ELSE source_hash END "
+                        "WHERE id=?",
+                        (int(prev["pinned"] or 0), int(prev["hits"] or 0),
+                         digest, digest, fid),
+                    )
+            new_ids = {fid for _, fid in pairs}
+            superseded = 0
+            for oid in old_by_id:
+                if oid in new_ids:
+                    continue
+                con.execute(
+                    "UPDATE facts SET invalid_at=?, superseded_by=? "
+                    "WHERE id=? AND invalid_at IS NULL",
+                    (stamp, new_by_line.get(int(old_by_id[oid]["source_line"] or 0)), oid),
+                )
+                superseded += 1
+            con.commit()
+    finally:
+        con.close()
+
+    return {"ok": True, "path": path, "hash": digest, "version": len(pairs),
+            "inserted": inserted, "updated": len(pairs) - inserted,
+            "superseded": superseded, "ids": [fid for _, fid in pairs]}
 
 
 @app.post("/source/forget", dependencies=[Depends(require_token)])

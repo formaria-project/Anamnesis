@@ -30,7 +30,8 @@ CREATE TABLE facts(
   ent_at TEXT,                -- когда посчитаны сущности (NULL = ещё нет)
   source_path TEXT,           -- файл-источник чанка (часть идентичности)
   source_line INTEGER,        -- строка начала чанка, 1-based
-  episode_id TEXT             -- сессия или документ целиком
+  episode_id TEXT,            -- сессия или документ целиком
+  source_hash TEXT            -- хеш версии файла-источника
 );
 CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path);
 CREATE INDEX ix_facts_topic ON facts(topic);
