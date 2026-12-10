@@ -141,11 +141,13 @@ def session_items(events: list[dict], start: int, traces: bool):
         if role == "U":
             if len(text) < MIN_MSG:
                 continue
-            for chunk in sx.si.chunk_text(text):
+            # chunk_text отдаёт (текст, номер строки): раньше кортеж целиком
+            # попадал в f-строку, и в памяти оказывалось "U: ('…', 87)".
+            for chunk, line in sx.si.chunk_text(text):
                 items.append({
                     "text": f"U: {chunk}", "topic": f"dsh/chat/{month}", "kind": "chat",
                     "tags": f"{short} s{idx}", "source": SOURCE, "sha": sx.sha(f"U:{chunk}"),
-                    "embed": True, "episode_id": sid,
+                    "embed": True, "episode_id": sid, "source_line": int(line),
                 })
         else:
             if traces:
@@ -161,11 +163,11 @@ def session_items(events: list[dict], start: int, traces: bool):
                             })
             if len(text) < MIN_MSG:
                 continue
-            for chunk in sx.si.chunk_text(text):
+            for chunk, line in sx.si.chunk_text(text):
                 items.append({
                     "text": f"A: {chunk}", "topic": f"dsh/chat/{month}", "kind": "chat",
                     "tags": f"{short} s{idx}", "source": SOURCE, "sha": sx.sha(f"A:{chunk}"),
-                    "embed": True, "episode_id": sid,
+                    "embed": True, "episode_id": sid, "source_line": int(line),
                 })
     uniq, seen = [], set()
     for item in items:

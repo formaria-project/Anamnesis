@@ -44,3 +44,20 @@ def test_month_from_event_and_header():
     assert dsh.month_of({"createdAt": 1796719902861}) == "2026-12"
     assert dsh.month_of({}, 1796719902861) == "2026-12"
     assert dsh.month_of({}) == "unknown"
+
+
+def test_session_items_do_not_leak_chunk_tuple():
+    """chunk_text возвращает (текст, строка); кортеж не должен попасть в память."""
+    text = ("Очень длинная реплика пользователя, которой хватит на один чанк и ещё "
+            "немного запаса, чтобы проверка прошла целиком и без обёрток.") * 2
+    events = [
+        {"type": "session", "id": "session-test", "createdAt": 1796719902861},
+        {"type": "user/message", "time": 1796719902861,
+         "data": {"role": "user", "content": [{"type": "text", "text": text}]}},
+    ]
+    items, _ = dsh.session_items(events, 0, traces=False)
+    assert items, "длинная реплика должна дать чанк"
+    for item in items:
+        assert item["text"].startswith("U: "), item["text"][:40]
+        assert "('" not in item["text"], item["text"][:60]
+        assert item["source_line"] >= 1
