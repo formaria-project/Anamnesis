@@ -7,3 +7,6 @@ __pycache__/
 *.db-shm
 bench/corpus-cache.json
 bench/.human-run.json
+ingest/dsh_sessions.state.json
+ingest/dsh_sessions.log
+ingest/*.err.log

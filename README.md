@@ -118,6 +118,7 @@ contextd хранит их как короткие атомарные запис
 | CLI | `clients/ctx.sh` | `health` / `recall` / `remember` / `reindex` |
 | Индексатор скилов | `ingest/skills_index.py` | документы скилов → чанки, тема `skill/<имя>` |
 | Индексатор сессий | `ingest/sessions_index.py` | `chat`, `reasoning`, `tool` и `code` (по sha256), тема `chat/<YYYY-MM>` |
+| Индексатор DSH | `ingest/dsh_sessions.py` | история чатов DeepSeek Harness: `dsh/chat/<YYYY-MM>`, инкремент по событиям, задача `DshSessionsIndex` |
 | Развёртывание | `deploy/` | systemd-юнит и пример файла окружения |
 | Замеры | `bench/recall_bench.py` | gold-набор, MRR, латентность, вклад каналов |
 

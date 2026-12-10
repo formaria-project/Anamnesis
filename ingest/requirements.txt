@@ -1,0 +1,4 @@
+# Зависимости индексаторов (запускаются на машине с агентом, не на сервере).
+# skills_index.py и sessions_index.py — только stdlib.
+# dsh_sessions.py читает zstd-сессии DSH, поэтому нужен zstandard.
+zstandard>=0.22

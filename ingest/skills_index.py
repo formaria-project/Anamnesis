@@ -37,7 +37,24 @@ STATE = os.environ.get("CONTEXTD_SKILLS_STATE") or os.path.join(
     HERMES, "agent-hooks", "skills_index.state.json")
 ENV_FILE = os.path.join(HOME, ".hermes_srv_ai.env")
 
-CTXD = os.environ.get("CONTEXTD_URL", "http://127.0.0.1:8090")
+
+def _env_file_value(key: str, default: str = "") -> str:
+    """Значение из env-файла: URL сервиса живёт там же, где токен."""
+    try:
+        with open(ENV_FILE, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith(key + "="):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return default
+
+
+# Адрес сервиса: env → env-файл → локальный. Индексаторы на Windows ходят в
+# память по LAN, поэтому CONTEXTD_URL живёт в ~/.hermes_srv_ai.env, а не в коде.
+CTXD = (os.environ.get("CONTEXTD_URL") or _env_file_value("CONTEXTD_URL")
+        or "http://127.0.0.1:8090")
 TEXT_EXT = {".md", ".txt", ".py", ".sh", ".cmd", ".yaml", ".yml", ".toml"}
 SKIP_DIRS = {"assets", "node_modules", ".git", "__pycache__", ".venv", "venv",
              "outputs", "templates"}
