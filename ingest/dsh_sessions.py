@@ -76,12 +76,23 @@ def text_of(message: dict) -> str:
     return "\n".join(part for part in parts if part.strip())
 
 
-def month_of(event: dict) -> str:
-    ts = event.get("time") or 0
+def month_of(event: dict, fallback_ms: int = 0) -> str:
+    """Месяц по времени события; у заголовка сессии — по createdAt."""
+    ts = event.get("time") or event.get("createdAt") or fallback_ms or 0
     try:
         return time.strftime("%Y-%m", time.gmtime(int(ts) / 1000.0)) if ts else "unknown"
     except (TypeError, ValueError, OSError):
         return "unknown"
+
+
+# DSH вставляет в текстовые блоки расшифровку вызовов инструментов:
+# "I'll start by reading… [tool_call] execute_code {…}". Это машинный лог, а не
+# ответ, и в памяти он только засоряет выдачу.
+TOOL_MARKERS = ("[tool_call]", "[tool_result]")
+
+
+def is_tool_transcript(text: str) -> bool:
+    return any(marker in (text or "") for marker in TOOL_MARKERS)
 
 
 def session_items(events: list[dict], start: int, traces: bool):
@@ -90,7 +101,7 @@ def session_items(events: list[dict], start: int, traces: bool):
     header = events[0] if events else {}
     sid = str(header.get("id") or "")
     short = sid.replace(SESSION_PREFIX, "")[:18] or "dsh"
-    month = month_of(events[start] if start < len(events) else header)
+    header_ms = int(header.get("createdAt") or 0)
     for idx in range(start, len(events)):
         event = events[idx]
         kind = event.get("type")
@@ -104,8 +115,9 @@ def session_items(events: list[dict], start: int, traces: bool):
         else:
             continue
         text = sx.redact(text_of(msg)).strip()
-        if not text or text.startswith(MAGIC_COMPACTION):
+        if not text or text.startswith(MAGIC_COMPACTION) or is_tool_transcript(text):
             continue
+        month = month_of(event, header_ms)
         if role == "U":
             if len(text) < MIN_MSG:
                 continue
