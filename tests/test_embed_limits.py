@@ -49,6 +49,48 @@ def test_embed_splits_too_large_input(monkeypatch):
     assert contextd._metrics.get("embed_split", 0) >= 1
 
 
+def test_embed_retries_by_parts_on_generic_failure(monkeypatch):
+    """Не только «too large»: любой отказ на длинном тексте пробуем по частям."""
+    monkeypatch.setattr(contextd, "EMBED_URL", "http://embed.test/v1/embeddings")
+    calls = []
+
+    async def fake_raw(client, text):
+        calls.append(len(text))
+        if len(text) > contextd.EMBED_MAX_CHARS:
+            raise httpx.ReadTimeout("timed out", request=httpx.Request("POST", "http://e"))
+        return _unit(3, 0.4)
+
+    monkeypatch.setattr(contextd, "_embed_raw", fake_raw)
+    monkeypatch.setitem(contextd._metrics, "embed_split", 0)
+    long_text = " ".join(["слово"] * 400)
+    vec = asyncio.run(contextd._embed(long_text))
+    assert vec is not None and len(calls) >= 2
+    assert contextd._metrics.get("embed_split", 0) >= 1
+
+
+def test_embed_recursively_splits_dense_text(monkeypatch):
+    """Плотный текст может не влезть и после первого деления: делим ещё раз."""
+    monkeypatch.setattr(contextd, "EMBED_URL", "http://embed.test/v1/embeddings")
+    sizes = []
+
+    async def fake_raw(client, text):
+        sizes.append(len(text))
+        if len(text) > 300:
+            raise httpx.HTTPStatusError(
+                "too large", request=httpx.Request("POST", "http://e"),
+                response=httpx.Response(500, request=httpx.Request("POST", "http://e"),
+                                        text="input is too large"))
+        return _unit(2, 1.0)
+
+    monkeypatch.setattr(contextd, "_embed_raw", fake_raw)
+    monkeypatch.setitem(contextd._metrics, "embed_split", 0)
+    text = "x" * 900
+    vec = asyncio.run(contextd._embed(text))
+    assert vec is not None
+    assert min(sizes) <= 300, sizes
+    assert contextd._metrics.get("embed_split", 0) >= 1
+
+
 def test_embed_keeps_single_call_for_short_input(monkeypatch):
     monkeypatch.setattr(contextd, "EMBED_URL", "http://embed.test/v1/embeddings")
     calls = []

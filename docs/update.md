@@ -46,7 +46,13 @@ ssh srv-ai 'install -m 664 /tmp/contextd-<sha>.py /opt/contextd/contextd.py \
 Подмена файла сама по себе ничего не ломает: работающий процесс держит старый
 код в памяти, новый подхватится на следующем старте.
 
-## 3. Рестарт — один `kill`
+## 3. Рестарт — один `kill`, но сначала пустая очередь
+
+**Проверка перед kill:** `/ingest/stats` → `depth: 0`. Если очередь не пуста,
+воркер может быть внутри эмбеддинга, и uvicorn повиснет на
+«Waiting for background tasks» до `TimeoutStopSec` (90 с), а потом получит
+SIGKILL. На боевом 10.12.2026 так и вышло: SIGTERM не отпустил процесс за 90 с,
+понадобился `kill -9` по тому же PID (systemd поднял службу через `Restart=always`).
 
 ```bash
 ssh srv-ai 'pid=$(systemctl show -p MainPID --value contextd); kill "$pid"'

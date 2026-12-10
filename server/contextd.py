@@ -1181,17 +1181,29 @@ def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
 EMBED_MANY = int(os.environ.get("CONTEXTD_EMBED_MANY", "16"))
 # bge-m3 принимает ≤512 токенов; для русского это примерно 1000 символов.
 # Текст длиннее делим на части и усредняем векторы, а не теряем запись.
-EMBED_MAX_CHARS = int(os.environ.get("CONTEXTD_EMBED_MAX_CHARS", "1000"))
+EMBED_MAX_CHARS = int(os.environ.get("CONTEXTD_EMBED_MAX_CHARS", "800"))
 
 
 def _split_text(text: str, limit: int = EMBED_MAX_CHARS) -> list[str]:
-    """Разбить текст на части по словам, каждая не длиннее `limit`."""
+    """Разбить текст на части по словам, каждая не длиннее `limit`.
+
+    Слово длиннее лимита (URL, base64, слипшийся код) режется жёстко: иначе
+    такой текст вообще нельзя отдать эмбеддеру, а запись остаётся без вектора.
+    """
     words = (text or "").split()
     if not words:
         return [text or ""]
     parts: list[str] = []
     cur = ""
     for word in words:
+        while len(word) > limit:
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(word[:limit])
+            word = word[limit:]
+        if not word:
+            continue
         if cur and len(cur) + 1 + len(word) > limit:
             parts.append(cur)
             cur = word
@@ -1228,22 +1240,30 @@ async def _embed_raw(client: httpx.AsyncClient, text: str) -> list[float]:
     return r.json()["data"][0]["embedding"]
 
 
+async def _embed_or_split(client: httpx.AsyncClient, text: str, depth: int = 0):
+    """Эмбеддинг с рекурсивным делением: плотный текст (код, CJK) не влезает
+    в 512 токенов даже на 800 символах, поэтому при отказе часть делится ещё
+    раз, вплоть до `depth=3`; векторы усредняются.
+    """
+    try:
+        return await _embed_raw(client, text)
+    except Exception:
+        if depth >= 3 or len(text) < 160:
+            raise
+        parts = _split_text(text, max(120, len(text) // 2 + 1))
+        if len(parts) < 2:
+            raise
+        vecs = [await _embed_or_split(client, part, depth + 1) for part in parts]
+        _bump("embed_split")
+        return _mean_vec(vecs)
+
+
 async def _embed(text: str):
     if not EMBED_URL:
         return None
     try:
         async with httpx.AsyncClient(timeout=30) as client:
-            try:
-                return await _embed_raw(client, text)
-            except Exception as exc:
-                if not _is_too_large(exc):
-                    raise
-                parts = _split_text(text)
-                if len(parts) < 2:
-                    raise
-                vecs = [await _embed_raw(client, part) for part in parts]
-                _bump("embed_split")
-                return _mean_vec(vecs)
+            return await _embed_or_split(client, text)
     except Exception as exc:
         _bump("embed_fail")
         print(f"contextd: embed failed ({type(exc).__name__}: {exc})", flush=True)
@@ -2067,11 +2087,16 @@ async def reindex(limit: int = Query(100000, ge=1, le=1000000),
     try:
         # Повторный /reindex раньше переэмбеддил всю базу с нуля (0,3 с на
         # факт). Теперь при sqlite-vec берём только то, у чего вектора нет.
+        # Следы хода (reasoning/tool/trace) пишутся с embed=False и вектора не
+        # получают — их пропускаем, иначе досчёт забивает векторный канал
+        # мусором и жжёт CPU на десятки тысяч лишних эмбеддингов.
         missing_only = _vec_ready and not force
+        trace_marks = ",".join("?" * len(TRACE_KINDS))
         sql = ("SELECT * FROM facts WHERE id NOT IN (SELECT fact_id FROM fact_vec) "
-               "ORDER BY id LIMIT ?" if missing_only
+               f"AND kind NOT IN ({trace_marks}) ORDER BY id LIMIT ?" if missing_only
                else "SELECT * FROM facts ORDER BY id LIMIT ?")
-        rows = [dict(r) for r in con.execute(sql, (limit,))]
+        params: tuple = ((*sorted(TRACE_KINDS), limit) if missing_only else (limit,))
+        rows = [dict(r) for r in con.execute(sql, params)]
     finally:
         con.close()
     done = 0
