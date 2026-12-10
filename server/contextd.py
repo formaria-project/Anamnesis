@@ -2646,7 +2646,7 @@ async def _recall_run(
                     "layer": dropped_layer, "budget": dropped_budget,
                     "cands": len(ordered)},
         "temporal_w": temporal_w,
-        "vectors": bool(EMBED_URL and (_q_ready or _vec_ready)),
+        "vectors": bool(EMBED_URL and _vec_ready),
         "as_of": as_of or "",
         # Честный промах: пустой запрос — это «дай свежее», непустой без
         # попаданий ни в одном канале — «не найдено», а не «вот что попало».
