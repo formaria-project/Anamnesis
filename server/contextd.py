@@ -78,6 +78,9 @@ CREATE TABLE IF NOT EXISTS facts(
   superseded_by INTEGER,
   expires_at TEXT,
   review_after TEXT,
+  -- Последнее подтверждение актуальности: review_after = verified_at + срок
+  -- по типу записи. Просроченная запись не удаляется — помечается stale.
+  verified_at TEXT NOT NULL DEFAULT '',
   duplicate_count INTEGER NOT NULL DEFAULT 0,
   revision_count INTEGER NOT NULL DEFAULT 0,
   ent_at TEXT,
@@ -267,17 +270,23 @@ TTL_DAYS_BY_KIND = {
 # Когда показать факт человеку на ревью. Всегда меньше TTL: просроченный
 # review — это «посмотри, ещё верно?», а не «удаляю».
 REVIEW_DAYS_BY_KIND = {
-    ("config", "preference"): int(os.environ.get("CONTEXTD_REVIEW_FAST", "30")),
-    ("discovery", "pattern", "decision"): int(os.environ.get("CONTEXTD_REVIEW_MID", "60")),
-    ("architecture", "bugfix", "policy"): int(os.environ.get("CONTEXTD_REVIEW_SLOW", "180")),
+    ("config", "preference", "settings"): int(os.environ.get("CONTEXTD_REVIEW_FAST", "30")),
+    ("discovery", "pattern", "decision", "fact"): int(os.environ.get("CONTEXTD_REVIEW_MID", "60")),
+    ("architecture", "bugfix", "policy", "skill", "chat"):
+        int(os.environ.get("CONTEXTD_REVIEW_SLOW", "180")),
 }
+# Неизвестный тип считается средним: лучше напомнить проверить, чем забыть.
+REVIEW_DAYS_DEFAULT = int(os.environ.get("CONTEXTD_REVIEW_MID", "60"))
 
 
 def _review_days_for(kind: str) -> int | None:
+    """Срок до перепроверки по типу записи. None — у следа хода срока нет."""
+    if kind in TRACE_KINDS:
+        return None
     for kinds, days in REVIEW_DAYS_BY_KIND.items():
         if kind in kinds:
             return days
-    return None
+    return REVIEW_DAYS_DEFAULT
 
 
 def _iso_plus(ts: str, days: int) -> str:
@@ -286,6 +295,12 @@ def _iso_plus(ts: str, days: int) -> str:
         return (datetime.fromisoformat(ts) + timedelta(days=days)).isoformat(timespec="seconds")
     except (ValueError, TypeError):
         return ""
+
+
+def _review_reset(kind: str, ts: str) -> str:
+    """Новый review_after от момента подтверждения. Пусто — срок не нужен."""
+    days = _review_days_for(kind)
+    return _iso_plus(ts, days) if days else ""
 
 
 # Семантический merge включаем только там, где запись — отдельный факт.
@@ -769,6 +784,7 @@ def _migrate(con: sqlite3.Connection) -> None:
     # старых фактов expires_at задним числом — значит разом погасить часть
     # памяти, которую никто не просил трогать. TTL получают только новые записи.
     for name, ddl in (("expires_at", "TEXT"), ("review_after", "TEXT"),
+                      ("verified_at", "TEXT NOT NULL DEFAULT ''"),
                       ("duplicate_count", "INTEGER NOT NULL DEFAULT 0"),
                       ("revision_count", "INTEGER NOT NULL DEFAULT 0")):
         if name not in cols:
@@ -776,6 +792,38 @@ def _migrate(con: sqlite3.Connection) -> None:
             con.commit()
             print(f"contextd: миграция — facts.{name}", flush=True)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_expires ON facts(expires_at)")
+    # Ревью старых записей. Раньше срок ставился только новым записям, поэтому
+    # у всей базы review_after был пустым и «старость» не работала. Разом дать
+    # всем просрочку нельзя: метка stale стала бы бесполезным шумом. Размазываем
+    # первые сроки на месяц детерминированно (id % 30) — нагрузка проверки
+    # распределяется, ничего не теряется. Дальше таймеры живут сами. Прогон
+    # идемпотентен по условию «review_after пуст», мета-флаг не нужен: так
+    # подхватываются и записи, вставленные в обход основного пути.
+    now_iso = _now()
+    trace_marks = ",".join("?" * len(TRACE_KINDS))
+    rows = con.execute(
+        "SELECT id, kind, coalesce(nullif(updated_at,''), created_at) AS base "
+        "FROM facts WHERE invalid_at IS NULL AND coalesce(review_after,'')='' "
+        f"AND kind NOT IN ({trace_marks})", tuple(sorted(TRACE_KINDS))
+    ).fetchall()
+    if rows:
+        touched = 0
+        for row in rows:
+            days = _review_days_for(row["kind"])
+            if days is None:
+                continue
+            base = row["base"] or now_iso
+            # Размазываем по сроку самого типа: быстрые (30) проверятся в
+            # первый месяц, медленные (180) — в первые полгода. +1 день, чтобы
+            # не отдать всё «просроченное» в день выката.
+            due = _iso_plus(now_iso, int(row["id"]) % max(1, int(days)) + 1)
+            con.execute("UPDATE facts SET verified_at=?, review_after=? WHERE id=?",
+                        (base, due, row["id"]))
+            touched += 1
+        con.commit()
+        if touched:
+            print(f"contextd: миграция — срок ревью размазан для {touched} записей",
+                  flush=True)
     # Сущности. ent_at — отметка «посчитано», а не NOT EXISTS по fact_entity:
     # у факта может быть ноль сущностей, и тогда NOT EXISTS навсегда оставил бы
     # его в очереди бэкфилла, заново сканируя всю базу на каждом запуске.
@@ -1459,6 +1507,14 @@ class SourceVersionIn(BaseModel):
     hash: str = Field("", max_length=128)
 
 
+class VerifyIn(BaseModel):
+    """Итог перепроверки: confirm — актуально, outdated — больше не правда."""
+
+    ids: list[int] = Field(min_length=1)
+    action: str = Field("confirm", max_length=16)
+    note: str = Field("", max_length=300)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     _check_exposure()
@@ -1549,6 +1605,14 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             ).fetchone()
             if hit:
                 _fill_provenance(con, hit["fact_id"], item)
+                # Повторная запись — это и есть подтверждение: индексатор,
+                # переславший неизменённый файл, ручается за его содержимое.
+                # Без этой ветки verified_at не двигался бы никогда: перезаливка
+                # того же текста уходит именно сюда (sha-duplicate).
+                con.execute(
+                    "UPDATE facts SET verified_at=?, "
+                    "review_after=COALESCE(NULLIF(?,''), review_after) WHERE id=?",
+                    (ts, review_after or _review_reset(kind, ts), hit["fact_id"]))
                 con.commit()
                 return {"id": hit["fact_id"], "action": "sha-duplicate"}
         with _lock:
@@ -1573,13 +1637,14 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             if hit:
                 fid = hit["fact_id"]
                 con.execute(
-                    "UPDATE facts SET updated_at=?, "
+                    "UPDATE facts SET updated_at=?, verified_at=?, "
                     "tags=CASE WHEN tags='' THEN ? ELSE tags END, "
                     "pinned=max(pinned,?), priority=max(priority,?), "
                     "duplicate_count=duplicate_count+1, "
                     "expires_at=COALESCE(NULLIF(?,''), expires_at), "
                     "review_after=COALESCE(NULLIF(?,''), review_after) WHERE id=?",
-                    (ts, tags, 1 if item.pinned else 0, prio, expires_at, review_after, fid),
+                    (ts, ts, tags, 1 if item.pinned else 0, prio, expires_at,
+                     review_after, fid),
                 )
                 _fill_provenance(con, fid, item)
                 con.commit()
@@ -1615,10 +1680,10 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     merged_tags = " ".join(dict.fromkeys((old_tags + " " + tags).split()))
                     keep = text if len(text) > len(old_text) else old_text
                     con.execute(
-                        "UPDATE facts SET text=?, tags=?, updated_at=?, "
+                        "UPDATE facts SET text=?, tags=?, updated_at=?, verified_at=?, "
                         "pinned=max(pinned,?), priority=max(priority,?), "
                         "duplicate_count=duplicate_count+1 WHERE id=?",
-                        (keep, merged_tags, ts, 1 if item.pinned else 0, prio, old_id),
+                        (keep, merged_tags, ts, ts, 1 if item.pinned else 0, prio, old_id),
                     )
                     con.execute(
                         "INSERT OR REPLACE INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?)",
@@ -1633,9 +1698,9 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             if fid is None:
                 cur = con.execute(
                     "INSERT INTO facts(topic,kind,text,tags,source,pinned,priority,"
-                    "created_at,updated_at,valid_from,expires_at,review_after,"
+                    "created_at,updated_at,valid_from,expires_at,review_after,verified_at,"
                     "source_path,source_line,episode_id,source_hash) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(topic,kind,text,source_path) DO UPDATE SET "
                     "tags=excluded.tags, source=excluded.source, "
                     "pinned=max(facts.pinned, excluded.pinned), "
@@ -1643,6 +1708,9 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "updated_at=excluded.updated_at, "
                     "expires_at=COALESCE(excluded.expires_at, facts.expires_at), "
                     "review_after=COALESCE(excluded.review_after, facts.review_after), "
+                    # Запись пришла снова — она подтверждена заново, таймер ревью
+                    # начинается с этого момента, а не с первого появления.
+                    "verified_at=excluded.verified_at, "
                     # Повторная запись без провенанса не должна затирать уже
                     # известный источник: «приехало из чата» не отменяет того,
                     # что раньше запись пришла из конкретного файла.
@@ -1658,7 +1726,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "THEN excluded.source_hash ELSE facts.source_hash END "
                     "RETURNING id, (created_at = ?) AS created",
                     (topic, kind, text, tags, item.source, 1 if item.pinned else 0,
-                     prio, ts, ts, ts, expires_at or None, review_after or None,
+                     prio, ts, ts, ts, expires_at or None, review_after or None, ts,
                      item.source_path or "", int(item.source_line or 0),
                      item.episode_id or "", item.source_hash or "", ts),
                 )
@@ -2547,6 +2615,7 @@ async def _recall_run(
                 "invalid_at": fact.get("invalid_at") or "",
                 "expires_at": fact.get("expires_at") or "",
                 "review_after": fact.get("review_after") or "",
+                "verified_at": fact.get("verified_at") or "",
                 "stale": bool(fact.get("review_after")
                               and fact.get("review_after") <= now),
                 "duplicate_count": fact.get("duplicate_count") or 0,
@@ -2793,7 +2862,10 @@ async def recall_hook(body: HookIn):
         # ответ: замер 10.12.2026 — hits 0.12 при per_line 225 против 0.64 при
         # полноразмерной строке (docs/research/chat-chunking.md).
         text = it["text"] if it["kind"] == "chat" else _shorten(it["text"], per_line)
-        line = f"- [{it['topic']}] {text}"
+        # Просроченную запись хук не выбрасывает (в ней может быть ответ), но
+        # помечает: агент видит, что утверждение давно не подтверждали.
+        mark = " [stale]" if it.get("stale") else ""
+        line = f"- [{it['topic']}]{mark} {text}"
         if total + len(line) > body.max_chars and lines:
             continue
         total += len(line) + 1
@@ -3068,6 +3140,117 @@ async def source_version(path: str = Query(..., min_length=3, max_length=512),
     return {"ok": True, "path": path, "hash": digest, "version": len(pairs),
             "inserted": inserted, "updated": len(pairs) - inserted,
             "superseded": superseded, "ids": [fid for _, fid in pairs]}
+
+
+@app.post("/verify", dependencies=[Depends(require_token)])
+def verify(body: VerifyIn):
+    """Итог перепроверки старой записи.
+
+    `confirm` — актуально: verified_at = сейчас, review_after пересчитан от
+    текущего момента, счётчик обращений и закрепление не трогаются.
+    `outdated` — больше не правда: запись гаснет (`invalid_at`), но остаётся
+    в истории и видна через `as_of`/`include_superseded`.
+    """
+    action = (body.action or "confirm").strip().lower()
+    if action not in ("confirm", "outdated"):
+        raise HTTPException(status_code=400, detail="action: confirm или outdated")
+    now = _now()
+    updated = 0
+    con = _conn()
+    try:
+        with _lock:
+            for fid in body.ids:
+                row = con.execute("SELECT kind, invalid_at FROM facts WHERE id=?",
+                                  (int(fid),)).fetchone()
+                if not row:
+                    continue
+                if action == "confirm":
+                    con.execute(
+                        "UPDATE facts SET verified_at=?, "
+                        "review_after=COALESCE(NULLIF(?,''), review_after) WHERE id=?",
+                        (now, _review_reset(row["kind"], now), int(fid)))
+                else:
+                    con.execute(
+                        "UPDATE facts SET invalid_at=? WHERE id=? AND invalid_at IS NULL",
+                        (now, int(fid)))
+                updated += 1
+            con.commit()
+    finally:
+        con.close()
+    return {"ok": True, "action": action, "updated": updated}
+
+
+@app.post("/source/verify", dependencies=[Depends(require_token)])
+def source_verify(path: str = Query(..., min_length=3, max_length=512),
+                  hash: str = Query("", max_length=128)):
+    """Подтвердить живые факты файла, если хеш его содержимого совпал.
+
+    Автоматическая половина «перепроверки при обращении»: индексатор на машине
+    с файлами видит, что файл не изменился (хеш тот же), и подтверждает все его
+    живые чанки без хода агента. Если хеш другой — подтверждаем только те
+    записи, чья версия совпала, остальные остаются на ручную проверку.
+    """
+    path = path.strip()
+    digest = (hash or "").strip()
+    if not digest:
+        raise HTTPException(status_code=400, detail="нужен hash содержимого файла")
+    now = _now()
+    confirmed = mismatched = 0
+    con = _conn()
+    try:
+        rows = con.execute(
+            "SELECT id, kind, source_hash FROM facts "
+            "WHERE source_path=? AND invalid_at IS NULL", (path,)).fetchall()
+        with _lock:
+            for row in rows:
+                if (row["source_hash"] or "") != digest:
+                    mismatched += 1
+                    continue
+                con.execute(
+                    "UPDATE facts SET verified_at=?, "
+                    "review_after=COALESCE(NULLIF(?,''), review_after) WHERE id=?",
+                    (now, _review_reset(row["kind"], now), row["id"]))
+                confirmed += 1
+            con.commit()
+    finally:
+        con.close()
+    return {"ok": True, "path": path, "hash": digest,
+            "confirmed": confirmed, "mismatched": mismatched}
+
+
+@app.get("/stale", dependencies=[Depends(require_token)])
+def stale(limit: int = Query(50, ge=1, le=1000),
+          topic: str = Query("", max_length=200)):
+    """Живые записи, у которых срок перепроверки прошёл (старые, но не мёртвые)."""
+    now = _now()
+    where = ("WHERE invalid_at IS NULL AND coalesce(review_after,'')<>'' "
+             "AND review_after <= ?")
+    params: list = [now]
+    if topic.strip():
+        where += " AND topic LIKE ?"
+        params.append(topic.strip().rstrip("*") + "%")
+    con = _conn()
+    try:
+        total = con.execute(f"SELECT count(*) c FROM facts {where}", params).fetchone()["c"]
+        rows = con.execute(
+            f"SELECT id, topic, kind, text, verified_at, review_after, "
+            f"source_path, source_hash FROM facts {where} "
+            f"ORDER BY review_after LIMIT ?", (*params, limit)).fetchall()
+    finally:
+        con.close()
+    items = []
+    for row in rows:
+        text = row["text"] or ""
+        items.append({
+            "id": row["id"], "topic": row["topic"], "kind": row["kind"],
+            "text": _shorten(text, 250),
+            "verified_at": row["verified_at"] or "",
+            "review_after": row["review_after"] or "",
+            "source_path": row["source_path"] or "",
+            "source_hash": row["source_hash"] or "",
+        })
+    return {"ok": True, "count": len(items), "total_due": total, "now": now,
+            "items": items}
 
 
 @app.post("/source/forget", dependencies=[Depends(require_token)])

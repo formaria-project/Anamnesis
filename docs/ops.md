@@ -113,6 +113,34 @@ journalctl -u contextd | grep recall_hook | tail -5   # n, длина запро
 - `dsh_sessions.py` требует `zstandard` (`ingest/requirements.txt`), в CI-зависимостях
   сервера её нет — этот индексатор проверяется только `py_compile`.
 
+## Сроки и ревью записи
+
+Три временные колонки отвечают на разные вопросы, путать их нельзя:
+
+* `invalid_at` — «перестало быть правдой»: погашено новой версией или
+  `/verify outdated`, в обычную выдачу не идёт, в историю — да;
+* `expires_at` — «устарело само»: TTL, запись не выдаётся, физически остаётся;
+* `review_after` — «пора перепроверить»: выдаётся как обычно, с `stale: true`.
+
+`review_after = verified_at + срок по типу`:
+
+| класс типов | срок | env |
+|---|---|---|
+| `settings`/`config`/`preference` | 30 дней | `CONTEXTD_REVIEW_FAST` |
+| `fact`/`decision`/`discovery`/`pattern` | 60 дней | `CONTEXTD_REVIEW_MID` |
+| `architecture`/`bugfix`/`policy`/`skill`/`chat` | 180 дней | `CONTEXTD_REVIEW_SLOW` |
+| следы хода (`reasoning`/`tool`/`trace`) | не проверяются | — |
+
+Просроченная запись не удаляется и не прячется: `/recall` и `/recall_hook`
+помечают её (`stale: true`, в хуке — `[stale]`), а `/stale` отдаёт список.
+Дальше её подтверждают (`POST /verify confirm`), гасят (`outdated`) или
+подтверждают по источнику (`POST /source/verify` — индексатор видит, что
+файл не изменился).
+
+Первая простановка сроков старым записям размазана: `review_after` = сейчас
++ (`id % срок_типа` + 1) дней, чтобы в день выката не проснулась вся база
+разом. Дальше срок двигают только подтверждения.
+
 ## Схема с эмбеддером
 
 ```bash

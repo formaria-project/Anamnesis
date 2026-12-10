@@ -171,7 +171,8 @@ TTL по умолчанию ставится только для «состоя�
      "expires_at": "2027-02-02T09:12:00", "review_after": "2026-12-04T09:12:00",
      "source": "skills-index", "source_path": "C:/skills/fdm-design-engineer/SKILL.md",
      "source_line": 42, "episode_id": "skill:fdm-design-engineer",
-     "stale": false, "duplicate_count": 2, "revision_count": 1,
+     "stale": false, "verified_at": "2026-11-28T10:00:00+00:00",
+     "duplicate_count": 2, "revision_count": 1,
      "ent": 0, "temporal": 0.95, "base_score": 0.01237,
      "layer": "L1", "crop_limit": 220, "age_days": 12.4}
   ],
@@ -328,6 +329,49 @@ p90 338 против 714). По кейсам это обмен 15 на 15: то�
 
 Пустой `context` — нормальный ответ: хук молчит и ход идёт без памяти. Причина
 `reason: short` / `no-stems` говорит, на каком шаге отвалилось.
+
+## POST /verify
+
+Итог перепроверки старой записи (см. `review_after`/`stale`).
+
+```json
+{"ids": [12345, 12346], "action": "confirm", "note": "проверил, всё так"}
+```
+
+- `action: confirm` — актуально: `verified_at = сейчас`, `review_after`
+  пересчитан от текущего момента по типу записи (30/60/180 дней),
+  `hits`/`pinned` не трогаются;
+- `action: outdated` — больше не правда: запись гаснет (`invalid_at`), но
+  остаётся в истории и видна через `as_of`/`include_superseded`.
+
+Ответ: `{"ok": true, "action": "confirm", "updated": 2}`.
+
+## POST /source/verify
+
+Подтвердить живые факты файла, если хеш его содержимого совпал.
+
+```
+POST /source/verify?path=C:/skills/x/SKILL.md&hash=<sha256 файла>
+```
+
+Индексатор на машине с файлами сам вызывает это для неизменённых файлов:
+файл не менялся → все его чанки подтверждены, срок ревью сброшен без хода
+агента. Если хеш другой — подтверждаются только записи с совпавшей версией,
+остальные остаются на ручную проверку (`mismatched`).
+
+Ответ: `{"ok": true, "path": "...", "hash": "...", "confirmed": 12, "mismatched": 0}`.
+
+## GET /stale
+
+Живые записи, у которых срок перепроверки прошёл: `?limit=50&topic=infra/`.
+
+```json
+{"ok": true, "count": 2, "total_due": 4312, "now": "2026-12-10T17:00:00+00:00",
+ "items": [{"id": 12345, "topic": "infra", "kind": "fact",
+            "text": "…", "verified_at": "2026-01-05T10:00:00+00:00",
+            "review_after": "2026-11-30T10:00:00+00:00",
+            "source_path": "", "source_hash": ""}]}
+```
 
 ## POST /expire
 

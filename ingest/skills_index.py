@@ -313,10 +313,16 @@ def main() -> int:
 
     files = collect(limit)
     todo: list[tuple[str, str, str, str]] = []
+    unchanged: list[tuple[str, str]] = []
     for path, skill, rel in files:
         digest = file_hash(path)
         prev = state.get(path)
-        if prev and prev.get("hash") == digest and not force:
+        # --refresh пересылает и неизменённые файлы: совпавшие по sha чанки
+        # получают тот же id и дозаполняют провенанс, а удаляются только
+        # исчезнувшие. Без этого нельзя починить базу, где у старых чанков
+        # не записан source_path (а без пути не работает /source и авто-ревью).
+        if prev and prev.get("hash") == digest and not force and not refresh:
+            unchanged.append((path, digest))
             continue
         todo.append((path, skill, rel, digest))
 
@@ -329,6 +335,20 @@ def main() -> int:
         return 0
 
     t0 = time.time()
+    # Автоматическая половина «перепроверки при обращении»: файл не изменился
+    # (хеш совпал), значит все его факты подтверждены — сбрасываем им срок
+    # ревью без участия агента. Иначе неизменённый скил через полгода всплывал
+    # бы как stale, хотя его содержимое никто не трогал.
+    confirmed = 0
+    for path, digest in unchanged:
+        try:
+            res = api("/source/verify?" + urllib.parse.urlencode(
+                {"path": path, "hash": digest}), method="POST", timeout=30)
+            confirmed += int(res.get("confirmed") or 0)
+        except Exception as exc:
+            print("verify fail", path, exc)
+    if confirmed:
+        print(f"подтверждено неизменённых фактов: {confirmed}")
     sent = failed = 0
     for path, skill, rel, digest in todo:
         try:
