@@ -157,6 +157,9 @@ AST-граф через tree-sitter, разбиение camelCase/snake_case, MC
 
 ## Волна 8 — платформа (11 дней)
 
+История версий, дифф, откат и `/doctor` сделаны в этапе 3 (см. backlog 1.11);
+из MemFS осталось «markdown как source of truth» и git-экспорт.
+
 Мультиарендность (`user`/`team`/`agent`, ACL `private`/`team`/`restricted`),
 SDK Python+JS, коннекторы. В последнюю очередь: расширяет поверхность, а не глубину.
 

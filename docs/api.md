@@ -330,6 +330,64 @@ p90 338 против 714). По кейсам это обмен 15 на 15: то�
 Пустой `context` — нормальный ответ: хук молчит и ход идёт без памяти. Причина
 `reason: short` / `no-stems` говорит, на каком шаге отвалилось.
 
+## GET /history
+
+История версий файла-источника, как `git log` для памяти.
+
+```
+GET /history?path=C:/skills/x/SKILL.md&limit=20
+```
+
+```json
+{"ok": true, "path": "...", "live": {"id": 15, "hash": "abc…", "status": "live", ...},
+ "rollback_marker": "",
+ "versions": [{"id": 15, "hash": "abc…", "created_at": "...", "status": "live",
+               "prev_id": 12, "note": "", "chunks_live": 12, "chunks_total": 12}]}
+```
+
+Версии хранятся в `source_version`, состав каждой — в `version_chunk`.
+`status`: `live` | `superseded`. `note` = `rollback к версии N` у откатов.
+
+## GET /diff
+
+Дифф двух версий файла: что исчезло и что появилось между ними.
+
+```
+GET /diff?path=C:/skills/x/SKILL.md&from_id=12&to_id=15&context_lines=2
+```
+
+Ответ: `{from, to, added, removed, lines: [унифицированный дифф]}`.
+
+## POST /rollback
+
+Откатить память по файлу на прежнюю версию (диск не трогаем).
+
+```
+POST /rollback?path=C:/skills/x/SKILL.md&to_id=12
+POST /rollback?path=C:/skills/x/SKILL.md&as_of=2026-12-01T00:00:00+00:00
+```
+
+Восстанавливает живые чанки версии, гасит текущие, пишет новую версию с
+`note: rollback к версии N` и ставит метку `rollback:<path>` = хеш откаченной
+версии. Публикация файла с этим хешем подавляется (`{"suppressed": true}`),
+пока содержимое файла не изменится — иначе индексатор через минуту вернул бы
+всё назад. Ответ: `{restored, superseded, version_id, hash, note}`.
+
+## GET /doctor
+
+Проверка целостности памяти: один список «что не так и чем лечить».
+
+```json
+{"ok": true, "healthy": false,
+ "checks": [{"name": "facts_keys", "ok": false, "critical": true,
+             "detail": "фактов 100, ключей 99",
+             "hint": "ключи теряются при удалении мимо API: POST /reindex?force=true"}]}
+```
+
+Проверки: `facts_keys`, `facts_fts`, `hash_orphans`, `entity_orphans`,
+`vec_orphans`, `embeddings`, `versions`, `dup_text`, `queue` (критичные) и
+`review`, `size` (информационные). `healthy` = все критичные `ok`.
+
 ## POST /verify
 
 Итог перепроверки старой записи (см. `review_after`/`stale`).

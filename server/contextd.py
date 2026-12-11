@@ -7,6 +7,7 @@ Facts live in SQLite (source of truth + FTS5). Vectors live in sqlite-vec:
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hashlib
 import json
 import math
@@ -154,6 +155,31 @@ CREATE TABLE IF NOT EXISTS meta(
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+-- Реестр версий файлов-источников: одна строка на опубликованную версию.
+-- Живые чанки версии лежат в facts по (source_path, source_hash); строка здесь
+-- отвечает «когда», «какая предыдущая» и «что с ней стало». Без реестра историю
+-- приходилось бы восстанавливать по датам чанков — а они не говорят, была ли
+-- версия откатом и с какой версией её сравнивать.
+CREATE TABLE IF NOT EXISTS source_version(
+  id INTEGER PRIMARY KEY,
+  path TEXT NOT NULL,
+  hash TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  n_chunks INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'live',
+  prev_id INTEGER,
+  note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_source_version_path ON source_version(path, created_at);
+-- Состав версии: какие чанки в неё входили. Без него нельзя ни диффить, ни
+-- откатывать: неизменившийся чанк переезжает в новую версию и его
+-- source_hash меняется, так что «версия по хешу» теряет общие куски.
+CREATE TABLE IF NOT EXISTS version_chunk(
+  version_id INTEGER NOT NULL,
+  fact_id INTEGER NOT NULL,
+  PRIMARY KEY (version_id, fact_id)
+);
+CREATE INDEX IF NOT EXISTS ix_version_chunk_fact ON version_chunk(fact_id);
 """
 
 
@@ -301,6 +327,71 @@ def _review_reset(kind: str, ts: str) -> str:
     """Новый review_after от момента подтверждения. Пусто — срок не нужен."""
     days = _review_days_for(kind)
     return _iso_plus(ts, days) if days else ""
+
+
+# --- история памяти: реестр версий файлов-источников --------------------------
+
+def _version_live(con: sqlite3.Connection, path: str) -> dict | None:
+    """Текущая живая версия файла (или None, если файла в памяти нет)."""
+    row = con.execute(
+        "SELECT * FROM source_version WHERE path=? AND status='live' "
+        "ORDER BY created_at DESC, id DESC LIMIT 1", (path,)).fetchone()
+    return dict(row) if row else None
+
+
+def _version_publish(con: sqlite3.Connection, path: str, digest: str,
+                     n_chunks: int, note: str = "",
+                     chunk_ids: list[int] | None = None) -> dict:
+    """Записать версию в реестр, погасив предыдущую живую.
+
+    Идемпотентно: повтор той же версии не создаёт строку и не двигает даты —
+    иначе история врала бы «версия менялась», когда файл просто переслали.
+    """
+    prev = _version_live(con, path)
+    if prev and (prev["hash"] or "") == digest and not note:
+        return {"id": prev["id"], "action": "republish",
+                "prev_id": prev["prev_id"]}
+    if prev:
+        con.execute("UPDATE source_version SET status='superseded' WHERE id=?",
+                    (prev["id"],))
+    cur = con.execute(
+        "INSERT INTO source_version(path,hash,created_at,n_chunks,status,prev_id,note) "
+        "VALUES(?,?,?,?, 'live', ?, ?)",
+        (path, digest, _now(), n_chunks, prev["id"] if prev else None, note))
+    version_id = int(cur.lastrowid)
+    if chunk_ids:
+        con.executemany(
+            "INSERT OR IGNORE INTO version_chunk(version_id,fact_id) VALUES(?,?)",
+            [(version_id, int(fid)) for fid in chunk_ids])
+    return {"id": version_id, "action": "published",
+            "prev_id": prev["id"] if prev else None}
+
+
+def _version_chunks(con: sqlite3.Connection, version_id: int) -> list[dict]:
+    """Чанки версии (включая погашенные) в порядке строк файла."""
+    return [dict(r) for r in con.execute(
+        "SELECT f.id, f.source_line, f.text, f.invalid_at, f.valid_from, f.kind "
+        "FROM version_chunk vc JOIN facts f ON f.id=vc.fact_id "
+        "WHERE vc.version_id=? ORDER BY f.source_line, f.id", (int(version_id),))]
+
+
+def _version_text(con: sqlite3.Connection, version_id: int) -> str:
+    return "\n".join(c["text"] for c in _version_chunks(con, version_id))
+
+
+ROLLBACK_KEY = "rollback:"
+
+
+def _rollback_marker(con: sqlite3.Connection, path: str) -> str:
+    return _meta_get(con, ROLLBACK_KEY + path) or ""
+
+
+def _rollback_mark(con: sqlite3.Connection, path: str, digest: str) -> None:
+    _meta_set(con, ROLLBACK_KEY + path, digest)
+
+
+def _rollback_clear(con: sqlite3.Connection, path: str) -> None:
+    con.execute("DELETE FROM meta WHERE key=?", (ROLLBACK_KEY + path,))
 
 
 # Семантический merge включаем только там, где запись — отдельный факт.
@@ -792,6 +883,7 @@ def _migrate(con: sqlite3.Connection) -> None:
             con.commit()
             print(f"contextd: миграция — facts.{name}", flush=True)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_expires ON facts(expires_at)")
+    _backfill_versions(con)
     # Ревью старых записей. Раньше срок ставился только новым записям, поэтому
     # у всей базы review_after был пустым и «старость» не работала. Разом дать
     # всем просрочку нельзя: метка stale стала бы бесполезным шумом. Размазываем
@@ -938,6 +1030,72 @@ def _migrate(con: sqlite3.Connection) -> None:
     except sqlite3.Error:
         pass
     con.commit()
+
+
+def _backfill_versions(con: sqlite3.Connection) -> None:
+    """Построить реестр версий по уже лежащим фактам (у старых баз его нет).
+
+    Группируем живые и погашенные чанки по (path, source_hash): каждая пара —
+    версия. Порядок — по первому появлению чанка. Версия, у которой нет более
+    новой, становится живой; остальным проставляем цепочку prev_id.
+    Идемпотентно: уже записанные пары повторно не вставляются, поэтому можно
+    звать на каждом старте и она подхватит то, что появилось в обход реестра.
+    """
+    # Тесты и очень старые базы могут не иметь таблиц реестра: миграция
+    # не должна падать из-за отсутствия того, что создаёт SCHEMA.
+    tables = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if "source_version" not in tables or "version_chunk" not in tables:
+        return
+    cols = {r[1] for r in con.execute("PRAGMA table_info(facts)")}
+    if "source_path" not in cols or "source_hash" not in cols:
+        return
+    new_rows = [dict(r) for r in con.execute(
+        "SELECT f.source_path AS path, f.source_hash AS hash, count(*) AS n, "
+        "min(coalesce(nullif(f.valid_from,''), f.created_at)) AS first_at "
+        "FROM facts f LEFT JOIN source_version sv "
+        "ON sv.path=f.source_path AND sv.hash=f.source_hash "
+        "WHERE sv.id IS NULL AND coalesce(f.source_path,'')<>'' "
+        "AND coalesce(f.source_hash,'')<>'' GROUP BY 1,2 ORDER BY 1, first_at")]
+    if not new_rows:
+        return
+    touched = set()
+    for row in new_rows:
+        cur = con.execute(
+            "INSERT INTO source_version(path,hash,created_at,n_chunks,status,prev_id,note) "
+            "VALUES(?,?,?,?, 'superseded', NULL, 'backfill')",
+            (row["path"], row["hash"], row["first_at"], row["n"]))
+        con.executemany(
+            "INSERT OR IGNORE INTO version_chunk(version_id,fact_id) "
+            "SELECT ?, id FROM facts WHERE source_path=? AND source_hash=?",
+            [(int(cur.lastrowid), row["path"], row["hash"])])
+        touched.add(row["path"])
+    # У каждого пути должна быть ровно одна живая версия — самая свежая.
+    for path in touched:
+        live = con.execute(
+            "SELECT id FROM source_version WHERE path=? AND status='live' "
+            "ORDER BY created_at DESC, id DESC LIMIT 1", (path,)).fetchone()
+        if live is None:
+            newest = con.execute(
+                "SELECT id FROM source_version WHERE path=? "
+                "ORDER BY created_at DESC, id DESC LIMIT 1", (path,)).fetchone()
+            if newest:
+                con.execute("UPDATE source_version SET status='live' WHERE id=?",
+                            (newest["id"],))
+    # Цепочка prev_id для строк, появившихся без неё.
+    for path in touched:
+        rows = [dict(r) for r in con.execute(
+            "SELECT id, prev_id FROM source_version WHERE path=? "
+            "ORDER BY created_at, id", (path,))]
+        prev = None
+        for row in rows:
+            if prev is not None and row["prev_id"] is None:
+                con.execute("UPDATE source_version SET prev_id=? WHERE id=?",
+                            (prev, row["id"]))
+            prev = row["id"]
+    con.commit()
+    print(f"contextd: миграция — реестр версий для {len(touched)} путей "
+          f"({len(new_rows)} версий)", flush=True)
 
 
 def init_db() -> None:
@@ -1613,6 +1771,10 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "UPDATE facts SET verified_at=?, "
                     "review_after=COALESCE(NULLIF(?,''), review_after) WHERE id=?",
                     (ts, review_after or _review_reset(kind, ts), hit["fact_id"]))
+                con.execute(
+                    "UPDATE facts SET invalid_at=NULL, superseded_by=NULL, "
+                    "valid_from=?, revision_count=revision_count+1 "
+                    "WHERE id=? AND invalid_at IS NOT NULL", (ts, hit["fact_id"]))
                 con.commit()
                 return {"id": hit["fact_id"], "action": "sha-duplicate"}
         with _lock:
@@ -1646,6 +1808,14 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     (ts, ts, tags, 1 if item.pinned else 0, prio, expires_at,
                      review_after, fid),
                 )
+                # Вернувшийся текст — снова правда: при откате версии или
+                # повторной публикации того же содержимого чанк обязан стать
+                # живым, иначе файл «есть», а память молчит.
+                con.execute(
+                    "UPDATE facts SET invalid_at=NULL, superseded_by=NULL, "
+                    "valid_from=?, revision_count=revision_count+1 "
+                    "WHERE id=? AND invalid_at IS NOT NULL", (ts, fid))
+
                 _fill_provenance(con, fid, item)
                 con.commit()
                 if sha:
@@ -1685,6 +1855,10 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                         "duplicate_count=duplicate_count+1 WHERE id=?",
                         (keep, merged_tags, ts, ts, 1 if item.pinned else 0, prio, old_id),
                     )
+                    con.execute(
+                        "UPDATE facts SET invalid_at=NULL, superseded_by=NULL, "
+                        "valid_from=?, revision_count=revision_count+1 "
+                        "WHERE id=? AND invalid_at IS NOT NULL", (ts, old_id))
                     con.execute(
                         "INSERT OR REPLACE INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?)",
                         (old_id, _nkey(keep), kind),
@@ -3067,6 +3241,23 @@ async def source_version(path: str = Query(..., min_length=3, max_length=512),
     digest = (body.hash or "").strip()
     stamp = _now()
 
+    # Откат в памяти при неизменившемся файле: индексатор присылает ту же
+    # версию, что мы только что откатили. Не перезаписываем откат, пока
+    # содержимое файла не изменилось (другой хеш снимет метку).
+    con = _conn()
+    try:
+        marker = _rollback_marker(con, path)
+        if digest and marker:
+            if marker == digest:
+                return {"ok": True, "suppressed": True, "path": path,
+                        "hash": digest, "version": 0, "inserted": 0,
+                        "updated": 0, "superseded": 0,
+                        "reason": "rollback держит эту версию"}
+            _rollback_clear(con, path)
+            con.commit()
+    finally:
+        con.close()
+
     con = _conn()
     try:
         old = [dict(r) for r in con.execute(
@@ -3137,9 +3328,22 @@ async def source_version(path: str = Query(..., min_length=3, max_length=512),
     finally:
         con.close()
 
+    version_info = {"id": None, "action": "none", "prev_id": None}
+    if digest and pairs:
+        con = _conn()
+        try:
+            with _lock:
+                version_info = _version_publish(con, path, digest, len(pairs),
+                                                chunk_ids=[fid for _, fid in pairs])
+                con.commit()
+        finally:
+            con.close()
+
     return {"ok": True, "path": path, "hash": digest, "version": len(pairs),
             "inserted": inserted, "updated": len(pairs) - inserted,
-            "superseded": superseded, "ids": [fid for _, fid in pairs]}
+            "superseded": superseded, "ids": [fid for _, fid in pairs],
+            "version_id": version_info["id"],
+            "prev_version_id": version_info["prev_id"]}
 
 
 @app.post("/verify", dependencies=[Depends(require_token)])
@@ -3216,6 +3420,237 @@ def source_verify(path: str = Query(..., min_length=3, max_length=512),
         con.close()
     return {"ok": True, "path": path, "hash": digest,
             "confirmed": confirmed, "mismatched": mismatched}
+
+
+@app.get("/history", dependencies=[Depends(require_token)])
+def history(path: str = Query(..., min_length=3, max_length=512),
+            limit: int = Query(20, ge=1, le=200)):
+    """История версий файла-источника, как git log для памяти."""
+    path = path.strip()
+    con = _conn()
+    try:
+        versions = [dict(r) for r in con.execute(
+            "SELECT * FROM source_version WHERE path=? "
+            "ORDER BY created_at DESC, id DESC LIMIT ?", (path, limit))]
+        live = _version_live(con, path)
+        for row in versions:
+            row["chunks_total"] = con.execute(
+                "SELECT count(*) c FROM version_chunk WHERE version_id=?",
+                (row["id"],)).fetchone()["c"]
+            row["chunks_live"] = con.execute(
+                "SELECT count(*) c FROM version_chunk vc JOIN facts f ON f.id=vc.fact_id "
+                "WHERE vc.version_id=? AND f.invalid_at IS NULL",
+                (row["id"],)).fetchone()["c"]
+        rollback = _rollback_marker(con, path)
+    finally:
+        con.close()
+    return {"ok": True, "path": path, "live": live, "versions": versions,
+            "rollback_marker": rollback}
+
+
+@app.get("/diff", dependencies=[Depends(require_token)])
+def diff(path: str = Query(..., min_length=3, max_length=512),
+         from_id: int = Query(..., ge=1), to_id: int = Query(..., ge=1),
+         context_lines: int = Query(2, ge=0, le=10)):
+    """Дифф двух версий файла: что исчезло и что появилось между ними."""
+    path = path.strip()
+    con = _conn()
+    try:
+        rows = {int(r["id"]): dict(r) for r in con.execute(
+            "SELECT * FROM source_version WHERE path=? AND id IN (?,?)",
+            (path, from_id, to_id))}
+        if from_id not in rows or to_id not in rows:
+            raise HTTPException(status_code=404, detail="версия не найдена для этого пути")
+        a, b = rows[from_id], rows[to_id]
+        text_a = _version_text(con, int(from_id))
+        text_b = _version_text(con, int(to_id))
+    finally:
+        con.close()
+    lines = list(difflib.unified_diff(
+        text_a.splitlines(), text_b.splitlines(), lineterm="",
+        fromfile=f"v{from_id}:{a['hash'][:8]}", tofile=f"v{to_id}:{b['hash'][:8]}",
+        n=context_lines))
+    added = sum(1 for line in lines if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
+    return {"ok": True, "path": path,
+            "from": {"id": from_id, "hash": a["hash"], "created_at": a["created_at"]},
+            "to": {"id": to_id, "hash": b["hash"], "created_at": b["created_at"]},
+            "added": added, "removed": removed, "lines": lines}
+
+
+@app.post("/rollback", dependencies=[Depends(require_token)])
+def rollback(path: str = Query(..., min_length=3, max_length=512),
+             to_id: int = Query(0, ge=0), as_of: str = Query("", max_length=64)):
+    """Откатить память по файлу на прежнюю версию.
+
+    Диск не трогаем: восстанавливаем живые чанки версии и гасим текущие.
+    Чтобы индексатор сразу не перезаписал откат тем же файлом, ставится метка
+    `rollback:<path>` = хеш той версии, которую откатили; публикация файла с
+    этим хешем подавляется, пока содержимое не изменится.
+    """
+    path = path.strip()
+    con = _conn()
+    try:
+        if to_id:
+            target = con.execute("SELECT * FROM source_version WHERE id=? AND path=?",
+                                 (to_id, path)).fetchone()
+        elif as_of.strip():
+            target = con.execute(
+                "SELECT * FROM source_version WHERE path=? AND created_at<=? "
+                "ORDER BY created_at DESC, id DESC LIMIT 1", (path, as_of.strip())).fetchone()
+        else:
+            raise HTTPException(status_code=400, detail="нужен to_id или as_of")
+        if target is None:
+            raise HTTPException(status_code=404, detail="версия не найдена")
+        target = dict(target)
+        live = _version_live(con, path)
+        if target["status"] == "live":
+            return {"ok": True, "restored": 0, "superseded": 0,
+                    "version_id": target["id"], "note": "эта версия уже живая"}
+        target_chunks = _version_chunks(con, int(target["id"]))
+        if not target_chunks:
+            raise HTTPException(status_code=409,
+                                detail="у версии нет чанков: восстанавливать нечего")
+        target_ids = {int(c["id"]) for c in target_chunks}
+        line_map = {int(c["source_line"]): int(c["id"]) for c in target_chunks
+                    if int(c["source_line"] or 0) > 0}
+        cur_chunks = [dict(r) for r in con.execute(
+            "SELECT id, source_line FROM facts WHERE source_path=? AND invalid_at IS NULL",
+            (path,))]
+        stamp = _now()
+        restored = superseded = 0
+        with _lock:
+            for chunk in target_chunks:
+                con.execute(
+                    "UPDATE facts SET invalid_at=NULL, superseded_by=NULL, "
+                    "valid_from=?, verified_at=?, "
+                    "review_after=COALESCE(NULLIF(?,''), review_after), "
+                    "revision_count=revision_count+1 WHERE id=?",
+                    (stamp, stamp, _review_reset(chunk.get("kind") or "skill", stamp),
+                     int(chunk["id"])))
+                restored += 1
+            for chunk in cur_chunks:
+                if int(chunk["id"]) in target_ids:
+                    continue
+                con.execute(
+                    "UPDATE facts SET invalid_at=?, superseded_by=? "
+                    "WHERE id=? AND invalid_at IS NULL",
+                    (stamp, line_map.get(int(chunk["source_line"] or 0)),
+                     int(chunk["id"])))
+                superseded += 1
+            version = _version_publish(con, path, target["hash"], restored,
+                                       note=f"rollback к версии {target['id']}",
+                                       chunk_ids=[int(c["id"]) for c in target_chunks])
+            if live and (live["hash"] or ""):
+                _rollback_mark(con, path, live["hash"])
+            con.commit()
+    finally:
+        con.close()
+    return {"ok": True, "path": path, "restored": restored, "superseded": superseded,
+            "version_id": version["id"], "prev_version_id": version["prev_id"],
+            "hash": target["hash"], "as_of": as_of or "",
+            "note": "восстановлено в памяти; файл на диске не менялся, индексатор "
+                    "не перезапишет откат, пока содержимое файла не изменится"}
+
+
+@app.get("/doctor", dependencies=[Depends(require_token)])
+def doctor():
+    """Проверка целостности памяти: один список «что не так и чем лечить»."""
+    checks: list[dict] = []
+
+    def add(name: str, ok: bool, detail: str, hint: str, critical: bool = True) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail,
+                       "hint": hint, "critical": critical})
+
+    con = _conn()
+    try:
+        facts = con.execute("SELECT count(*) c FROM facts").fetchone()["c"]
+        live = con.execute("SELECT count(*) c FROM facts WHERE invalid_at IS NULL"
+                          ).fetchone()["c"]
+        keys = con.execute("SELECT count(*) c FROM fact_keys").fetchone()["c"]
+        fts = con.execute("SELECT count(*) c FROM facts_fts").fetchone()["c"]
+        add("facts_keys", keys == facts, f"фактов {facts}, ключей {keys}",
+            "ключи теряются при удалении мимо API: переиндексация "
+            "POST /reindex?force=true или починка миграцией")
+        add("facts_fts", fts == facts, f"фактов {facts}, FTS {fts}",
+            "пересобрать индекс: INSERT INTO facts_fts(facts_fts) VALUES('rebuild')")
+
+        hash_orph = con.execute(
+            "SELECT count(*) c FROM fact_hash WHERE fact_id NOT IN (SELECT id FROM facts)"
+        ).fetchone()["c"]
+        add("hash_orphans", hash_orph == 0, f"sha-строк без факта: {hash_orph}",
+            "уборка: POST /dedupe (apply=false покажет, apply=true почистит) или миграция")
+        ent_orph = con.execute(
+            "SELECT count(*) c FROM fact_entity WHERE fact_id NOT IN (SELECT id FROM facts)"
+        ).fetchone()["c"]
+        add("entity_orphans", ent_orph == 0, f"связей сущностей без факта: {ent_orph}",
+            "уборка в миграции / POST /dedupe")
+
+        stats = _vec_stats()
+        if stats["rows"] is None:
+            add("vectors", False, "sqlite-vec недоступен",
+                f"смотреть /health vec_error: {_vec_error or 'модуль не загрузился'}")
+        else:
+            add("vec_orphans", (stats["orphans"] or 0) == 0,
+                f"векторов {stats['rows']}, сирот {stats['orphans']}",
+                "сироты чистятся повторной записью вектора или /reindex?force=true")
+            add("embeddings", not EMBED_MISMATCH and not _vec_error,
+                f"модель {EMBED_MODEL}/{EMBED_DIM}, mismatch={EMBED_MISMATCH}",
+                "POST /reindex?force=true пересчитает векторы новой моделью")
+
+        by_path: dict[str, set] = {}
+        for row in con.execute(
+                "SELECT source_path path, source_hash hash FROM facts "
+                "WHERE invalid_at IS NULL AND coalesce(source_path,'')<>'' "
+                "AND coalesce(source_hash,'')<>'' GROUP BY 1,2"):
+            by_path.setdefault(row["path"], set()).add(row["hash"] or "")
+        broken = []
+        for path, hashes in by_path.items():
+            owner = _version_live(con, path)
+            if owner is None or (owner["hash"] or "") not in hashes:
+                broken.append(path)
+        add("versions", not broken,
+            f"путей с живыми чанками без живой версии в реестре: {len(broken)}",
+            "реестр восстанавливается миграцией при старте сервиса")
+
+        # Дубль — одинаковый ТЕКСТ в одном файле. Считать по номеру строки
+        # нельзя: одна очень длинная строка (minified-доки) режется на десятки
+        # чанков, и все начинаются с той же строки — это норма, не дубль.
+        dup_text = con.execute(
+            "SELECT count(*) c FROM (SELECT source_path, text FROM facts "
+            "WHERE invalid_at IS NULL AND coalesce(source_path,'')<>'' "
+            "GROUP BY 1,2 HAVING count(*)>1)"
+        ).fetchone()["c"]
+        add("dup_text", dup_text == 0,
+            f"живых чанков-близнецов в одном файле: {dup_text}",
+            "второй экземпляр того же текста гасится через /source/version "
+            "или /verify outdated")
+
+        q = {r["state"]: r["c"] for r in con.execute(
+            "SELECT state, count(*) c FROM ingest_queue GROUP BY 1")}
+        depth = q.get("new", 0) + q.get("running", 0)
+        add("queue", q.get("error", 0) == 0,
+            f"в очереди {depth}, с ошибкой {q.get('error', 0)}",
+            "очередь чистится /ingest/queue/prune, ошибки видны в /ingest/stats")
+
+        due = con.execute(
+            "SELECT count(*) c FROM facts WHERE invalid_at IS NULL "
+            "AND coalesce(review_after,'')<>'' AND review_after<=?",
+            (_now(),)).fetchone()["c"]
+        add("review", True, f"просрочено перепроверить: {due} из {live}",
+            "GET /stale — список, POST /verify confirm|outdated — решение", False)
+
+        size_mb = 0
+        try:
+            size_mb = round(os.path.getsize(DB_PATH) / (1024 * 1024), 1)
+        except OSError:
+            pass
+        add("size", True, f"база {size_mb} МБ, фактов {facts}, живых {live}",
+            "рост базы — очередь и следы хода: смотреть /health прошлых дней", False)
+    finally:
+        con.close()
+    ok = all(check["ok"] for check in checks if check["critical"])
+    return {"ok": True, "healthy": ok, "checks": checks, "now": _now()}
 
 
 @app.get("/stale", dependencies=[Depends(require_token)])
