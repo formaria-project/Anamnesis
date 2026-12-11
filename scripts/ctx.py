@@ -15,7 +15,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -81,10 +83,53 @@ def cmd_history(args) -> int:
     return 0
 
 
+def _write_file(target: str, text: str) -> str | None:
+    """Записать текст с бэкапом старого файла. Возвращает путь бэкапа."""
+    target = os.path.abspath(target)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    backup = None
+    if os.path.exists(target):
+        backup = target + ".bak-" + time.strftime("%Y%m%d-%H%M%S")
+        shutil.copy2(target, backup)
+    with open(target, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text if text.endswith("\n") else text + "\n")
+    return backup
+
+
+def cmd_show(args) -> int:
+    params = {"path": args.path}
+    if args.id:
+        params["id"] = args.id
+    if args.as_of:
+        params["as_of"] = args.as_of
+    res = call("GET", "/version", params)
+    ver = res["version"]
+    print(f"{res['path']}  v{ver['id']}  {ver['hash'][:12]}  {ver['created_at']}  "
+          f"({res['n_chunks']} чанков, строки {res['source_lines']['first']}–"
+          f"{res['source_lines']['last']})")
+    target = args.write or ""
+    if target:
+        backup = _write_file(target, res["text"])
+        print(f"записано в {os.path.abspath(target)}"
+              + (f"; бэкап {backup}" if backup else ""))
+        print(res["note"])
+    else:
+        print(res["text"])
+    return 0
+
+
 def cmd_diff(args) -> int:
-    res = call("GET", "/diff", {"path": args.path, "from_id": args.from_id,
-                                "to_id": args.to_id})
-    print(f"{res['path']}  v{args.from_id} → v{args.to_id}  "
+    params = {"path": args.path}
+    if args.from_id:
+        params["from_id"] = args.from_id
+    if args.to_id:
+        params["to_id"] = args.to_id
+    if args.from_as_of:
+        params["from_as_of"] = args.from_as_of
+    if args.to_as_of:
+        params["to_as_of"] = args.to_as_of
+    res = call("GET", "/diff", params)
+    print(f"{res['path']}  v{res['from']['id']} → v{res['to']['id']}  "
           f"(+{res['added']} / -{res['removed']})")
     for line in res["lines"]:
         print(line)
@@ -101,6 +146,12 @@ def cmd_rollback(args) -> int:
     print(f"откат: восстановлено чанков {res['restored']}, погашено {res['superseded']}, "
           f"новая версия v{res['version_id']}")
     print(res["note"])
+    if args.write_file:
+        shown = call("GET", "/version", {"path": args.path, "id": res["version_id"]})
+        backup = _write_file(args.write_file, shown["text"])
+        print(f"файл записан: {os.path.abspath(args.write_file)}"
+              + (f"; бэкап {backup}" if backup else ""))
+        print(shown["note"])
     return 0
 
 
@@ -128,16 +179,27 @@ def main() -> int:
     p.add_argument("--limit", type=int, default=20)
     p.set_defaults(func=cmd_history)
 
+    p = sub.add_parser("show", help="содержимое версии: что говорил файл на дату")
+    p.add_argument("--path", required=True)
+    p.add_argument("--id", type=int, default=0)
+    p.add_argument("--as-of", dest="as_of", default="")
+    p.add_argument("--write", default="", help="записать текст в файл (с бэкапом)")
+    p.set_defaults(func=cmd_show)
+
     p = sub.add_parser("diff", help="что изменилось между версиями")
     p.add_argument("--path", required=True)
-    p.add_argument("--from", dest="from_id", type=int, required=True)
-    p.add_argument("--to", dest="to_id", type=int, required=True)
+    p.add_argument("--from", dest="from_id", type=int, default=0)
+    p.add_argument("--to", dest="to_id", type=int, default=0)
+    p.add_argument("--from-as-of", dest="from_as_of", default="")
+    p.add_argument("--to-as-of", dest="to_as_of", default="")
     p.set_defaults(func=cmd_diff)
 
     p = sub.add_parser("rollback", help="откатить память по файлу")
     p.add_argument("--path", required=True)
     p.add_argument("--to", dest="to_id", type=int, default=0)
     p.add_argument("--as-of", dest="as_of", default="")
+    p.add_argument("--write-file", dest="write_file", default="",
+                   help="после отката записать версию в файл на диске (с бэкапом)")
     p.set_defaults(func=cmd_rollback)
 
     p = sub.add_parser("doctor", help="проверка целостности")

@@ -159,3 +159,58 @@ def test_history_backfilled_from_existing_facts(client):
         con.close()
     assert rows, "версия должна появиться из фактов"
     assert rows[0]["hash"] == "hash-legacy" and rows[0]["status"] == "live"
+
+
+def _stamp_version(hash_value: str, when: str) -> None:
+    """Проставить версии дату вручную: публикации подряд попадают в одну секунду."""
+    con = contextd._conn()
+    try:
+        con.execute("UPDATE source_version SET created_at=? WHERE hash=?",
+                    (when, hash_value))
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_version_content_by_id_and_as_of(client):
+    """«Что говорил файл тогда-то» — одной командой: текст версии на дату."""
+    _publish(client, V1, "hash-v1")
+    _publish(client, V2, "hash-v2")
+    _stamp_version("hash-v1", "2026-01-01T00:00:00+00:00")
+    _stamp_version("hash-v2", "2026-06-01T00:00:00+00:00")
+    v1, v2 = _history(client)["versions"][1], _history(client)["versions"][0]
+
+    by_id = client.get("/version", params={"path": PATH, "id": v1["id"]})
+    assert by_id.status_code == 200, by_id.text
+    text = by_id.json()["text"]
+    assert "45 градусов" in text and "перекалибровать поток" not in text, text
+
+    as_of = client.get("/version", params={"path": PATH, "as_of": v1["created_at"]})
+    assert as_of.status_code == 200, as_of.text
+    assert "45 градусов" in as_of.json()["text"]
+    assert as_of.json()["version"]["id"] == v1["id"]
+
+    now = client.get("/version", params={"path": PATH, "as_of": v2["created_at"]})
+    assert now.json()["version"]["id"] == v2["id"]
+    assert "50 градусов" in now.json()["text"]
+
+
+def test_version_content_404(client):
+    r = client.get("/version", params={"path": PATH, "id": 999999})
+    assert r.status_code == 404, r.text
+    r2 = client.get("/version", params={"path": PATH, "as_of": "2000-01-01T00:00:00+00:00"})
+    assert r2.status_code == 404, r2.text
+
+
+def test_diff_by_dates(client):
+    _publish(client, V1, "hash-v1")
+    _publish(client, V2, "hash-v2")
+    _stamp_version("hash-v1", "2026-01-01T00:00:00+00:00")
+    _stamp_version("hash-v2", "2026-06-01T00:00:00+00:00")
+    v1, v2 = _history(client)["versions"][1], _history(client)["versions"][0]
+    r = client.get("/diff", params={"path": PATH, "from_as_of": v1["created_at"],
+                                    "to_as_of": v2["created_at"]})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["added"] >= 2 and body["removed"] >= 1, body
+    assert body["from"]["id"] == v1["id"] and body["to"]["id"] == v2["id"]

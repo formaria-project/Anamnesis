@@ -348,14 +348,30 @@ GET /history?path=C:/skills/x/SKILL.md&limit=20
 Версии хранятся в `source_version`, состав каждой — в `version_chunk`.
 `status`: `live` | `superseded`. `note` = `rollback к версии N` у откатов.
 
+## GET /version
+
+Содержимое версии: «что говорил файл на эту дату».
+
+```
+GET /version?path=C:/skills/x/SKILL.md&id=12
+GET /version?path=C:/skills/x/SKILL.md&as_of=2026-12-01T00:00:00+00:00
+```
+
+Ответ: `{version, text, n_chunks, source_lines: {first, last}, note}`.
+`text` — реконструкция по чанкам памяти в порядке `source_line`; это не
+побайтовая копия файла (пробелы и заголовки могут отличаться), поэтому рядом
+отдаётся диапазон строк и пометка в `note`. Для точного сравнения — `GET /diff`.
+
 ## GET /diff
 
 Дифф двух версий файла: что исчезло и что появилось между ними.
 
 ```
 GET /diff?path=C:/skills/x/SKILL.md&from_id=12&to_id=15&context_lines=2
+GET /diff?path=C:/skills/x/SKILL.md&from_as_of=2026-12-01&to_as_of=2026-12-10
 ```
 
+Версии можно задать id или датой (берётся версия, живая на эту дату).
 Ответ: `{from, to, added, removed, lines: [унифицированный дифф]}`.
 
 ## POST /rollback

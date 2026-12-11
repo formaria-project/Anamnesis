@@ -367,6 +367,14 @@ def _version_publish(con: sqlite3.Connection, path: str, digest: str,
             "prev_id": prev["id"] if prev else None}
 
 
+def _version_at(con: sqlite3.Connection, path: str, as_of: str) -> dict | None:
+    """Версия, которая была живой на дату (последняя созданная до неё)."""
+    row = con.execute(
+        "SELECT * FROM source_version WHERE path=? AND created_at<=? "
+        "ORDER BY created_at DESC, id DESC LIMIT 1", (path, as_of.strip())).fetchone()
+    return dict(row) if row else None
+
+
 def _version_chunks(con: sqlite3.Connection, version_id: int) -> list[dict]:
     """Чанки версии (включая погашенные) в порядке строк файла."""
     return [dict(r) for r in con.execute(
@@ -3448,33 +3456,84 @@ def history(path: str = Query(..., min_length=3, max_length=512),
             "rollback_marker": rollback}
 
 
-@app.get("/diff", dependencies=[Depends(require_token)])
-def diff(path: str = Query(..., min_length=3, max_length=512),
-         from_id: int = Query(..., ge=1), to_id: int = Query(..., ge=1),
-         context_lines: int = Query(2, ge=0, le=10)):
-    """Дифф двух версий файла: что исчезло и что появилось между ними."""
+@app.get("/version", dependencies=[Depends(require_token)])
+def version(path: str = Query(..., min_length=3, max_length=512),
+            id: int = Query(0, ge=0), as_of: str = Query("", max_length=64)):
+    """Содержимое версии файла: «что говорил файл на эту дату».
+
+    Текст собирается из чанков версии по порядку строк. Это реконструкция по
+    памяти, а не побайтовая копия файла: пропуски между строками и заголовки
+    чанков могут отличаться от исходника — для сверки есть `source_line`.
+    """
     path = path.strip()
     con = _conn()
     try:
-        rows = {int(r["id"]): dict(r) for r in con.execute(
-            "SELECT * FROM source_version WHERE path=? AND id IN (?,?)",
-            (path, from_id, to_id))}
-        if from_id not in rows or to_id not in rows:
+        if id:
+            row = con.execute("SELECT * FROM source_version WHERE id=? AND path=?",
+                              (int(id), path)).fetchone()
+            row = dict(row) if row else None
+        elif as_of.strip():
+            row = _version_at(con, path, as_of)
+        else:
+            raise HTTPException(status_code=400, detail="нужен id или as_of")
+        if row is None:
             raise HTTPException(status_code=404, detail="версия не найдена для этого пути")
-        a, b = rows[from_id], rows[to_id]
-        text_a = _version_text(con, int(from_id))
-        text_b = _version_text(con, int(to_id))
+        chunks = _version_chunks(con, int(row["id"]))
+    finally:
+        con.close()
+    if not chunks:
+        raise HTTPException(status_code=409, detail="у версии нет чанков")
+    lines = [int(c["source_line"] or 0) for c in chunks if int(c["source_line"] or 0) > 0]
+    return {"ok": True, "path": path, "version": row,
+            "text": "\n".join(c["text"] for c in chunks),
+            "n_chunks": len(chunks),
+            "source_lines": {"first": min(lines) if lines else 0,
+                             "last": max(lines) if lines else 0},
+            "note": "реконструкция по чанкам памяти; исходник на диске может "
+                    "отличаться пробелами/заголовками"}
+
+
+@app.get("/diff", dependencies=[Depends(require_token)])
+def diff(path: str = Query(..., min_length=3, max_length=512),
+         from_id: int = Query(0, ge=0), to_id: int = Query(0, ge=0),
+         from_as_of: str = Query("", max_length=64),
+         to_as_of: str = Query("", max_length=64),
+         context_lines: int = Query(2, ge=0, le=10)):
+    """Дифф двух версий файла: по id версий или по датам («что изменилось с 1-го»)."""
+    path = path.strip()
+    con = _conn()
+    try:
+        def resolve(version_id: int, as_of: str, label: str) -> dict:
+            if version_id:
+                row = con.execute(
+                    "SELECT * FROM source_version WHERE id=? AND path=?",
+                    (int(version_id), path)).fetchone()
+                row = dict(row) if row else None
+            elif as_of.strip():
+                row = _version_at(con, path, as_of)
+            else:
+                raise HTTPException(status_code=400,
+                                    detail=f"нужен {label} или {label}_as_of")
+            if row is None:
+                raise HTTPException(status_code=404,
+                                    detail="версия не найдена для этого пути")
+            return row
+
+        a = resolve(from_id, from_as_of, "from")
+        b = resolve(to_id, to_as_of, "to")
+        text_a = _version_text(con, int(a["id"]))
+        text_b = _version_text(con, int(b["id"]))
     finally:
         con.close()
     lines = list(difflib.unified_diff(
         text_a.splitlines(), text_b.splitlines(), lineterm="",
-        fromfile=f"v{from_id}:{a['hash'][:8]}", tofile=f"v{to_id}:{b['hash'][:8]}",
+        fromfile=f"v{a['id']}:{a['hash'][:8]}", tofile=f"v{b['id']}:{b['hash'][:8]}",
         n=context_lines))
     added = sum(1 for line in lines if line.startswith("+") and not line.startswith("+++"))
     removed = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
     return {"ok": True, "path": path,
-            "from": {"id": from_id, "hash": a["hash"], "created_at": a["created_at"]},
-            "to": {"id": to_id, "hash": b["hash"], "created_at": b["created_at"]},
+            "from": {"id": a["id"], "hash": a["hash"], "created_at": a["created_at"]},
+            "to": {"id": b["id"], "hash": b["hash"], "created_at": b["created_at"]},
             "added": added, "removed": removed, "lines": lines}
 
 
@@ -3495,9 +3554,7 @@ def rollback(path: str = Query(..., min_length=3, max_length=512),
             target = con.execute("SELECT * FROM source_version WHERE id=? AND path=?",
                                  (to_id, path)).fetchone()
         elif as_of.strip():
-            target = con.execute(
-                "SELECT * FROM source_version WHERE path=? AND created_at<=? "
-                "ORDER BY created_at DESC, id DESC LIMIT 1", (path, as_of.strip())).fetchone()
+            target = _version_at(con, path, as_of)
         else:
             raise HTTPException(status_code=400, detail="нужен to_id или as_of")
         if target is None:
