@@ -435,6 +435,61 @@ POST /source/verify?path=C:/skills/x/SKILL.md&hash=<sha256 файла>
 
 Ответ: `{"ok": true, "path": "...", "hash": "...", "confirmed": 12, "mismatched": 0}`.
 
+## GET /consolidation
+
+Журнал решений консолидации: что слилось, что погасло как старая версия, что
+связано как противоречие. Без него «память сама себя убрала» не проверить.
+
+```
+GET /consolidation?limit=50&action=semantic-duplicate
+```
+
+## POST /maintenance/run
+
+Запустить фоновый проход вручную. `dry_run=true` — только посчитать.
+
+```json
+{"ok": true, "dry_run": false,
+ "actions": {"merged": 0, "expired": 12, "hash_orphans_removed": 0,
+             "entity_orphans_removed": 0, "links_cleaned": 0,
+             "fts_rebuilt": 0, "pairs_checked": 467}}
+```
+
+Проход сливает дубли по смыслу, гасит протухшее (`expires_at`), чистит сирот
+`fact_hash`/`fact_entity`/`fact_link` и пересобирает FTS при расхождении.
+
+## GET /maintenance
+
+Последние проходы из `maintenance_log` + `every_seconds` и `next_run_in`.
+Пусто, если `CONTEXTD_MAINTENANCE_EVERY=0` (проход выключен).
+
+## POST /link
+
+Ручная связь. `kind`: `related`, `supersedes`, `contradicts`, `duplicate_of`,
+`manual`.
+
+```json
+{"src_id": 100, "dst_id": 200, "kind": "manual", "note": "проверил"}
+```
+
+## DELETE /link?id=
+
+Мягко убрать связь (`invalid_at`), история остаётся.
+
+## GET /links?id=
+
+Все связи записи в обе стороны с превью соседа и направлением (`out`/`in`).
+
+## GET /related?id=
+
+«Через что связано»: соседи с `link_kind`, `confidence` и текстом.
+
+## GET /conflicts
+
+Противоречия как объект: пары живых записей с похожим смыслом и разными
+числами (создаются консолидацией, `kind=contradicts`). Ответ: `items[{link_id,
+confidence, a:{id,topic,kind,text}, b:{…}}]`.
+
 ## GET /stale
 
 Живые записи, у которых срок перепроверки прошёл: `?limit=50&topic=infra/`.

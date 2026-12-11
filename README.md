@@ -118,6 +118,7 @@ contextd хранит их как короткие атомарные запис
 | CLI | `clients/ctx.sh` | `health` / `recall` / `remember` / `reindex` |
 | Индексатор скилов | `ingest/skills_index.py` | документы скилов → чанки, тема `skill/<имя>` |
 | Индексатор сессий | `ingest/sessions_index.py` | `chat`, `reasoning`, `tool` и `code` (по sha256), тема `chat/<YYYY-MM>` |
+| Консолидация и связи | `server/contextd.py` | решения по смыслу при записи, фоновый проход (`/maintenance`), связи фактов (`/related`, `/conflicts`, `/link`) |
 | История и проверка | `scripts/ctx.py` | `history` / `show` / `diff` / `rollback` / `doctor` поверх версий файлов; сервер: `GET /history`, `/diff`, `POST /rollback`, `GET /doctor` |
 | Индексатор DSH | `ingest/dsh_sessions.py` | история чатов DeepSeek Harness: `dsh/chat/<YYYY-MM>`, инкремент по событиям, задача `DshSessionsIndex` |
 | Развёртывание | `deploy/` | systemd-юнит и пример файла окружения |
@@ -283,6 +284,11 @@ sudo systemctl daemon-reload && sudo systemctl enable --now contextd
 | `CONTEXTD_RERANK_URL` | `http://127.0.0.1:8083/rerank` | реранкер, используется только при `rerank=true` |
 | `CONTEXTD_Q_BATCH` | `16` | размер пачки задач, которые воркер берёт из очереди |
 | `CONTEXTD_EMBED_MAX_CHARS` | `1000` | длиннее — текст делится на части под лимит модели |
+| `CONTEXTD_SEM_DUP` | `0.93` | близость вектора для «это дубль другими словами» |
+| `CONTEXTD_SEM_NEAR` | `0.78` | близость, с которой включается разбор версии/противоречия |
+| `CONTEXTD_MAINTENANCE_EVERY` | `21600` | период фонового прохода, сек (0 — выключить) |
+| `CONTEXTD_MAINT_PAIRS` | `500` | сколько записей проход проверяет за раз |
+| `CONTEXTD_LINK_DF_MAX` | `5000` | сущность чаще этого не связывает факты |
 
 ## HTTP API
 

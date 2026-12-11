@@ -35,6 +35,10 @@ def _wipe() -> None:
         con.execute("DELETE FROM source_version")
         con.execute("DELETE FROM version_chunk")
         con.execute("DELETE FROM meta WHERE key LIKE 'rollback:%'")
+        # Связи и журналы этапа 4: без чистки тест видит чужие решения.
+        con.execute("DELETE FROM fact_link")
+        con.execute("DELETE FROM consolidation_log")
+        con.execute("DELETE FROM maintenance_log")
         try:
             con.execute("DELETE FROM fact_vec")
         except Exception:

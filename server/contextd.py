@@ -180,6 +180,42 @@ CREATE TABLE IF NOT EXISTS version_chunk(
   PRIMARY KEY (version_id, fact_id)
 );
 CREATE INDEX IF NOT EXISTS ix_version_chunk_fact ON version_chunk(fact_id);
+-- Журнал решений консолидации: почему запись слилась/погасла. Без него
+-- «память сама себя убрала» невозможно ни проверить, ни отладить.
+CREATE TABLE IF NOT EXISTS consolidation_log(
+  id INTEGER PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  action TEXT NOT NULL,
+  fact_id INTEGER,
+  other_id INTEGER,
+  score REAL,
+  note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_consolidation_created ON consolidation_log(created_at);
+-- Типизированные связи между фактами: через что связано и что противоречит.
+CREATE TABLE IF NOT EXISTS fact_link(
+  id INTEGER PRIMARY KEY,
+  src_id INTEGER NOT NULL,
+  dst_id INTEGER NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'related',
+  confidence REAL NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  invalid_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_fact_link ON fact_link(src_id, dst_id, kind);
+CREATE INDEX IF NOT EXISTS ix_fact_link_src ON fact_link(src_id);
+CREATE INDEX IF NOT EXISTS ix_fact_link_dst ON fact_link(dst_id);
+-- Журнал фоновых проходов: когда, сколько и чего сделал (dry_run тоже).
+CREATE TABLE IF NOT EXISTS maintenance_log(
+  id INTEGER PRIMARY KEY,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  dry_run INTEGER NOT NULL DEFAULT 0,
+  actions TEXT NOT NULL DEFAULT '{}',
+  ok INTEGER NOT NULL DEFAULT 1,
+  error TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -406,6 +442,14 @@ def _rollback_clear(con: sqlite3.Connection, path: str) -> None:
 # У skill и chat «похожий текст» чаще означает нарезку одного файла на чанки
 # или перекрытие окон индексатора: склеивать их — терять содержимое.
 NEAR_DUP_KINDS = {"fact", "decision", "constraint", "settings"}
+# Смысловая консолидация: там, где запись — отдельное утверждение. Для skill и
+# chat она запрещена: там «похожий по смыслу» = соседние чанки одного файла.
+CONSOLIDATE_KINDS = {"fact", "decision", "constraint", "settings"}
+CONTEXTD_SEM_DUP = float(os.environ.get("CONTEXTD_SEM_DUP", "0.93"))
+CONTEXTD_SEM_NEAR = float(os.environ.get("CONTEXTD_SEM_NEAR", "0.78"))
+CONTEXTD_LINK_DF_MAX = int(os.environ.get("CONTEXTD_LINK_DF_MAX", "5000"))
+CONTEXTD_MAINTENANCE_EVERY = int(os.environ.get("CONTEXTD_MAINTENANCE_EVERY", "21600"))
+CONTEXTD_MAINT_PAIRS = int(os.environ.get("CONTEXTD_MAINT_PAIRS", "500"))
 # Гасить старую запись можно только там, где новая версия её правда отменяет.
 # Для kind=fact «похожий текст в той же теме» ≠ «устарело»: два разных
 # устройства с почти одинаковым описанием (БП 450 Вт и БП 1200 Вт) дают
@@ -1673,12 +1717,170 @@ class SourceVersionIn(BaseModel):
     hash: str = Field("", max_length=128)
 
 
+class LinkIn(BaseModel):
+    """Ручная связь между двумя фактами."""
+
+    src_id: int = Field(ge=1)
+    dst_id: int = Field(ge=1)
+    kind: str = Field("manual", max_length=32)
+    note: str = Field("", max_length=300)
+
+
+LINK_KINDS = {"related", "supersedes", "contradicts", "duplicate_of", "manual"}
+
+
 class VerifyIn(BaseModel):
     """Итог перепроверки: confirm — актуально, outdated — больше не правда."""
 
     ids: list[int] = Field(min_length=1)
     action: str = Field("confirm", max_length=16)
     note: str = Field("", max_length=300)
+
+
+def _expire_overdue(con: sqlite3.Connection, now_iso: str, limit: int = 2000) -> int:
+    """Погасить записи, у которых срок жизни истёк (не удаляя их из базы)."""
+    rows = con.execute(
+        "SELECT id FROM facts WHERE invalid_at IS NULL AND pinned=0 "
+        "AND coalesce(expires_at,'')<>'' AND expires_at<=? LIMIT ?",
+        (now_iso, int(limit))).fetchall()
+    ids = [int(r["id"]) for r in rows]
+    if ids:
+        marks = ",".join("?" * len(ids))
+        con.execute(f"UPDATE facts SET invalid_at=? WHERE id IN ({marks})",
+                    (now_iso, *ids))
+    return len(ids)
+
+
+def _merge_duplicate_pair(con: sqlite3.Connection, keep_id: int, drop_id: int,
+                          now_iso: str) -> None:
+    """Слить пару дублей: оставить одну живую запись, вторую погасить."""
+    rows = {int(r["id"]): dict(r) for r in con.execute(
+        "SELECT id, text, tags, hits, pinned, duplicate_count FROM facts "
+        "WHERE id IN (?,?)", (int(keep_id), int(drop_id)))}
+    if len(rows) != 2:
+        return
+    keep, drop = rows[int(keep_id)], rows[int(drop_id)]
+    text = keep["text"] if len(keep["text"] or "") >= len(drop["text"] or "") \
+        else drop["text"]
+    tags = " ".join(dict.fromkeys(((keep["tags"] or "") + " " +
+                                   (drop["tags"] or "")).split()))
+    con.execute(
+        "UPDATE facts SET text=?, tags=?, hits=?, pinned=?, "
+        "duplicate_count=duplicate_count+?, updated_at=?, verified_at=? WHERE id=?",
+        (text, tags, int(keep["hits"] or 0) + int(drop["hits"] or 0),
+         1 if (keep["pinned"] or drop["pinned"]) else 0,
+         int(drop["duplicate_count"] or 0) + 1, now_iso, now_iso, int(keep_id)))
+    con.execute("UPDATE facts SET invalid_at=?, superseded_by=? "
+                "WHERE id=? AND invalid_at IS NULL", (now_iso, int(keep_id), int(drop_id)))
+    _link_upsert(con, int(keep_id), int(drop_id), "duplicate_of", 1.0,
+                 "слито фоновым проходом")
+
+
+def _maintenance_run(dry_run: bool = False) -> dict:
+    """Один проход уборки: дубли по смыслу, протухшее, сироты, FTS."""
+    started = _now()
+    actions = {"merged": 0, "expired": 0, "hash_orphans_removed": 0,
+               "entity_orphans_removed": 0, "links_cleaned": 0,
+               "fts_rebuilt": 0, "pairs_checked": 0}
+    con = _conn()
+    try:
+        now = _now()
+        marks = ",".join("?" * len(CONSOLIDATE_KINDS))
+        rows = con.execute(
+            f"SELECT id, text, topic, kind FROM facts WHERE invalid_at IS NULL "
+            f"AND pinned=0 AND kind IN ({marks}) ORDER BY id DESC LIMIT ?",
+            (*sorted(CONSOLIDATE_KINDS), CONTEXTD_MAINT_PAIRS)).fetchall()
+        for row in rows:
+            fid = int(row["id"])
+            vec_row = con.execute("SELECT embedding FROM fact_vec WHERE fact_id=?",
+                                  (fid,)).fetchone()
+            if not vec_row or not vec_row["embedding"] or _vec_ready is False:
+                continue
+            try:
+                vec = list(struct.unpack(f"{EMBED_DIM}f", vec_row["embedding"]))
+            except struct.error:
+                continue
+            for cand in _vec_neighbors(con, vec, row["kind"], limit=3, exclude_id=fid):
+                if cand["cos"] < CONTEXTD_SEM_DUP:
+                    continue
+                if (cand["topic"] or "") != (row["topic"] or ""):
+                    continue
+                if _numbers_of(cand["text"]) != _numbers_of(row["text"]):
+                    continue
+                keep, drop = sorted((fid, int(cand["id"])))
+                if not dry_run:
+                    _merge_duplicate_pair(con, keep, drop, now)
+                    _log_consolidation(con, "maintenance-merge", keep, drop,
+                                       cand["cos"], "дубль по смыслу и числам")
+                actions["merged"] += 1
+                break
+        actions["pairs_checked"] = len(rows)
+
+        overdue = con.execute(
+            "SELECT count(*) c FROM facts WHERE invalid_at IS NULL AND pinned=0 "
+            "AND coalesce(expires_at,'')<>'' AND expires_at<=?", (now,)).fetchone()["c"]
+        if dry_run:
+            actions["would_expire"] = overdue
+        else:
+            actions["expired"] = _expire_overdue(con, now)
+
+        if not dry_run:
+            actions["hash_orphans_removed"] = con.execute(
+                "DELETE FROM fact_hash WHERE fact_id NOT IN (SELECT id FROM facts)"
+            ).rowcount
+            actions["entity_orphans_removed"] = con.execute(
+                "DELETE FROM fact_entity WHERE fact_id NOT IN (SELECT id FROM facts)"
+            ).rowcount
+            actions["links_cleaned"] = con.execute(
+                "UPDATE fact_link SET invalid_at=? WHERE invalid_at IS NULL AND "
+                "(src_id NOT IN (SELECT id FROM facts) "
+                " OR dst_id NOT IN (SELECT id FROM facts))", (now,)).rowcount
+            facts = con.execute("SELECT count(*) c FROM facts").fetchone()["c"]
+            fts = con.execute("SELECT count(*) c FROM facts_fts").fetchone()["c"]
+            if facts != fts:
+                con.execute("INSERT INTO facts_fts(facts_fts) VALUES('rebuild')")
+                actions["fts_rebuilt"] = 1
+        con.commit()
+        ok = True
+        error = ""
+    except Exception as exc:  # проход не должен ронять сервер
+        ok, error = False, f"{type(exc).__name__}: {exc}"
+        actions["error"] = error
+        con.rollback()
+    finally:
+        con.close()
+    finished = _now()
+    try:
+        con = _conn()
+        try:
+            con.execute(
+                "INSERT INTO maintenance_log(started_at,finished_at,dry_run,actions,ok,error) "
+                "VALUES(?,?,?,?,?,?)",
+                (started, finished, 1 if dry_run else 0,
+                 json.dumps(actions, ensure_ascii=False), 1 if ok else 0, error))
+            con.commit()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
+    return {"ok": ok, "dry_run": dry_run, "actions": actions,
+            "started_at": started, "finished_at": finished, "error": error}
+
+
+async def _maintenance_loop() -> None:
+    """Регулярный проход. Первый — через минуту после старта, не на старте."""
+    if CONTEXTD_MAINTENANCE_EVERY <= 0:
+        print("contextd: maintenance off (CONTEXTD_MAINTENANCE_EVERY=0)", flush=True)
+        return
+    await asyncio.sleep(60)
+    while True:
+        try:
+            res = await asyncio.to_thread(_maintenance_run, False)
+            print(f"contextd: maintenance {json.dumps(res['actions'], ensure_ascii=False)}",
+                  flush=True)
+        except Exception as exc:
+            print(f"contextd: maintenance failed ({exc})", flush=True)
+        await asyncio.sleep(max(60, CONTEXTD_MAINTENANCE_EVERY))
 
 
 @asynccontextmanager
@@ -1688,10 +1890,12 @@ async def lifespan(_app: FastAPI):
     global _wake
     _wake = asyncio.Event()
     task = asyncio.create_task(_queue_worker())
+    maint = asyncio.create_task(_maintenance_loop())
     try:
         yield
     finally:
         task.cancel()
+        maint.cancel()
 
 
 app = FastAPI(title="contextd", version="0.2.0", lifespan=lifespan)
@@ -1750,6 +1954,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
         if rdays:
             review_after = _iso_plus(ts, rdays)
     nk = _nkey(text)
+    early_vec = None
     con = _conn()
     fid = None
     action = "inserted"
@@ -1785,6 +1990,11 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "WHERE id=? AND invalid_at IS NOT NULL", (ts, hit["fact_id"]))
                 con.commit()
                 return {"id": hit["fact_id"], "action": "sha-duplicate"}
+        # Вектор нужен до записи: по смыслу решаем, дубль это или новая
+        # версия. Эмбеддинг считаем вне блокировки, чтобы не держать её на HTTP.
+        if kind in CONSOLIDATE_KINDS and _vec_ready and embed:
+            early_vec = pre_vec if pre_vec is not None else await _embed(text)
+
         with _lock:
             # 1. тот же факт в другой обёртке («U:», «>», пробелы, [ran tool: …]).
             # Кандидатов может быть несколько: одинаковый текст из разных файлов
@@ -1834,6 +2044,28 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     con.commit()
                 return {"id": fid, "action": "duplicate"}
 
+            # 1.5. Смысловая консолидация: в точном тексте общего может не быть,
+            # а утверждение то же. Дубль сливаем без новой строки, версию
+            # помечаем для вытеснения ниже, противоречие связываем после вставки.
+            semantic = None
+            if early_vec is not None:
+                semantic = _semantic_decision(con, text, early_vec, kind, topic)
+                if semantic and semantic["action"] == "semantic-duplicate":
+                    old_id = int(semantic["old_id"])
+                    con.execute(
+                        "UPDATE facts SET updated_at=?, verified_at=?, "
+                        "duplicate_count=duplicate_count+1, pinned=max(pinned,?), "
+                        "priority=max(priority,?), "
+                        "review_after=COALESCE(NULLIF(?,''), review_after) WHERE id=?",
+                        (ts, ts, 1 if item.pinned else 0, prio,
+                         review_after or _review_reset(kind, ts), old_id))
+                    _fill_provenance(con, old_id, item)
+                    _log_consolidation(con, "semantic-duplicate", old_id, old_id,
+                                       semantic["score"],
+                                       "одно утверждение другими словами")
+                    con.commit()
+                    return {"id": old_id, "action": "semantic-duplicate"}
+
             # 2. почти-дубль. Разбор до записи, потому что от смысла зависит,
             #    слить это в старую строку или погасить её. «Тот же факт другими
             #    словами» (один текст — надмножество другого) сливаем. Другое
@@ -1876,6 +2108,12 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     _index_entities(con, old_id, keep)
                 elif (old["topic"] or "") == topic and kind in SUPERSEDE_KINDS:
                     supersede = old_id
+
+            if supersede is None and semantic and \
+                    semantic.get("action") == "semantic-supersede":
+                supersede = int(semantic["old_id"])
+            contradicts = (int(semantic["old_id"]) if semantic
+                           and semantic.get("action") == "contradicts" else None)
 
             if fid is None:
                 cur = con.execute(
@@ -1920,6 +2158,12 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     (fid, nk, kind),
                 )
                 _index_entities(con, fid, text)
+                if kind in CONSOLIDATE_KINDS:
+                    _link_auto(con, fid, text, topic)
+                if contradicts:
+                    _link_upsert(con, fid, contradicts, "contradicts",
+                                 confidence=float((semantic or {}).get("score") or 0),
+                                 note="похожий смысл, другие числа")
                 con.commit()
                 if supersede is not None:
                     prev = con.execute(
@@ -1937,8 +2181,16 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                         "UPDATE facts SET revision_count=? WHERE id=?",
                         ((prev["revision_count"] if prev else 0) + 1, fid),
                     )
+                    _link_upsert(con, fid, supersede, "supersedes", 1.0,
+                                 "новая версия утверждения")
+                    if semantic and semantic.get("action") == "semantic-supersede":
+                        _log_consolidation(con, "semantic-supersede", fid, supersede,
+                                           semantic["score"],
+                                           "смысл тот же, значение другое")
+                        action = "semantic-supersede"
+                    else:
+                        action = "superseded"
                     con.commit()
-                    action = "superseded"
         if sha and fid:
             con.execute(
                 "INSERT OR IGNORE INTO fact_hash(sha,fact_id,kind,created_at) VALUES(?,?,?,?)",
@@ -1949,7 +2201,12 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
         con.close()
 
     if embed:
-        vec = pre_vec if (pre_vec is not None and stored_text == text) else await _embed(stored_text)
+        if pre_vec is not None and stored_text == text:
+            vec = pre_vec
+        elif early_vec is not None and stored_text == text:
+            vec = early_vec
+        else:
+            vec = await _embed(stored_text)
         if vec is not None:
             _store_vector(
                 fid,
@@ -1993,6 +2250,132 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str,
         if score >= best_score:
             best, best_score = r, score
     return best
+
+
+def _numbers_of(text: str) -> list[str]:
+    """Числа записи в порядке возрастания: «45» и «50» — разные утверждения."""
+    return sorted(re.findall(r"\d+(?:[.,]\d+)?", text or ""))
+
+
+def _log_consolidation(con: sqlite3.Connection, action: str, fact_id: int | None,
+                       other_id: int | None, score: float, note: str = "") -> None:
+    con.execute(
+        "INSERT INTO consolidation_log(created_at,action,fact_id,other_id,score,note) "
+        "VALUES(?,?,?,?,?,?)",
+        (_now(), action, fact_id, other_id, round(float(score), 4), note))
+
+
+def _vec_neighbors(con: sqlite3.Connection, vec: list[float], kind: str,
+                   limit: int = 6, exclude_id: int = 0) -> list[dict]:
+    """Ближайшие по смыслу живые записи того же kind (исключая саму запись)."""
+    if not _vec_ready or not vec:
+        return []
+    try:
+        cur = con.execute(
+            "SELECT fact_id, distance FROM fact_vec WHERE embedding MATCH ? AND k = ? "
+            "ORDER BY distance", (struct.pack(f"{len(vec)}f", *vec), max(limit * 4, 12)))
+    except sqlite3.Error:
+        return []
+    out: list[dict] = []
+    for row in cur:
+        fid = int(row["fact_id"])
+        if fid == int(exclude_id):
+            continue
+        fact = con.execute(
+            "SELECT id, text, topic, kind, invalid_at FROM facts WHERE id=?",
+            (fid,)).fetchone()
+        if fact is None or fact["invalid_at"] or fact["kind"] != kind:
+            continue
+        # vec0 без метрики — это L2; векторы эмбеддера единичные, поэтому
+        # cos = 1 - d²/2. Формула `1 - d` давала заниженную близость и глушила
+        # консолидацию (замер на проде: реальный cos 0.945 → 0.669).
+        dist = float(row["distance"])
+        out.append({"id": fid, "text": fact["text"] or "", "topic": fact["topic"] or "",
+                    "cos": 1.0 - (dist * dist) / 2.0})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _semantic_decision(con: sqlite3.Connection, text: str, vec: list[float],
+                       kind: str, topic: str) -> dict | None:
+    """Что делать с новой записью по смыслу: слить, погасить старую или связать.
+
+    Решение принимает только векторная близость + совпадение чисел:
+    * те же числа и очень близкий смысл → это дубль, новый текст не нужен;
+    * тот же смысл, другие числа, тип умеет вытеснение → новая версия;
+    * тот же смысл, другие числа, обычный факт → противоречие, обе записи живы
+      (два устройства с почти одинаковым описанием — не версия друг друга).
+    """
+    if kind not in CONSOLIDATE_KINDS or not vec:
+        return None
+    numbers = _numbers_of(text)
+    for cand in _vec_neighbors(con, vec, kind, limit=8):
+        if cand["cos"] < CONTEXTD_SEM_NEAR:
+            break
+        same_numbers = _numbers_of(cand["text"]) == numbers
+        same_topic = (cand["topic"] or "") == (topic or "")
+        if cand["cos"] >= CONTEXTD_SEM_DUP and same_numbers and same_topic:
+            return {"action": "semantic-duplicate", "old_id": cand["id"],
+                    "score": cand["cos"]}
+        if not same_numbers and same_topic:
+            if kind in SUPERSEDE_KINDS:
+                return {"action": "semantic-supersede", "old_id": cand["id"],
+                        "score": cand["cos"]}
+            if kind == "fact":
+                return {"action": "contradicts", "old_id": cand["id"],
+                        "score": cand["cos"]}
+    return None
+
+
+def _link_upsert(con: sqlite3.Connection, src_id: int, dst_id: int, kind: str,
+                 confidence: float = 0.0, note: str = "") -> int | None:
+    """Создать связь (идемпотентно). related — неориентированная."""
+    if int(src_id) == int(dst_id):
+        return None
+    if kind == "related":
+        src_id, dst_id = sorted((int(src_id), int(dst_id)))
+    con.execute(
+        "INSERT OR IGNORE INTO fact_link(src_id,dst_id,kind,confidence,note,created_at) "
+        "VALUES(?,?,?,?,?,?)",
+        (int(src_id), int(dst_id), kind, round(float(confidence), 3), note, _now()))
+    row = con.execute(
+        "SELECT id FROM fact_link WHERE src_id=? AND dst_id=? AND kind=? "
+        "AND invalid_at IS NULL", (int(src_id), int(dst_id), kind)).fetchone()
+    return int(row["id"]) if row else None
+
+
+def _link_auto(con: sqlite3.Connection, fid: int, text: str, topic: str = "") -> int:
+    """Связать запись с соседями по общим редким сущностям (до 3 связей related).
+
+    Вызывается только для отдельных утверждений (CONSOLIDATE_KINDS): чанки
+    файлов и история чата автоматически не связываются — иначе одна переиндексация
+    скилов дает десятки тысяч рёбер, в которых тонет смысл.
+    """
+    # _entities отдаёт (тип, значение): в связь идёт значение, не тип.
+    names = [value for _etype, value in _entities(text)]
+    if len(names) < 2:
+        return 0
+    marks = ",".join("?" * len(names))
+    try:
+        rows = con.execute(
+            f"SELECT fe.fact_id, count(*) c FROM fact_entity fe "
+            f"JOIN facts f ON f.id=fe.fact_id "
+            f"WHERE fe.entity IN ({marks}) AND fe.fact_id<>? AND f.invalid_at IS NULL "
+            f"AND f.kind IN (?,?,?,?) AND f.topic=? "
+            f"AND (SELECT count(*) FROM fact_entity x WHERE x.entity=fe.entity) <= ? "
+            f"GROUP BY fe.fact_id HAVING c>=2 ORDER BY c DESC LIMIT 3",
+            (*names, int(fid), *sorted(CONSOLIDATE_KINDS), topic,
+             CONTEXTD_LINK_DF_MAX)).fetchall()
+    except sqlite3.Error:
+        return 0
+    made = 0
+    for row in rows:
+        _link_upsert(con, fid, int(row["fact_id"]), "related",
+                     confidence=min(1.0, int(row["c"]) / max(2, len(names))),
+                     note="общие редкие сущности")
+        made += 1
+    return made
 
 
 @app.get("/health")
@@ -3186,6 +3569,11 @@ def _purge_facts(ids: list[int]) -> int:
                         con.execute(f"DELETE FROM {tbl} WHERE fact_id=?", (fid,))
                     except Exception:
                         pass
+                try:
+                    con.execute("DELETE FROM fact_link WHERE src_id=? OR dst_id=?",
+                                (fid, fid))
+                except Exception:
+                    pass
             con.commit()
     finally:
         con.close()
@@ -3710,6 +4098,183 @@ def doctor():
     return {"ok": True, "healthy": ok, "checks": checks, "now": _now()}
 
 
+@app.get("/consolidation", dependencies=[Depends(require_token)])
+def consolidation(limit: int = Query(50, ge=1, le=500),
+                  action: str = Query("", max_length=64)):
+    """Журнал решений консолидации: что слилось, погасло или связалось."""
+    sql = "SELECT * FROM consolidation_log"
+    params: list = []
+    if action.strip():
+        sql += " WHERE action=?"
+        params.append(action.strip())
+    sql += " ORDER BY id DESC LIMIT ?"
+    con = _conn()
+    try:
+        rows = [dict(r) for r in con.execute(sql, (*params, limit))]
+        total = con.execute("SELECT count(*) c FROM consolidation_log").fetchone()["c"]
+    finally:
+        con.close()
+    return {"ok": True, "count": len(rows), "total": total, "items": rows}
+
+
+@app.post("/maintenance/run", dependencies=[Depends(require_token)])
+async def maintenance_run(dry_run: bool = Query(False)):
+    """Запустить проход уборки вручную (dry_run показывает, что было бы сделано)."""
+    return await asyncio.to_thread(_maintenance_run, dry_run)
+
+
+@app.get("/maintenance", dependencies=[Depends(require_token)])
+def maintenance_status(limit: int = Query(10, ge=1, le=100)):
+    """Последние проходы и когда будет следующий."""
+    con = _conn()
+    try:
+        rows = []
+        for row in con.execute(
+                "SELECT * FROM maintenance_log ORDER BY id DESC LIMIT ?", (limit,)):
+            item = dict(row)
+            try:
+                item["actions"] = json.loads(item.get("actions") or "{}")
+            except ValueError:
+                item["actions"] = {}
+            rows.append(item)
+        due = con.execute("SELECT count(*) c FROM facts WHERE invalid_at IS NULL "
+                          "AND coalesce(review_after,'')<>'' AND review_after<=?",
+                          (_now(),)).fetchone()["c"]
+    finally:
+        con.close()
+    next_run_in = None
+    if CONTEXTD_MAINTENANCE_EVERY > 0 and rows:
+        try:
+            last = datetime.fromisoformat(rows[0]["started_at"])
+            nxt = last + timedelta(seconds=CONTEXTD_MAINTENANCE_EVERY)
+            next_run_in = max(0, int((nxt - datetime.now(timezone.utc)).total_seconds()))
+        except (TypeError, ValueError):
+            next_run_in = None
+    return {"ok": True, "runs": rows,
+            "every_seconds": CONTEXTD_MAINTENANCE_EVERY or None,
+            "next_run_in": next_run_in, "due_review": due}
+
+
+@app.post("/link", dependencies=[Depends(require_token)])
+def link_create(body: LinkIn):
+    """Создать связь руками (kind: related/supersedes/contradicts/manual)."""
+    kind = (body.kind or "manual").strip().lower()
+    if kind not in LINK_KINDS:
+        raise HTTPException(status_code=400,
+                            detail=f"kind: {', '.join(sorted(LINK_KINDS))}")
+    con = _conn()
+    try:
+        ids = [int(body.src_id), int(body.dst_id)]
+        marks = ",".join("?" * len(ids))
+        found = [int(r["id"]) for r in con.execute(
+            f"SELECT id FROM facts WHERE id IN ({marks})", ids)]
+        if len(found) != 2:
+            raise HTTPException(status_code=404, detail="факт не найден")
+        with _lock:
+            link_id = _link_upsert(con, int(body.src_id), int(body.dst_id), kind,
+                                   confidence=1.0, note=body.note or "")
+            con.commit()
+    finally:
+        con.close()
+    return {"ok": True, "id": link_id, "kind": kind}
+
+
+@app.delete("/link", dependencies=[Depends(require_token)])
+def link_delete(id: int = Query(..., ge=1)):
+    """Убрать связь (мягко: invalid_at, чтобы история осталась)."""
+    con = _conn()
+    try:
+        with _lock:
+            updated = con.execute(
+                "UPDATE fact_link SET invalid_at=? WHERE id=? AND invalid_at IS NULL",
+                (_now(), int(id))).rowcount
+            con.commit()
+    finally:
+        con.close()
+    return {"ok": True, "updated": updated}
+
+
+@app.get("/links", dependencies=[Depends(require_token)])
+def links(id: int = Query(..., ge=1), limit: int = Query(50, ge=1, le=200)):
+    """Связи записи в обе стороны."""
+    con = _conn()
+    try:
+        rows = [dict(r) for r in con.execute(
+            "SELECT * FROM fact_link WHERE invalid_at IS NULL "
+            "AND (src_id=? OR dst_id=?) ORDER BY confidence DESC, id DESC LIMIT ?",
+            (int(id), int(id), limit))]
+        for row in rows:
+            other = int(row["dst_id"]) if int(row["src_id"]) == int(id) else int(row["src_id"])
+            fact = con.execute("SELECT id, topic, text FROM facts WHERE id=?",
+                               (other,)).fetchone()
+            row["direction"] = "out" if int(row["src_id"]) == int(id) else "in"
+            row["other"] = {"id": other,
+                            "topic": (fact["topic"] if fact else ""),
+                            "text": ((fact["text"] or "")[:160] if fact else "")}
+    finally:
+        con.close()
+    return {"ok": True, "id": int(id), "count": len(rows), "links": rows}
+
+
+@app.get("/related", dependencies=[Depends(require_token)])
+def related(id: int = Query(..., ge=1), limit: int = Query(10, ge=1, le=100),
+            kind: str = Query("", max_length=32)):
+    """«Через что связано»: соседи записи по связям с превью текста."""
+    sql = ("SELECT * FROM fact_link WHERE invalid_at IS NULL AND (src_id=? OR dst_id=?)")
+    params: list = [int(id), int(id)]
+    if kind.strip():
+        sql += " AND kind=?"
+        params.append(kind.strip())
+    sql += " ORDER BY confidence DESC, id DESC LIMIT ?"
+    params.append(limit)
+    con = _conn()
+    try:
+        items = []
+        for row in con.execute(sql, tuple(params)):
+            row = dict(row)
+            other = int(row["dst_id"]) if int(row["src_id"]) == int(id) else int(row["src_id"])
+            fact = con.execute(
+                "SELECT id, topic, kind, text FROM facts WHERE id=? AND invalid_at IS NULL",
+                (other,)).fetchone()
+            if fact is None:
+                continue
+            items.append({"id": other, "topic": fact["topic"], "kind": fact["kind"],
+                          "text": (fact["text"] or "")[:240],
+                          "link_kind": row["kind"],
+                          "confidence": row["confidence"],
+                          "note": row["note"]})
+    finally:
+        con.close()
+    return {"ok": True, "id": int(id), "count": len(items), "items": items}
+
+
+@app.get("/conflicts", dependencies=[Depends(require_token)])
+def conflicts(limit: int = Query(20, ge=1, le=200)):
+    """Противоречия как объект: пары живых записей с похожим смыслом и разными числами."""
+    con = _conn()
+    try:
+        rows = [dict(r) for r in con.execute(
+            "SELECT * FROM fact_link WHERE kind='contradicts' AND invalid_at IS NULL "
+            "ORDER BY confidence DESC, id DESC LIMIT ?", (limit,))]
+        items = []
+        for row in rows:
+            facts = {int(r["id"]): dict(r) for r in con.execute(
+                "SELECT id, topic, kind, text, invalid_at FROM facts WHERE id IN (?,?)",
+                (int(row["src_id"]), int(row["dst_id"])))}
+            a, b = facts.get(int(row["src_id"])), facts.get(int(row["dst_id"]))
+            if not a or not b or a["invalid_at"] or b["invalid_at"]:
+                continue
+            items.append({"link_id": row["id"], "confidence": row["confidence"],
+                          "note": row["note"],
+                          "a": {"id": a["id"], "topic": a["topic"], "kind": a["kind"],
+                                "text": (a["text"] or "")[:240]},
+                          "b": {"id": b["id"], "topic": b["topic"], "kind": b["kind"],
+                                "text": (b["text"] or "")[:240]}})
+    finally:
+        con.close()
+    return {"ok": True, "count": len(items), "items": items}
+
+
 @app.get("/stale", dependencies=[Depends(require_token)])
 def stale(limit: int = Query(50, ge=1, le=1000),
           topic: str = Query("", max_length=200)):
@@ -3863,6 +4428,11 @@ async def forget(id: int | None = None, topic: str | None = None):
                     pass
                 try:
                     con.execute("DELETE FROM fact_entity WHERE fact_id=?", (fid,))
+                except Exception:
+                    pass
+                try:
+                    con.execute("DELETE FROM fact_link WHERE src_id=? OR dst_id=?",
+                                (fid, fid))
                 except Exception:
                     pass
                 try:
