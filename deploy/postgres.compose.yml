@@ -1,0 +1,33 @@
+# PostgreSQL 16 + pgvector для contextd.
+#   CONTEXTD_PG_PASSWORD='...' docker compose -f deploy/postgres.compose.yml up -d
+# Порт опубликован только на loopback: наружу база не смотрит.
+# Данные — в /srv/contextd-pg (можно изменить CONTEXTD_PG_DATA).
+name: contextd-pg
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: contextd-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${CONTEXTD_PG_USER:-contextd}
+      POSTGRES_PASSWORD: ${CONTEXTD_PG_PASSWORD:?set CONTEXTD_PG_PASSWORD}
+      POSTGRES_DB: ${CONTEXTD_PG_DB:-contextd}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - work_mem=16MB
+    ports:
+      - "127.0.0.1:${CONTEXTD_PG_PORT:-5433}:5432"
+    volumes:
+      - ${CONTEXTD_PG_DATA:-/srv/contextd-pg}:/var/lib/postgresql/data
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20

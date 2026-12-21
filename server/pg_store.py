@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""PostgreSQL/pgvector storage helpers for contextd.
+
+The service keeps the same HTTP API and application logic.  This module only
+supplies a small sqlite3-shaped connection wrapper (``execute`` returns a
+cursor-like result, ``?`` placeholders are translated to psycopg ``%s``) and
+the PostgreSQL schema for facts, full-text search and vectors.
+
+Search schema:
+  * ``fact_search.document`` is a tsvector built with the ``simple`` config
+    (same idea as SQLite FTS5 unicode61: lower-case words, no stemming);
+  * ``fact_vec.embedding`` is pgvector ``vector(EMBED_DIM)`` with an HNSW
+    L2 index (the same distance sqlite-vec used by default).
+"""
+from __future__ import annotations
+
+import re
+
+PG_TEXT_CONFIG = "simple"
+
+
+class PgRow(dict):
+    """dict with sqlite3.Row-style positional indexing and value iteration."""
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+    def __iter__(self):
+        return iter(self.values())
+
+
+class PgResult:
+    """Small DB-API cursor lookalike: eager rows + rowcount."""
+
+    def __init__(self, rows=None, rowcount: int = -1):
+        self._rows = list(rows or [])
+        self._pos = 0
+        self.rowcount = rowcount
+
+    def __iter__(self):
+        while self._pos < len(self._rows):
+            row = self._rows[self._pos]
+            self._pos += 1
+            yield row
+
+    def fetchone(self):
+        if self._pos >= len(self._rows):
+            return None
+        row = self._rows[self._pos]
+        self._pos += 1
+        return row
+
+    def fetchall(self):
+        rows = self._rows[self._pos:]
+        self._pos = len(self._rows)
+        return rows
+
+
+class PgConnection:
+    """sqlite3.Connection-shaped facade over psycopg.Connection."""
+
+    def __init__(self, dsn: str):
+        import psycopg  # imported lazily: sqlite deployments need no psycopg
+        from psycopg.rows import dict_row
+
+        self._conn = psycopg.connect(dsn, row_factory=dict_row)
+        self.db_key = "pg:" + dsn.split("@")[-1] if "@" in dsn else "pg:" + dsn
+
+    @staticmethod
+    def _translate(sql: str) -> str:
+        # The application uses sqlite-style qmark placeholders.  None of its
+        # SQL string literals contain a question mark; converting is safe and
+        # keeps every existing query readable in one dialect.
+        return sql.replace("?", "%s")
+
+    def execute(self, sql: str, params=()):
+        cur = self._conn.cursor()
+        try:
+            if params is None:
+                params = ()
+            cur.execute(self._translate(sql), params)
+            desc = cur.description
+            rows = [PgRow(r) for r in cur.fetchall()] if desc is not None else []
+            rc = cur.rowcount
+        except Exception:
+            # SQLite's caller often catches sqlite3.Error and runs a fallback
+            # query on the same connection.  PostgreSQL otherwise leaves the
+            # transaction aborted, making every later statement fail with
+            # InFailedSqlTransaction; roll back before propagating.
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            cur.close()
+        return PgResult(rows, rc if rc is not None else -1)
+
+    def executemany(self, sql: str, seq):
+        cur = self._conn.cursor()
+        try:
+            cur.executemany(self._translate(sql), seq)
+            rc = cur.rowcount
+        except Exception:
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            cur.close()
+        return PgResult([], rc if rc is not None else -1)
+
+    def executescript(self, script: str):
+        cur = self._conn.cursor()
+        try:
+            cur.execute(script)
+        finally:
+            cur.close()
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.commit()
+        else:
+            self.rollback()
+        self.close()
+        return False
+
+
+def pg_vec_literal(vec) -> str:
+    """Python float sequence -> pgvector text input."""
+    return "[" + ",".join(repr(float(x)) for x in vec) + "]"
+
+
+def pg_tsquery(terms, prefix: bool = False) -> str:
+    """Build a safe OR tsquery from simple words/phrases.
+
+    Each phrase is joined with the phrase operator (<->).  ``prefix=True``
+    attaches :* to the last lexeme of every phrase.  Terms are already
+    sanitised by contextd, but quote apostrophes defensively.
+    """
+    parts = []
+    for term in terms:
+        words = re.findall(r"\w+", str(term), re.UNICODE)
+        if not words:
+            continue
+        quoted = ["'" + w.replace("'", "''") + "'" for w in words]
+        piece = " <-> ".join(quoted)
+        if prefix:
+            piece += ":*"
+        parts.append(piece)
+    return " | ".join(parts)
+
+
+_PG_TABLES = """
+CREATE TABLE IF NOT EXISTS facts(
+  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  topic TEXT NOT NULL DEFAULT 'general',
+  kind TEXT NOT NULL DEFAULT 'fact',
+  text TEXT NOT NULL,
+  tags TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'manual',
+  pinned INTEGER NOT NULL DEFAULT 0,
+  priority INTEGER NOT NULL DEFAULT 50,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  hits INTEGER NOT NULL DEFAULT 0,
+  valid_from TEXT NOT NULL DEFAULT '',
+  invalid_at TEXT,
+  superseded_by BIGINT,
+  expires_at TEXT,
+  review_after TEXT,
+  verified_at TEXT NOT NULL DEFAULT '',
+  duplicate_count INTEGER NOT NULL DEFAULT 0,
+  revision_count INTEGER NOT NULL DEFAULT 0,
+  ent_at TEXT,
+  source_path TEXT NOT NULL DEFAULT '',
+  source_line INTEGER NOT NULL DEFAULT 0,
+  episode_id TEXT NOT NULL DEFAULT '',
+  source_hash TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS fact_keys(
+  fact_id BIGINT PRIMARY KEY,
+  nkey TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS fact_entity(
+  fact_id BIGINT NOT NULL,
+  entity TEXT NOT NULL,
+  etype TEXT NOT NULL DEFAULT '',
+  weight DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+  PRIMARY KEY(fact_id, entity)
+);
+CREATE TABLE IF NOT EXISTS fact_hash(
+  sha TEXT PRIMARY KEY,
+  fact_id BIGINT NOT NULL,
+  kind TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_version(
+  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  path TEXT NOT NULL,
+  hash TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  n_chunks INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'live',
+  prev_id BIGINT,
+  note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS version_chunk(
+  version_id BIGINT NOT NULL,
+  fact_id BIGINT NOT NULL,
+  PRIMARY KEY(version_id, fact_id)
+);
+CREATE TABLE IF NOT EXISTS consolidation_log(
+  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  action TEXT NOT NULL,
+  fact_id BIGINT,
+  other_id BIGINT,
+  score DOUBLE PRECISION,
+  note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS fact_link(
+  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  src_id BIGINT NOT NULL,
+  dst_id BIGINT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'related',
+  confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  invalid_at TEXT
+);
+CREATE TABLE IF NOT EXISTS maintenance_log(
+  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  dry_run INTEGER NOT NULL DEFAULT 0,
+  actions TEXT NOT NULL DEFAULT '{}',
+  ok INTEGER NOT NULL DEFAULT 1,
+  error TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS ingest_queue(
+  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  payload TEXT NOT NULL,
+  prio INTEGER NOT NULL DEFAULT 50,
+  state TEXT NOT NULL DEFAULT 'new',
+  tries INTEGER NOT NULL DEFAULT 0,
+  err TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS fact_search(
+  fact_id BIGINT PRIMARY KEY,
+  document tsvector NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fact_vec(
+  fact_id BIGINT PRIMARY KEY,
+  embedding vector({dim}) NOT NULL
+);
+"""
+
+_PG_INDEXES = """
+CREATE UNIQUE INDEX IF NOT EXISTS ux_facts
+  ON facts(topic, kind, (md5(text)), source_path);
+CREATE INDEX IF NOT EXISTS ix_facts_topic ON facts(topic);
+CREATE INDEX IF NOT EXISTS ix_facts_priority ON facts(priority DESC);
+CREATE INDEX IF NOT EXISTS ix_facts_valid ON facts(invalid_at);
+CREATE INDEX IF NOT EXISTS ix_facts_expires ON facts(expires_at);
+CREATE INDEX IF NOT EXISTS ix_facts_ent ON facts(id) WHERE ent_at IS NULL;
+CREATE INDEX IF NOT EXISTS ix_facts_episode ON facts(episode_id) WHERE episode_id <> '';
+CREATE INDEX IF NOT EXISTS ix_fact_keys ON fact_keys(nkey);
+CREATE INDEX IF NOT EXISTS ix_fact_entity ON fact_entity(entity);
+CREATE INDEX IF NOT EXISTS ix_source_version_path ON source_version(path, created_at);
+CREATE INDEX IF NOT EXISTS ix_version_chunk_fact ON version_chunk(fact_id);
+CREATE INDEX IF NOT EXISTS ix_consolidation_created ON consolidation_log(created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_fact_link ON fact_link(src_id, dst_id, kind);
+CREATE INDEX IF NOT EXISTS ix_fact_link_src ON fact_link(src_id);
+CREATE INDEX IF NOT EXISTS ix_fact_link_dst ON fact_link(dst_id);
+CREATE INDEX IF NOT EXISTS ix_iq_state ON ingest_queue(state, prio DESC, id);
+CREATE INDEX IF NOT EXISTS ix_fact_search_document ON fact_search USING GIN(document);
+CREATE INDEX IF NOT EXISTS ix_fact_vec_embedding ON fact_vec USING hnsw (embedding vector_l2_ops);
+"""
+
+_PG_SEARCH_FN = """
+CREATE OR REPLACE FUNCTION contextd_search_sync() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    DELETE FROM fact_search WHERE fact_id = OLD.id;
+    RETURN OLD;
+  END IF;
+  INSERT INTO fact_search(fact_id, document)
+  VALUES (NEW.id, to_tsvector('simple',
+      coalesce(NEW.text, '') || ' ' || coalesce(NEW.topic, '') || ' ' || coalesce(NEW.tags, '')))
+  ON CONFLICT (fact_id) DO UPDATE SET document = excluded.document;
+  RETURN NEW;
+END
+$$;
+DROP TRIGGER IF EXISTS facts_search_ai ON facts;
+CREATE TRIGGER facts_search_ai AFTER INSERT ON facts
+  FOR EACH ROW EXECUTE FUNCTION contextd_search_sync();
+DROP TRIGGER IF EXISTS facts_search_au ON facts;
+CREATE TRIGGER facts_search_au AFTER UPDATE OF text, topic, tags ON facts
+  FOR EACH ROW EXECUTE FUNCTION contextd_search_sync();
+DROP TRIGGER IF EXISTS facts_search_ad ON facts;
+CREATE TRIGGER facts_search_ad AFTER DELETE ON facts
+  FOR EACH ROW EXECUTE FUNCTION contextd_search_sync();
+"""
+
+
+def init_pg(con: PgConnection, dim: int = 1024, with_indexes: bool = True) -> None:
+    """Create extensions, tables, indexes and search-sync triggers (idempotent)."""
+    con.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    con.executescript(_PG_TABLES.replace("{dim}", str(int(dim))))
+    if with_indexes:
+        con.executescript(_PG_INDEXES)
+        con.executescript(_PG_SEARCH_FN)
+
+
+def rebuild_pg_search(con: PgConnection) -> None:
+    """Rebuild tsvector rows from facts (used by migration / repair)."""
+    con.execute("TRUNCATE fact_search")
+    con.execute(
+        "INSERT INTO fact_search(fact_id, document) "
+        "SELECT id, to_tsvector('simple', coalesce(text,'') || ' ' || coalesce(topic,'') || ' ' || coalesce(tags,'')) "
+        "FROM facts"
+    )

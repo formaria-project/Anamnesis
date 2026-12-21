@@ -27,6 +27,17 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 DB_PATH = os.environ.get("CONTEXTD_DB", "/srv/contextd/context.db")
+BACKEND = os.environ.get("CONTEXTD_BACKEND", "sqlite").strip().lower() or "sqlite"
+PG_DSN = os.environ.get("CONTEXTD_PG_DSN", "").strip()
+if BACKEND not in ("sqlite", "postgres"):
+    raise RuntimeError(f"contextd: неизвестный CONTEXTD_BACKEND={BACKEND!r}")
+if BACKEND == "postgres":
+    import psycopg
+    from pg_store import (PgConnection, init_pg, rebuild_pg_search,  # noqa: F401
+                          pg_vec_literal, pg_tsquery, PG_TEXT_CONFIG)
+    DB_ERRORS = (sqlite3.Error, psycopg.Error)
+else:
+    DB_ERRORS = sqlite3.Error
 TOKEN = os.environ.get("CONTEXTD_TOKEN", "").strip()
 EMBED_URL = os.environ.get("CONTEXTD_EMBED_URL", "").strip()
 EMBED_MODEL = os.environ.get("CONTEXTD_EMBED_MODEL", "bge-m3")
@@ -226,7 +237,7 @@ def _now() -> str:
 def _meta_get(con: sqlite3.Connection, key: str) -> str:
     try:
         row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-    except sqlite3.Error:
+    except DB_ERRORS:
         return ""
     return str(row["value"]) if row else ""
 
@@ -266,7 +277,11 @@ def _sync_embed_meta(con: sqlite3.Connection) -> None:
               f"пересчитать через POST /reindex?force=true", flush=True)
 
 
-def _conn() -> sqlite3.Connection:
+def _conn():
+    if BACKEND == "postgres":
+        if not PG_DSN:
+            raise RuntimeError("contextd: CONTEXTD_BACKEND=postgres, но CONTEXTD_PG_DSN пуст")
+        return PgConnection(PG_DSN)
     con = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=10)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
@@ -392,12 +407,12 @@ def _version_publish(con: sqlite3.Connection, path: str, digest: str,
                     (prev["id"],))
     cur = con.execute(
         "INSERT INTO source_version(path,hash,created_at,n_chunks,status,prev_id,note) "
-        "VALUES(?,?,?,?, 'live', ?, ?)",
+        "VALUES(?,?,?,?, 'live', ?, ?) RETURNING id",
         (path, digest, _now(), n_chunks, prev["id"] if prev else None, note))
-    version_id = int(cur.lastrowid)
+    version_id = int(cur.fetchone()["id"])
     if chunk_ids:
         con.executemany(
-            "INSERT OR IGNORE INTO version_chunk(version_id,fact_id) VALUES(?,?)",
+            "INSERT INTO version_chunk(version_id,fact_id) VALUES(?,?) ON CONFLICT DO NOTHING",
             [(version_id, int(fid)) for fid in chunk_ids])
     return {"id": version_id, "action": "published",
             "prev_id": prev["id"] if prev else None}
@@ -747,8 +762,9 @@ def _index_entities(con: sqlite3.Connection, fact_id: int, text: str) -> int:
             if ENT_WEIGHT[t] > 0]
     if rows:
         con.executemany(
-            "INSERT INTO fact_entity(fact_id,entity,etype,weight) VALUES(?,?,?,?) "
-            "ON CONFLICT(fact_id,entity) DO UPDATE SET weight=MAX(weight,excluded.weight)",
+        "INSERT INTO fact_entity(fact_id,entity,etype,weight) VALUES(?,?,?,?) "
+        "ON CONFLICT(fact_id,entity) DO UPDATE SET "
+        "weight=CASE WHEN excluded.weight > weight THEN excluded.weight ELSE weight END",
             rows)
     con.execute("UPDATE facts SET ent_at=? WHERE id=?", (_now(), fact_id))
     return len(rows)
@@ -1030,7 +1046,8 @@ def _migrate(con: sqlite3.Connection) -> None:
             "LEFT JOIN fact_keys k ON k.fact_id=f.id WHERE k.fact_id IS NULL"
         ).fetchall()
         con.executemany(
-            "INSERT OR REPLACE INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?)",
+            "INSERT INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?) "
+            "ON CONFLICT(fact_id) DO UPDATE SET nkey=excluded.nkey, kind=excluded.kind",
             [(r["id"], _nkey(r["text"]), r["kind"]) for r in rows],
         )
         con.commit()
@@ -1046,7 +1063,7 @@ def _migrate(con: sqlite3.Connection) -> None:
             con.execute("DELETE FROM fact_vec WHERE fact_id NOT IN (SELECT id FROM facts)")
             con.commit()
             print(f"contextd: миграция — убрано {orphan_vec} сиротских векторов", flush=True)
-    except sqlite3.Error:
+    except DB_ERRORS:
         pass  # vec расширение не загрузилось — таблицы нет
     orphan = con.execute(
         "SELECT count(*) FROM fact_keys WHERE fact_id NOT IN (SELECT id FROM facts)"
@@ -1067,7 +1084,7 @@ def _migrate(con: sqlite3.Connection) -> None:
             con.execute("DELETE FROM fact_entity WHERE fact_id NOT IN (SELECT id FROM facts)")
             print(f"contextd: миграция — убрано {orphan_ent} сущностей от удалённых фактов",
                   flush=True)
-    except sqlite3.Error:
+    except DB_ERRORS:
         pass
     try:
         # sha-строки, оставшиеся от удалённых фактов: держат sha мёртвого id и
@@ -1079,7 +1096,7 @@ def _migrate(con: sqlite3.Connection) -> None:
             con.execute("DELETE FROM fact_hash WHERE fact_id NOT IN (SELECT id FROM facts)")
             print(f"contextd: миграция — убрано {orphan_hash} sha-строк от удалённых фактов",
                   flush=True)
-    except sqlite3.Error:
+    except DB_ERRORS:
         pass
     con.commit()
 
@@ -1115,12 +1132,14 @@ def _backfill_versions(con: sqlite3.Connection) -> None:
     for row in new_rows:
         cur = con.execute(
             "INSERT INTO source_version(path,hash,created_at,n_chunks,status,prev_id,note) "
-            "VALUES(?,?,?,?, 'superseded', NULL, 'backfill')",
+            "VALUES(?,?,?,?, 'superseded', NULL, 'backfill') RETURNING id",
             (row["path"], row["hash"], row["first_at"], row["n"]))
+        version_id = int(cur.fetchone()["id"])
         con.executemany(
-            "INSERT OR IGNORE INTO version_chunk(version_id,fact_id) "
-            "SELECT ?, id FROM facts WHERE source_path=? AND source_hash=?",
-            [(int(cur.lastrowid), row["path"], row["hash"])])
+            "INSERT INTO version_chunk(version_id,fact_id) "
+            "SELECT ?, id FROM facts WHERE source_path=? AND source_hash=? "
+            "ON CONFLICT DO NOTHING",
+            [(version_id, row["path"], row["hash"])])
         touched.add(row["path"])
     # У каждого пути должна быть ровно одна живая версия — самая свежая.
     for path in touched:
@@ -1152,6 +1171,18 @@ def _backfill_versions(con: sqlite3.Connection) -> None:
 
 def init_db() -> None:
     global _vec_ready, _vec_error
+    if BACKEND == "postgres":
+        con = _conn()
+        try:
+            init_pg(con, EMBED_DIM, with_indexes=True)
+            _sync_embed_meta(con)
+            con.commit()
+        finally:
+            con.close()
+        _vec_ready = True
+        _vec_error = ""
+        print(f"contextd: backend={BACKEND} pgvector ready (dim={EMBED_DIM})", flush=True)
+        return
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     con = _conn()
     con.executescript(SCHEMA)
@@ -1216,17 +1247,30 @@ def _db_key(con: sqlite3.Connection | None) -> str:
     """
     if con is None:
         return ""
+    if hasattr(con, "db_key"):
+        return str(getattr(con, "db_key") or "")
     try:
         row = con.execute(
             "SELECT file FROM pragma_database_list WHERE name='main'").fetchone()
         return (row[0] or "") if row else ""
-    except sqlite3.Error:
+    except DB_ERRORS:
         return ""
 
 
 def _vocab(con: sqlite3.Connection) -> None:
     con.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.facts_vocab "
                 "USING fts5vocab(main, 'facts_fts', 'row')")
+
+
+def _pg_term_count(con, term: str, prefix: bool = False) -> int:
+    """Число документов с термом (или префиксом) в PostgreSQL FTS."""
+    tq = pg_tsquery([term], prefix=prefix)
+    if not tq:
+        return 0
+    row = con.execute(
+        "SELECT count(*) c FROM fact_search "
+        "WHERE document @@ to_tsquery('simple', ?)", (tq,)).fetchone()
+    return int(row["c"] or 0) if row else 0
 
 
 def _term_df(con: sqlite3.Connection | None, term: str, stem: str | None = None) -> int:
@@ -1250,6 +1294,19 @@ def _term_df(con: sqlite3.Connection | None, term: str, stem: str | None = None)
     hit = _DF_CACHE.get(ck)
     if hit and now - hit[0] < _DF_TTL:
         return hit[1]
+    if BACKEND == "postgres":
+        try:
+            doc = _pg_term_count(con, term)
+            if stem and stem != term:
+                doc = max(doc, _pg_term_count(con, stem, True))
+        except DB_ERRORS as exc:
+            _bump("df_fail")
+            print(f"contextd: df недоступен ({type(exc).__name__}: {exc})", flush=True)
+            return 0
+        if len(_DF_CACHE) >= _DF_CACHE_MAX:
+            _DF_CACHE.clear()
+        _DF_CACHE[ck] = (now, doc)
+        return doc
     doc = 0
     try:
         _vocab(con)
@@ -1270,7 +1327,7 @@ def _term_df(con: sqlite3.Connection | None, term: str, stem: str | None = None)
                 if len(_DF_CACHE) < _DF_CACHE_MAX:
                     _DF_CACHE[sk] = (now, total)
             doc = max(doc, total)
-    except sqlite3.Error as exc:
+    except DB_ERRORS as exc:
         # Не кешируем неудачу: иначе «словарь не скомпилирован» тихо выключает
         # фильтр на пять минут и снаружи неотличим от «фильтр не нужен».
         _bump("df_fail")
@@ -1303,7 +1360,7 @@ def _fts_total(con: sqlite3.Connection | None) -> int:
         try:
             n = int(con.execute(sql).fetchone()[0])
             break
-        except sqlite3.Error:
+        except DB_ERRORS:
             continue
     if n:
         _DF_TOTAL[key] = [now, n]
@@ -1366,11 +1423,17 @@ def _phrase_df(con: sqlite3.Connection, phrase: str) -> int:
     hit = _PHRASE_DF.get(key)
     if hit and now - hit[0] < _DF_TTL:
         return hit[1]
-    try:
-        n = int(con.execute("SELECT count(*) FROM facts_fts WHERE facts_fts MATCH ?",
-                            ('"' + phrase.replace('"', '""') + '"',)).fetchone()[0])
-    except sqlite3.Error:
-        n = 0
+    if BACKEND == "postgres":
+        try:
+            n = _pg_term_count(con, phrase)
+        except DB_ERRORS:
+            n = 0
+    else:
+        try:
+            n = int(con.execute("SELECT count(*) FROM facts_fts WHERE facts_fts MATCH ?",
+                                ('"' + phrase.replace('"', '""') + '"',)).fetchone()[0])
+        except DB_ERRORS:
+            n = 0
     if len(_PHRASE_DF) >= _PHRASE_DF_MAX:
         # Чистим целиком, как у `_DF_CACHE`: LRU на горячем пути поиска дороже,
         # чем потерять кеш и посчитать частоты заново.
@@ -1432,6 +1495,8 @@ def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
             if not kept_groups:
                 kept_groups = groups
     kept = [form for _base, forms in kept_groups for form in forms]
+    if BACKEND == "postgres":
+        return pg_tsquery(kept, prefix=FTS_PREFIX)
     star = "*" if FTS_PREFIX else ""
     return " OR ".join(f'"{t.replace(chr(34), chr(34) * 2)}"{star}' for t in kept)
 
@@ -1610,10 +1675,16 @@ def _store_vector(fid: int, vec: list[float], payload: dict | None = None) -> No
     try:
         with _lock:
             con.execute("DELETE FROM fact_vec WHERE fact_id=?", (fid,))
-            con.execute(
-                "INSERT INTO fact_vec(fact_id, embedding) VALUES(?,?)",
-                (fid, struct.pack(f"{len(vec)}f", *vec)),
-            )
+            if BACKEND == "postgres":
+                con.execute(
+                    "INSERT INTO fact_vec(fact_id, embedding) VALUES(?, ?::vector)",
+                    (fid, pg_vec_literal(vec)),
+                )
+            else:
+                con.execute(
+                    "INSERT INTO fact_vec(fact_id, embedding) VALUES(?,?)",
+                    (fid, struct.pack(f"{len(vec)}f", *vec)),
+                )
             con.commit()
     except Exception as exc:
         print(f"contextd: vector upsert failed ({exc})", flush=True)
@@ -1639,7 +1710,7 @@ def _vec_stats() -> dict:
             stats["orphans"] = con.execute(
                 "SELECT count(*) c FROM fact_vec WHERE fact_id NOT IN (SELECT id FROM facts)"
             ).fetchone()["c"]
-        except sqlite3.Error:
+        except DB_ERRORS:
             stats["rows"] = stats["orphans"] = None
     finally:
         con.close()
@@ -1797,8 +1868,13 @@ def _maintenance_run(dry_run: bool = False) -> dict:
             if not vec_row or not vec_row["embedding"] or _vec_ready is False:
                 continue
             try:
-                vec = list(struct.unpack(f"{EMBED_DIM}f", vec_row["embedding"]))
-            except struct.error:
+                if BACKEND == "postgres":
+                    raw = vec_row["embedding"]
+                    vec = ([float(x) for x in raw.strip("[]").split(",")]
+                           if isinstance(raw, str) else list(raw))
+                else:
+                    vec = list(struct.unpack(f"{EMBED_DIM}f", vec_row["embedding"]))
+            except (struct.error, ValueError):
                 continue
             for cand in _vec_neighbors(con, vec, row["kind"], limit=3, exclude_id=fid):
                 if cand["cos"] < CONTEXTD_SEM_DUP:
@@ -1836,10 +1912,11 @@ def _maintenance_run(dry_run: bool = False) -> dict:
                 "(src_id NOT IN (SELECT id FROM facts) "
                 " OR dst_id NOT IN (SELECT id FROM facts))", (now,)).rowcount
             facts = con.execute("SELECT count(*) c FROM facts").fetchone()["c"]
-            fts = con.execute("SELECT count(*) c FROM facts_fts").fetchone()["c"]
-            if facts != fts:
-                con.execute("INSERT INTO facts_fts(facts_fts) VALUES('rebuild')")
-                actions["fts_rebuilt"] = 1
+            if BACKEND != "postgres":
+                fts = con.execute("SELECT count(*) c FROM facts_fts").fetchone()["c"]
+                if facts != fts:
+                    con.execute("INSERT INTO facts_fts(facts_fts) VALUES('rebuild')")
+                    actions["fts_rebuilt"] = 1
         con.commit()
         ok = True
         error = ""
@@ -1861,7 +1938,7 @@ def _maintenance_run(dry_run: bool = False) -> dict:
             con.commit()
         finally:
             con.close()
-    except sqlite3.Error:
+    except DB_ERRORS:
         pass
     return {"ok": ok, "dry_run": dry_run, "actions": actions,
             "started_at": started, "finished_at": finished, "error": error}
@@ -2019,12 +2096,13 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                 con.execute(
                     "UPDATE facts SET updated_at=?, verified_at=?, "
                     "tags=CASE WHEN tags='' THEN ? ELSE tags END, "
-                    "pinned=max(pinned,?), priority=max(priority,?), "
+                    "pinned=CASE WHEN ? > pinned THEN ? ELSE pinned END, "
+                    "priority=CASE WHEN ? > priority THEN ? ELSE priority END, "
                     "duplicate_count=duplicate_count+1, "
                     "expires_at=COALESCE(NULLIF(?,''), expires_at), "
                     "review_after=COALESCE(NULLIF(?,''), review_after) WHERE id=?",
-                    (ts, ts, tags, 1 if item.pinned else 0, prio, expires_at,
-                     review_after, fid),
+                    (ts, ts, tags, 1 if item.pinned else 0, 1 if item.pinned else 0,
+                     prio, prio, expires_at, review_after, fid),
                 )
                 # Вернувшийся текст — снова правда: при откате версии или
                 # повторной публикации того же содержимого чанк обязан стать
@@ -2038,7 +2116,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                 con.commit()
                 if sha:
                     con.execute(
-                        "INSERT OR IGNORE INTO fact_hash(sha,fact_id,kind,created_at) VALUES(?,?,?,?)",
+                        "INSERT INTO fact_hash(sha,fact_id,kind,created_at) VALUES(?,?,?,?) "
+                        "ON CONFLICT DO NOTHING",
                         (sha, fid, kind, ts),
                     )
                     con.commit()
@@ -2054,10 +2133,12 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     old_id = int(semantic["old_id"])
                     con.execute(
                         "UPDATE facts SET updated_at=?, verified_at=?, "
-                        "duplicate_count=duplicate_count+1, pinned=max(pinned,?), "
-                        "priority=max(priority,?), "
+                        "duplicate_count=duplicate_count+1, "
+                        "pinned=CASE WHEN ? > pinned THEN ? ELSE pinned END, "
+                        "priority=CASE WHEN ? > priority THEN ? ELSE priority END, "
                         "review_after=COALESCE(NULLIF(?,''), review_after) WHERE id=?",
-                        (ts, ts, 1 if item.pinned else 0, prio,
+                        (ts, ts, 1 if item.pinned else 0, 1 if item.pinned else 0,
+                         prio, prio,
                          review_after or _review_reset(kind, ts), old_id))
                     _fill_provenance(con, old_id, item)
                     _log_consolidation(con, "semantic-duplicate", old_id, old_id,
@@ -2091,16 +2172,19 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     keep = text if len(text) > len(old_text) else old_text
                     con.execute(
                         "UPDATE facts SET text=?, tags=?, updated_at=?, verified_at=?, "
-                        "pinned=max(pinned,?), priority=max(priority,?), "
+                        "pinned=CASE WHEN ? > pinned THEN ? ELSE pinned END, "
+                        "priority=CASE WHEN ? > priority THEN ? ELSE priority END, "
                         "duplicate_count=duplicate_count+1 WHERE id=?",
-                        (keep, merged_tags, ts, ts, 1 if item.pinned else 0, prio, old_id),
+                        (keep, merged_tags, ts, ts, 1 if item.pinned else 0,
+                         1 if item.pinned else 0, prio, prio, old_id),
                     )
                     con.execute(
                         "UPDATE facts SET invalid_at=NULL, superseded_by=NULL, "
                         "valid_from=?, revision_count=revision_count+1 "
                         "WHERE id=? AND invalid_at IS NOT NULL", (ts, old_id))
                     con.execute(
-                        "INSERT OR REPLACE INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?)",
+                        "INSERT INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?) "
+                        "ON CONFLICT(fact_id) DO UPDATE SET nkey=excluded.nkey, kind=excluded.kind",
                         (old_id, _nkey(keep), kind),
                     )
                     con.commit()
@@ -2116,15 +2200,22 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                            and semantic.get("action") == "contradicts" else None)
 
             if fid is None:
+                conflict_target = (
+                    "(topic,kind,(md5(text)),source_path)"
+                    if BACKEND == "postgres"
+                    else "(topic,kind,text,source_path)"
+                )
                 cur = con.execute(
                     "INSERT INTO facts(topic,kind,text,tags,source,pinned,priority,"
                     "created_at,updated_at,valid_from,expires_at,review_after,verified_at,"
                     "source_path,source_line,episode_id,source_hash) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(topic,kind,text,source_path) DO UPDATE SET "
+                    f"ON CONFLICT{conflict_target} DO UPDATE SET "
                     "tags=excluded.tags, source=excluded.source, "
-                    "pinned=max(facts.pinned, excluded.pinned), "
-                    "priority=max(facts.priority, excluded.priority), "
+                    "pinned=CASE WHEN excluded.pinned > facts.pinned "
+                    "THEN excluded.pinned ELSE facts.pinned END, "
+                    "priority=CASE WHEN excluded.priority > facts.priority "
+                    "THEN excluded.priority ELSE facts.priority END, "
                     "updated_at=excluded.updated_at, "
                     "expires_at=COALESCE(excluded.expires_at, facts.expires_at), "
                     "review_after=COALESCE(excluded.review_after, facts.review_after), "
@@ -2154,7 +2245,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                 fid = row["id"]
                 action = "inserted" if row["created"] else "updated"
                 con.execute(
-                    "INSERT OR REPLACE INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?)",
+                    "INSERT INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?) "
+                    "ON CONFLICT(fact_id) DO UPDATE SET nkey=excluded.nkey, kind=excluded.kind",
                     (fid, nk, kind),
                 )
                 _index_entities(con, fid, text)
@@ -2193,7 +2285,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     con.commit()
         if sha and fid:
             con.execute(
-                "INSERT OR IGNORE INTO fact_hash(sha,fact_id,kind,created_at) VALUES(?,?,?,?)",
+                "INSERT INTO fact_hash(sha,fact_id,kind,created_at) VALUES(?,?,?,?) "
+                "ON CONFLICT DO NOTHING",
                 (sha, fid, kind, ts),
             )
             con.commit()
@@ -2233,16 +2326,27 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str,
     stems = _nostr(_stems(text))
     if len(stems) < 5:
         return None
-    query = " OR ".join(f'"{s}"*' for s in sorted(stems)[:12])
     try:
-        rows = con.execute(
-            "SELECT f.id, f.text, f.tags, f.topic FROM facts_fts "
-            "JOIN facts f ON f.id = facts_fts.rowid "
-            "WHERE facts_fts MATCH ? AND f.kind = ? AND f.text <> ? AND f.invalid_at IS NULL "
-            "ORDER BY rank LIMIT 8",
-            (query, kind, text),
-        ).fetchall()
-    except sqlite3.Error:
+        if BACKEND == "postgres":
+            tq = pg_tsquery(sorted(stems)[:12], prefix=True)
+            rows = con.execute(
+                "SELECT f.id, f.text, f.tags, f.topic FROM fact_search fs "
+                "JOIN facts f ON f.id = fs.fact_id "
+                "WHERE fs.document @@ to_tsquery('simple', ?) AND f.kind = ? "
+                "AND f.text <> ? AND f.invalid_at IS NULL "
+                "ORDER BY ts_rank_cd(fs.document, to_tsquery('simple', ?)) DESC LIMIT 8",
+                (tq, kind, text, tq),
+            ).fetchall()
+        else:
+            query = " OR ".join(f'"{s}"*' for s in sorted(stems)[:12])
+            rows = con.execute(
+                "SELECT f.id, f.text, f.tags, f.topic FROM facts_fts "
+                "JOIN facts f ON f.id = facts_fts.rowid "
+                "WHERE facts_fts MATCH ? AND f.kind = ? AND f.text <> ? AND f.invalid_at IS NULL "
+                "ORDER BY rank LIMIT 8",
+                (query, kind, text),
+            ).fetchall()
+    except DB_ERRORS:
         return None
     best, best_score = None, threshold
     for r in rows:
@@ -2271,10 +2375,16 @@ def _vec_neighbors(con: sqlite3.Connection, vec: list[float], kind: str,
     if not _vec_ready or not vec:
         return []
     try:
-        cur = con.execute(
-            "SELECT fact_id, distance FROM fact_vec WHERE embedding MATCH ? AND k = ? "
-            "ORDER BY distance", (struct.pack(f"{len(vec)}f", *vec), max(limit * 4, 12)))
-    except sqlite3.Error:
+        if BACKEND == "postgres":
+            cur = con.execute(
+                "SELECT fact_id, (embedding <-> ?::vector) AS distance FROM fact_vec "
+                "ORDER BY distance LIMIT ?",
+                (pg_vec_literal(vec), max(limit * 4, 12)))
+        else:
+            cur = con.execute(
+                "SELECT fact_id, distance FROM fact_vec WHERE embedding MATCH ? AND k = ? "
+                "ORDER BY distance", (struct.pack(f"{len(vec)}f", *vec), max(limit * 4, 12)))
+    except DB_ERRORS:
         return []
     out: list[dict] = []
     for row in cur:
@@ -2336,8 +2446,8 @@ def _link_upsert(con: sqlite3.Connection, src_id: int, dst_id: int, kind: str,
     if kind == "related":
         src_id, dst_id = sorted((int(src_id), int(dst_id)))
     con.execute(
-        "INSERT OR IGNORE INTO fact_link(src_id,dst_id,kind,confidence,note,created_at) "
-        "VALUES(?,?,?,?,?,?)",
+        "INSERT INTO fact_link(src_id,dst_id,kind,confidence,note,created_at) "
+        "VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",
         (int(src_id), int(dst_id), kind, round(float(confidence), 3), note, _now()))
     row = con.execute(
         "SELECT id FROM fact_link WHERE src_id=? AND dst_id=? AND kind=? "
@@ -2367,7 +2477,7 @@ def _link_auto(con: sqlite3.Connection, fid: int, text: str, topic: str = "") ->
             f"GROUP BY fe.fact_id HAVING c>=2 ORDER BY c DESC LIMIT 3",
             (*names, int(fid), *sorted(CONSOLIDATE_KINDS), topic,
              CONTEXTD_LINK_DF_MAX)).fetchall()
-    except sqlite3.Error:
+    except DB_ERRORS:
         return 0
     made = 0
     for row in rows:
@@ -2407,7 +2517,7 @@ async def health():
             ent_rows = con.execute("SELECT COUNT(*) c FROM fact_entity").fetchone()["c"]
             entities_pending = con.execute(
                 "SELECT COUNT(*) c FROM facts WHERE ent_at IS NULL").fetchone()["c"]
-        except sqlite3.Error:
+        except DB_ERRORS:
             ent_rows = entities_pending = None
     finally:
         con.close()
@@ -2424,7 +2534,9 @@ async def health():
         "entities": ent_rows,
         "entities_pending": entities_pending,
         "vectors": bool(EMBED_URL and _vec_ready),
-        "sqlite_vec": _vec_ready,
+        "backend": BACKEND,
+        "sqlite_vec": bool(_vec_ready and BACKEND == "sqlite"),
+        "pgvector": bool(_vec_ready and BACKEND == "postgres"),
         "vec_error": _vec_error,
         "vec_rows": vec_rows,
         "vec_orphans": vec_orphans,
@@ -2436,7 +2548,7 @@ async def health():
         "embed_model_stored": EMBED_MODEL_STORED or None,
         "embed_dim_stored": EMBED_DIM_STORED or None,
         "embed_mismatch": EMBED_MISMATCH,
-        "db": DB_PATH,
+        "db": (PG_DSN.split("@")[-1] if BACKEND == "postgres" else DB_PATH),
     }
 
 
@@ -2708,7 +2820,7 @@ async def reindex(limit: int = Query(100000, ge=1, le=1000000),
             with _lock:
                 try:
                     con.execute("DELETE FROM fact_vec")
-                except sqlite3.Error:
+                except DB_ERRORS:
                     pass
                 _meta_set(con, "embed_model", EMBED_MODEL)
                 _meta_set(con, "embed_dim", EMBED_DIM)
@@ -2799,7 +2911,7 @@ def _ent_channel(con: sqlite3.Connection, q: str, limit: int, skip_f: str,
         "SELECT fe.fact_id, SUM(fe.weight) AS w FROM fact_entity fe "
         "JOIN facts f ON f.id=fe.fact_id "
         f"WHERE fe.entity IN ({ph}) AND fe.weight > 0" + skip_f + valid_f + exp_f +
-        " GROUP BY fe.fact_id ORDER BY w DESC, f.updated_at DESC LIMIT ?",
+        " GROUP BY fe.fact_id ORDER BY w DESC, max(f.updated_at) DESC LIMIT ?",
         (*keys, *vpar, *epar, limit * 3),
     )
     return {int(r["fact_id"]): float(r["w"]) for r in cur}, len(keys)
@@ -2890,12 +3002,33 @@ async def _recall_run(
     try:
         match = _fts_match(q, con)
         if match:
-            cur = con.execute(
-                "SELECT f.*, bm25(facts_fts) AS score FROM facts_fts "
-                "JOIN facts f ON f.id=facts_fts.rowid "
-                "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f + " ORDER BY score LIMIT ?",
-                (match, *vpar_f, *epar_f, max(limit * 3, POOL_MIN)),
-            )
+            if BACKEND == "postgres":
+                # ts_rank_cd не знает IDF.  Сортируем по запросу из более
+                # редких слов (а не по полному OR), иначе «какой»/«не» топят
+                # точный термин.  Совпадение при этом проверяется по полному
+                # match — ни один кандидат не теряется.
+                rank_match = match
+                try:
+                    rk_terms = _rare_terms(q, con, max(rare_df, 2000))
+                    rk = pg_tsquery(rk_terms, prefix=False) if rk_terms else ""
+                    if rk:
+                        rank_match = rk
+                except DB_ERRORS:
+                    pass
+                cur = con.execute(
+                    "SELECT f.*, ts_rank_cd(fs.document, to_tsquery('simple', ?)) AS score "
+                    "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
+                    "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
+                    " ORDER BY score DESC LIMIT ?",
+                    (rank_match, match, *vpar_f, *epar_f, max(limit * 3, POOL_MIN)),
+                )
+            else:
+                cur = con.execute(
+                    "SELECT f.*, bm25(facts_fts) AS score FROM facts_fts "
+                    "JOIN facts f ON f.id=facts_fts.rowid "
+                    "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f + " ORDER BY score LIMIT ?",
+                    (match, *vpar_f, *epar_f, max(limit * 3, POOL_MIN)),
+                )
             for rank, r in enumerate(cur):
                 merged[r["id"]] = [dict(r), fts_w / (60 + rank)]
         else:
@@ -2950,13 +3083,23 @@ async def _recall_run(
         try:
             rare = _rare_terms(q, con, rare_df)
             if rare:
-                rmatch = " OR ".join(f'"{t}"' for t in rare)
-                cur = con.execute(
-                    "SELECT f.* FROM facts_fts JOIN facts f ON f.id=facts_fts.rowid "
-                    "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f +
-                    " ORDER BY bm25(facts_fts) LIMIT ?",
-                    (rmatch, *vpar_f, *epar_f, max(limit * 2, POOL_MIN)),
-                )
+                if BACKEND == "postgres":
+                    rmatch = pg_tsquery(rare, prefix=False)
+                    cur = con.execute(
+                        "SELECT f.*, ts_rank_cd(fs.document, to_tsquery('simple', ?)) AS score "
+                        "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
+                        "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
+                        " ORDER BY score DESC LIMIT ?",
+                        (rmatch, rmatch, *vpar_f, *epar_f, max(limit * 2, POOL_MIN)),
+                    )
+                else:
+                    rmatch = " OR ".join(f'"{t}"' for t in rare)
+                    cur = con.execute(
+                        "SELECT f.* FROM facts_fts JOIN facts f ON f.id=facts_fts.rowid "
+                        "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f +
+                        " ORDER BY bm25(facts_fts) LIMIT ?",
+                        (rmatch, *vpar_f, *epar_f, max(limit * 2, POOL_MIN)),
+                    )
                 for rank, r in enumerate(cur):
                     add = rare_w / (60 + rank)
                     rare_hits += 1
@@ -2978,11 +3121,18 @@ async def _recall_run(
             if not hits and _vec_ready:
                 con = _conn()
                 try:
-                    cur = con.execute(
-                        "SELECT fact_id, distance FROM fact_vec "
-                        "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-                        (struct.pack(f"{len(vec)}f", *vec), max(limit * 2, POOL_MIN)),
-                    )
+                    if BACKEND == "postgres":
+                        cur = con.execute(
+                            "SELECT fact_id, (embedding <-> ?::vector) AS distance "
+                            "FROM fact_vec ORDER BY distance LIMIT ?",
+                            (pg_vec_literal(vec), max(limit * 2, POOL_MIN)),
+                        )
+                    else:
+                        cur = con.execute(
+                            "SELECT fact_id, distance FROM fact_vec "
+                            "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+                            (struct.pack(f"{len(vec)}f", *vec), max(limit * 2, POOL_MIN)),
+                        )
                     hits = [(int(r["fact_id"]), 1.0 - float(r["distance"])) for r in cur]
                 except Exception as exc:
                     print(f"contextd: vector search failed ({exc})", flush=True)
@@ -3267,7 +3417,7 @@ async def _recall_run(
                              [(i["id"],) for i in items])
             hcon.commit()
             hcon.close()
-        except sqlite3.Error as exc:
+        except DB_ERRORS as exc:
             print(f"contextd: hits не обновились ({exc})", flush=True)
 
     return {
@@ -3703,10 +3853,13 @@ async def source_version(path: str = Query(..., min_length=3, max_length=512),
                 prev = old_by_line.get(int(item.source_line or 0))
                 if prev and int(prev["id"]) != fid:
                     con.execute(
-                        "UPDATE facts SET pinned=max(pinned, ?), hits=max(hits, ?), "
+                        "UPDATE facts SET "
+                        "pinned=CASE WHEN ? > pinned THEN ? ELSE pinned END, "
+                        "hits=CASE WHEN ? > hits THEN ? ELSE hits END, "
                         "source_hash=CASE WHEN ?<>'' THEN ? ELSE source_hash END "
                         "WHERE id=?",
-                        (int(prev["pinned"] or 0), int(prev["hits"] or 0),
+                        (int(prev["pinned"] or 0), int(prev["pinned"] or 0),
+                         int(prev["hits"] or 0), int(prev["hits"] or 0),
                          digest, digest, fid),
                     )
             new_ids = {fid for _, fid in pairs}
@@ -4013,7 +4166,8 @@ def doctor():
         live = con.execute("SELECT count(*) c FROM facts WHERE invalid_at IS NULL"
                           ).fetchone()["c"]
         keys = con.execute("SELECT count(*) c FROM fact_keys").fetchone()["c"]
-        fts = con.execute("SELECT count(*) c FROM facts_fts").fetchone()["c"]
+        fts = (facts if BACKEND == "postgres" else
+               con.execute("SELECT count(*) c FROM facts_fts").fetchone()["c"])
         add("facts_keys", keys == facts, f"фактов {facts}, ключей {keys}",
             "ключи теряются при удалении мимо API: переиндексация "
             "POST /reindex?force=true или починка миграцией")
@@ -4086,10 +4240,18 @@ def doctor():
             "GET /stale — список, POST /verify confirm|outdated — решение", False)
 
         size_mb = 0
-        try:
-            size_mb = round(os.path.getsize(DB_PATH) / (1024 * 1024), 1)
-        except OSError:
-            pass
+        if BACKEND == "postgres":
+            try:
+                size_mb = round(float(con.execute(
+                    "SELECT pg_database_size(current_database()) sz").fetchone()["sz"])
+                    / (1024 * 1024), 1)
+            except DB_ERRORS:
+                pass
+        else:
+            try:
+                size_mb = round(os.path.getsize(DB_PATH) / (1024 * 1024), 1)
+            except OSError:
+                pass
         add("size", True, f"база {size_mb} МБ, фактов {facts}, живых {live}",
             "рост базы — очередь и следы хода: смотреть /health прошлых дней", False)
     finally:
@@ -4461,9 +4623,11 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
     con = _conn()
     groups, victims = [], []
     try:
+        ids_sql = ("string_agg(CAST(fact_id AS TEXT), ',' ORDER BY fact_id)"
+                   if BACKEND == "postgres" else "group_concat(fact_id)")
         groups = con.execute(
-            "SELECT nkey, count(*) c, group_concat(fact_id) ids FROM fact_keys "
-            "GROUP BY nkey HAVING c > 1 ORDER BY c DESC LIMIT ?", (limit,)
+            f"SELECT nkey, count(*) c, {ids_sql} ids FROM fact_keys "
+            "GROUP BY nkey HAVING count(*) > 1 ORDER BY count(*) DESC LIMIT ?", (limit,)
         ).fetchall()
         for g in groups:
             ids = [int(x) for x in str(g["ids"]).split(",") if x]
@@ -4510,9 +4674,9 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
                 except Exception:
                     pass
                 con.commit()
-            con.execute("INSERT INTO facts_fts(facts_fts) VALUES('optimize')")
-            con.commit()
+            if BACKEND != "postgres":
+                con.execute("INSERT INTO facts_fts(facts_fts) VALUES('optimize')")
+                con.commit()
     finally:
         con.close()
     return {"ok": True, "dry_run": False, "deleted": len(victims), "groups": len(groups)}
-

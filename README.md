@@ -372,6 +372,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now contextd
 | `docs/architecture.md` | устройство службы, потоки данных, границы слоёв |
 | `docs/api.md` | параметры и ответы эндпоинтов |
 | `docs/storage.md` | схема базы, миграции, объёмы |
+| `docs/postgres.md` | подготовленный бэкенд PostgreSQL + pgvector, миграция и ограничения |
 | `docs/retrieval.md` | каналы поиска, RRF, бюджет, дедупликация выдачи |
 | `docs/writing.md` | правила записи, приоритеты, окна валидности |
 | `docs/ingestion.md` | индексаторы и очередь событий |
