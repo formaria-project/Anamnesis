@@ -1,8 +1,9 @@
 # PostgreSQL + pgvector
 
-Ветка `feat/postgres-pgvector` — подготовленный, но **не включённый по умолчанию**
-переезд хранилища contextd со SQLite на PostgreSQL 16 + pgvector. SQLite-режим
-остаётся прежним: без `CONTEXTD_BACKEND=postgres` код работает по-старому.
+Ветка `feat/postgres-pgvector` — переезд хранилища contextd со SQLite на
+PostgreSQL 16 + pgvector. **21.12.2026 боевой contextd переключён на PostgreSQL**;
+SQLite-режим остаётся в коде как путь отката и режим по умолчанию: без
+`CONTEXTD_BACKEND=postgres` сервис работает по-старому.
 
 ## Исходная точка
 
@@ -57,6 +58,24 @@
 5. Откат: остановить сервис, вернуть `CONTEXTD_BACKEND=sqlite` (и `CONTEXTD_DB`),
    перезапустить. SQLite-файл за время миграции не изменяется.
 
+## Фактическое переключение 21.12.2026
+
+- Контейнер `contextd-pg` (`pgvector/pgvector:pg16`) слушает `127.0.0.1:5433`,
+  данные в `/srv/contextd-pg`; пароль и DSN лежат в `/etc/contextd/contextd.env`
+  (режим 640).
+- Перед переключением запись была остановлена (contextd — SIGSTOP, ctxagent —
+  docker stop), снят финальный согласованный снимок
+  `/srv/contextd/backup-manual/context-final-before-pg-20261221-132540.db`
+  (770.3 МБ, `PRAGMA quick_check = ok`). Импорт занял 139.3 с, все проверки
+  мигратора прошли.
+- Бэкапы исходного кода/env: `/home/user/dsh-mem-pg/cutover/*.pre-pg-20261221-132540`.
+- После переключения `/health` отдаёт `backend: postgres`, `pgvector: true`,
+  факты 128 330, векторы 38 866; `/doctor` — `healthy: true`.
+- **ctxagent переведён на HTTP-only**: `search()` вызывает contextd
+  `/recall` с `fts_w=1, vec_w=ent_w=rare_w=0`, `stats()` — новый
+  `GET /stats`; прямой SQLite в нём больше не используется. Это важно, потому
+  что раньше `memory_search` и `memory_stats` читали `/data/context.db`.
+
 ## Схема
 
 `server/pg_store.py` создаёт:
@@ -105,26 +124,31 @@ App-логика (RRF, приоритеты, окна валидности, де
 - API на PostgreSQL: `/health`, `/recall`, `/remember` (inserted → duplicate),
   `/forget` по id и теме (чистит `fact_search`, `fact_keys` и т.д.),
   `/stale`, `/conflicts`, `/consolidation`, `/maintenance`, `/history`.
+- После cutover на боевой базе проверены `/stats`, `ctxagent /health`,
+  `/search` (лексический и гибридный), `/recall_hook`, `/doctor`, а также
+  запись/удаление факта с сущностями (IP:port) — счётчики вернулись к
+  128 330/38 866, сирот нет.
 - Из 128 330 строк `facts` у 16 старых записей `kind=tool/code` в `text`
   есть байты NUL. PostgreSQL `text` их не принимает; мигратор заменяет NUL
   на пробел и сообщает об этом. Смысл строк сохраняется.
 
-## Известные ограничения и что сделать до боевого включения
+## Ограничения после включения
 
 - **Ранжирование FTS отличается.** `ts_rank_cd` не знает IDF, поэтому в recall
   сортировка FTS-канала для PostgreSQL строится по запросу из редких слов
   (`_rare_terms(..., max_df≥2000)`), а совпадение проверяется по полному
   `match`; это вернуло релевантную выдачу на контрольных запросах, но
-  **точный порядок выдачи не совпадает с SQLite bm25**. Нужно прогнать
-  `bench/gold_real.py` / `bench/gold-200.json` на PostgreSQL-копии и
-  зафиксировать метрики до переключения прода.
+  **точный порядок выдачи не совпадает с SQLite bm25**. Полноценный прогон
+  `bench/gold_real.py` / `bench/gold-200.json` на PostgreSQL-копии ещё не
+  зафиксирован — это следующий шаг проверки качества поиска.
 - `pg_trgm`/unaccent не подключены: поиск с опечатками и диакритикой может
   отличаться от SQLite FTS5.
-- Нет автоматического переключения и обратной синхронизации: после cutover
-  источник истины — только PostgreSQL. Пока сервис работает на SQLite,
-  PostgreSQL-копия — замороженный снимок для тестов.
-- По умолчанию остаётся `CONTEXTD_BACKEND=sqlite`; перевод прода — отдельный
-  шаг с остановкой записи, снимком, миграцией, проверкой и перезапуском.
+- Нет обратной синхронизации: после cutover источник истины — только
+  PostgreSQL. Возврат на SQLite вернёт состояние на момент финального снимка
+  и потеряет записи, сделанные после переключения.
+- При проблемах с записью на PostgreSQL: сверить `journalctl -u contextd`,
+  `/health`, `backend`; путь отката — вернуть env из
+  `/home/user/dsh-mem-pg/cutover/contextd.env.pre-pg-*` и перезапустить.
 
 ## Миграция и бэкапы PostgreSQL
 

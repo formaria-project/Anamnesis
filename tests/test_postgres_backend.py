@@ -48,10 +48,14 @@ def test_health_and_doctor_on_postgres(api):
     assert h["facts"] == 0 and h["vec_rows"] == 0
     d = api.get("/doctor").json()
     assert d["healthy"] is True, [c for c in d["checks"] if not c["ok"]]
+    s = api.get("/stats").json()
+    assert s["facts"] == 0 and s["pinned"] == 0 and s["topics"] == []
 
 
 def test_remember_duplicate_recall_and_forget(api):
-    text = "zzpgintegration уникальный факт про PostgreSQL бэкенд"
+    # IP:port exercises _index_entities / ON CONFLICT(fact_id,entity), where
+    # PostgreSQL rejects an unqualified target column in an UPSERT expression.
+    text = "zzpgintegration уникальный факт про PostgreSQL бэкенд на 10.20.30.40:65535"
     r1 = api.post("/remember", json={"text": text, "topic": "test/pg", "kind": "fact"})
     assert r1.status_code == 200
     j1 = r1.json()
@@ -61,6 +65,10 @@ def test_remember_duplicate_recall_and_forget(api):
     r2 = api.post("/remember", json={"text": text, "topic": "test/pg", "kind": "fact"})
     assert r2.json()["action"] == "duplicate"
     assert r2.json()["id"] == fid
+
+    s = api.get("/stats").json()
+    assert s["facts"] == 1 and s["pinned"] == 0
+    assert s["topics"] == [["test/pg", 1]]
 
     r = api.get("/recall", params={"q": "zzpgintegration PostgreSQL", "limit": 5,
                                    "track_hits": "false"})
@@ -74,6 +82,8 @@ def test_remember_duplicate_recall_and_forget(api):
                            (fid,)).fetchone()["c"] == 1
         assert con.execute("SELECT count(*) c FROM facts WHERE id=?",
                            (fid,)).fetchone()["c"] == 1
+        assert con.execute("SELECT count(*) c FROM fact_entity WHERE fact_id=?",
+                           (fid,)).fetchone()["c"] >= 1
     finally:
         con.close()
 

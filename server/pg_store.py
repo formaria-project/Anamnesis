@@ -78,40 +78,100 @@ class PgConnection:
     def execute(self, sql: str, params=()):
         cur = self._conn.cursor()
         try:
-            if params is None:
-                params = ()
-            cur.execute(self._translate(sql), params)
-            desc = cur.description
-            rows = [PgRow(r) for r in cur.fetchall()] if desc is not None else []
-            rc = cur.rowcount
-        except Exception:
-            # SQLite's caller often catches sqlite3.Error and runs a fallback
-            # query on the same connection.  PostgreSQL otherwise leaves the
-            # transaction aborted, making every later statement fail with
-            # InFailedSqlTransaction; roll back before propagating.
             try:
-                self._conn.rollback()
+                cur.execute("SAVEPOINT ctxd_stmt")
+            except Exception:
+                self._full_rollback()
+                raise
+            try:
+                if params is None:
+                    params = ()
+                cur.execute(self._translate(sql), params)
+                desc = cur.description
+                rows = [PgRow(r) for r in cur.fetchall()] if desc is not None else []
+                rc = cur.rowcount
+            except Exception:
+                # SQLite callers sometimes catch sqlite3.Error and continue
+                # (for example try FTS table -> fallback query).  PostgreSQL
+                # aborts the whole transaction on error, so recover only this
+                # statement via a savepoint and preserve earlier uncommitted
+                # writes.  Rolling back the entire transaction here would
+                # silently lose a successful INSERT when a later optional
+                # step fails.
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+                self._recover_statement_savepoint()
+                raise
+            try:
+                cur.execute("RELEASE SAVEPOINT ctxd_stmt")
+            except Exception:
+                self._recover_statement_savepoint()
+                raise
+        finally:
+            try:
+                cur.close()
             except Exception:
                 pass
-            raise
-        finally:
-            cur.close()
         return PgResult(rows, rc if rc is not None else -1)
 
     def executemany(self, sql: str, seq):
         cur = self._conn.cursor()
         try:
-            cur.executemany(self._translate(sql), seq)
-            rc = cur.rowcount
-        except Exception:
+            try:
+                cur.execute("SAVEPOINT ctxd_stmt")
+            except Exception:
+                self._full_rollback()
+                raise
+            try:
+                cur.executemany(self._translate(sql), seq)
+                rc = cur.rowcount
+            except Exception:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+                self._recover_statement_savepoint()
+                raise
+            try:
+                cur.execute("RELEASE SAVEPOINT ctxd_stmt")
+            except Exception:
+                self._recover_statement_savepoint()
+                raise
+        finally:
+            try:
+                cur.close()
+            except Exception:
+                pass
+        return PgResult([], rc if rc is not None else -1)
+
+    def _full_rollback(self):
+        if not self._conn.closed:
             try:
                 self._conn.rollback()
             except Exception:
                 pass
-            raise
+
+    def _recover_statement_savepoint(self):
+        """ROLLBACK TO SAVEPOINT restores the transaction to just before one
+        failed statement; then RELEASE removes it.  Fall back to full rollback
+        only if the savepoint itself is gone."""
+        rb = self._conn.cursor()
+        try:
+            try:
+                rb.execute("ROLLBACK TO SAVEPOINT ctxd_stmt")
+                rb.execute("RELEASE SAVEPOINT ctxd_stmt")
+            except Exception:
+                try:
+                    self._conn.rollback()
+                except Exception:
+                    pass
         finally:
-            cur.close()
-        return PgResult([], rc if rc is not None else -1)
+            try:
+                rb.close()
+            except Exception:
+                pass
 
     def executescript(self, script: str):
         cur = self._conn.cursor()

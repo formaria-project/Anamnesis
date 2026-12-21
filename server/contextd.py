@@ -764,7 +764,8 @@ def _index_entities(con: sqlite3.Connection, fact_id: int, text: str) -> int:
         con.executemany(
         "INSERT INTO fact_entity(fact_id,entity,etype,weight) VALUES(?,?,?,?) "
         "ON CONFLICT(fact_id,entity) DO UPDATE SET "
-        "weight=CASE WHEN excluded.weight > weight THEN excluded.weight ELSE weight END",
+        "weight=CASE WHEN excluded.weight > fact_entity.weight "
+        "THEN excluded.weight ELSE fact_entity.weight END",
             rows)
     con.execute("UPDATE facts SET ent_at=? WHERE id=?", (_now(), fact_id))
     return len(rows)
@@ -2474,7 +2475,7 @@ def _link_auto(con: sqlite3.Connection, fid: int, text: str, topic: str = "") ->
             f"WHERE fe.entity IN ({marks}) AND fe.fact_id<>? AND f.invalid_at IS NULL "
             f"AND f.kind IN (?,?,?,?) AND f.topic=? "
             f"AND (SELECT count(*) FROM fact_entity x WHERE x.entity=fe.entity) <= ? "
-            f"GROUP BY fe.fact_id HAVING c>=2 ORDER BY c DESC LIMIT 3",
+            f"GROUP BY fe.fact_id HAVING count(*)>=2 ORDER BY count(*) DESC LIMIT 3",
             (*names, int(fid), *sorted(CONSOLIDATE_KINDS), topic,
              CONTEXTD_LINK_DF_MAX)).fetchall()
     except DB_ERRORS:
@@ -2549,6 +2550,36 @@ async def health():
         "embed_dim_stored": EMBED_DIM_STORED or None,
         "embed_mismatch": EMBED_MISMATCH,
         "db": (PG_DSN.split("@")[-1] if BACKEND == "postgres" else DB_PATH),
+    }
+
+
+@app.get("/stats", dependencies=[Depends(require_token)])
+def stats(topics: int | None = Query(None)):
+    """Счётчики и темы для MCP-фасада: тот же контракт, что у ctxagent.stats().
+
+    Раньше ctxagent читал эти числа из SQLite напрямую. После переезда на
+    PostgreSQL источник один — этот HTTP-эндпоинт. ``topics<=0`` означает все
+    темы (ctxagent отдаёт по умолчанию верхние 40, чтобы не раздувать контекст).
+    """
+    con = _conn()
+    try:
+        total = int(con.execute("SELECT count(*) c FROM facts").fetchone()["c"])
+        pinned = int(con.execute(
+            "SELECT count(*) c FROM facts WHERE pinned=1").fetchone()["c"])
+        rows = con.execute(
+            "SELECT topic, count(*) c FROM facts GROUP BY topic "
+            "ORDER BY count(*) DESC").fetchall()
+    finally:
+        con.close()
+    limit = 40 if topics is None else int(topics)
+    shown = rows if limit <= 0 else rows[:limit]
+    return {
+        "ok": True,
+        "facts": total,
+        "pinned": pinned,
+        "topics": [[row["topic"], int(row["c"])] for row in shown],
+        "topics_total": len(rows),
+        "topics_shown": len(shown),
     }
 
 
