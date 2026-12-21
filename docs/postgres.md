@@ -86,6 +86,19 @@ App-логика (RRF, приоритеты, окна валидности, де
 ## Что проверено
 
 - Все 233 теста SQLite-режима проходят без изменений.
+- Интеграционные тесты PostgreSQL: `tests/test_postgres_backend.py` (6 тестов —
+  health/doctor, remember → duplicate → recall → forget, длинный текст >
+  2704 байт, pgvector upsert/neighbors, триггер поиска при UPDATE,
+  `source_version` через `RETURNING id`). Запуск:
+
+  ```bash
+  CONTEXTD_BACKEND=postgres \
+  CONTEXTD_TEST_PG_DSN='postgresql://contextd:pass@127.0.0.1:5433/contextd_test' \
+  .venv/bin/python -m pytest -q tests/test_postgres_backend.py
+  ```
+
+  Без `CONTEXTD_TEST_PG_DSN` этот модуль пропускается, обычный `pytest -q`
+  остаётся чисто SQLite-набором.
 - Полный импорт снимка боевой базы: совпадают количества всех 15 таблиц,
   суммы id/длины/флагов `facts`, число векторов 38 866, `fact_search` 128 330,
   `/doctor` — `healthy: true`.

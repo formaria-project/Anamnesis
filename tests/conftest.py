@@ -15,6 +15,10 @@ _TMP = tempfile.mkdtemp(prefix="contextd-test-")
 os.environ["CONTEXTD_DB"] = os.path.join(_TMP, "context.db")
 os.environ["CONTEXTD_TOKEN"] = ""
 os.environ.pop("CONTEXTD_EMBED_URL", None)
+# PostgreSQL integration tests opt in explicitly:
+#   CONTEXTD_BACKEND=postgres CONTEXTD_TEST_PG_DSN=... pytest tests/test_postgres_backend.py
+if os.environ.get("CONTEXTD_BACKEND") == "postgres":
+    os.environ.setdefault("CONTEXTD_PG_DSN", os.environ.get("CONTEXTD_TEST_PG_DSN", ""))
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -59,4 +63,3 @@ def client():
 @pytest.fixture()
 def mod():
     return contextd
-
