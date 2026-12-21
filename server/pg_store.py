@@ -210,19 +210,20 @@ def pg_vec_literal(vec) -> str:
 
 
 def pg_tsquery(terms, prefix: bool = False) -> str:
-    """Build a safe OR tsquery from simple words/phrases.
+    """Build a safe OR tsquery, letting PostgreSQL tokenize each term itself.
 
-    Each phrase is joined with the phrase operator (<->).  ``prefix=True``
-    attaches :* to the last lexeme of every phrase.  Terms are already
-    sanitised by contextd, but quote apostrophes defensively.
+    Do NOT split ``gosuslugi.ru`` or ``steps.append`` in Python: the simple
+    parser keeps dotted host/identifier tokens as one lexeme, and splitting
+    them changes a hit into a misses phrase.  Quoting the whole term and
+    letting ``to_tsquery`` parse it reproduces exactly the document lexemes
+    (underscored identifiers still split into the same adjacent phrase).
     """
     parts = []
     for term in terms:
-        words = re.findall(r"\w+", str(term), re.UNICODE)
-        if not words:
+        raw = str(term).strip()
+        if not raw:
             continue
-        quoted = ["'" + w.replace("'", "''") + "'" for w in words]
-        piece = " <-> ".join(quoted)
+        piece = "'" + raw.replace("'", "''") + "'"
         if prefix:
             piece += ":*"
         parts.append(piece)

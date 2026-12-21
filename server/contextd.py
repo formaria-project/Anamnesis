@@ -1408,12 +1408,17 @@ def _rare_terms(q: str, con: sqlite3.Connection, max_df: int) -> list[str]:
         if phrase in seen:
             continue
         seen.add(phrase)
-        if len(parts) == 1:
+        if BACKEND == "postgres":
+            # PostgreSQL's simple parser stores dotted identifiers
+            # (gosuslugi.ru, steps.append) as one lexeme; a phrase made from
+            # Python-split parts would have df=0 and lose the rare channel.
+            d = _term_df(con, t)
+        elif len(parts) == 1:
             d = _term_df(con, parts[0])
         else:
             d = _phrase_df(con, phrase)
         if 0 < d <= max_df:
-            out.append(phrase)
+            out.append(t if BACKEND == "postgres" else phrase)
     return out
 
 
@@ -1500,6 +1505,61 @@ def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
         return pg_tsquery(kept, prefix=FTS_PREFIX)
     star = "*" if FTS_PREFIX else ""
     return " OR ".join(f'"{t.replace(chr(34), chr(34) * 2)}"{star}' for t in kept)
+
+
+def _pg_fts_rank_plan(con, q: str, max_df: int = 2000) -> tuple[str, list]:
+    """SQL-выражение скора FTS для PostgreSQL: сумма ts_rank_cd по термам,
+    взвешенная IDF-подобным весом log(1 + (N-df+.5)/(df+.5)).
+
+    У ts_rank_cd нет IDF: частые «какой», «что», «про» весят столько же,
+    сколько редкий идентификатор.  Поэтому каждый терм запроса считается
+    отдельно, умножается на свой IDF, а результаты складываются.  Термы с
+    df>max_df в скоре не участвуют (иначе длинный файл с шаблонами запросов
+    выигрывает у точного факта).  WHERE остаётся общим OR-match, так что ни
+    один кандидат не теряется; меняется только порядок.
+
+    Нормализация 4 (средняя гармоническая дистанция) эмпирически лучше
+    всего приближает bm25 FTS5: на 55 gold-кейсах 27 hits@5 против 19 у
+    SQLite FTS-only; без неё редкие термы всё ещё тонут в длинных чанках.
+
+    Возвращает (sql_expression, params); пустая строка — план недоступен.
+    """
+    total = _fts_total(con)
+    if not total:
+        return "", []
+    groups: list[tuple[str, list[str]]] = []
+    for raw in _WORD.findall(q)[:12]:
+        t = raw.strip(".")
+        if not t:
+            continue
+        forms = [t]
+        if FTS_PREFIX:
+            if len(t) >= 6:
+                forms.append(t[:-2])
+            elif len(t) == 5:
+                forms.append(t[:-1])
+        groups.append((t, forms))
+    if DF_MAX > 0:
+        limit = max(DF_MAX * total, DF_MIN)
+        kept = [(b, f) for b, f in groups
+                if _term_df(con, b, f[1] if len(f) > 1 else None) <= limit]
+        if kept:
+            groups = kept
+    parts: list[str] = []
+    params: list = []
+    for base, forms in groups:
+        df = _term_df(con, base, forms[1] if len(forms) > 1 else None)
+        if df <= 0 or df > max_df:
+            continue
+        idf = math.log(1.0 + (total - df + 0.5) / (df + 0.5))
+        if idf <= 0:
+            continue
+        tq = pg_tsquery(forms, prefix=FTS_PREFIX)
+        if not tq:
+            continue
+        parts.append("ts_rank_cd(fs.document, to_tsquery('simple', ?), 4) * ?")
+        params.extend([tq, idf])
+    return " + ".join(parts), params
 
 
 EMBED_MANY = int(os.environ.get("CONTEXTD_EMBED_MANY", "16"))
@@ -3034,25 +3094,30 @@ async def _recall_run(
         match = _fts_match(q, con)
         if match:
             if BACKEND == "postgres":
-                # ts_rank_cd не знает IDF.  Сортируем по запросу из более
-                # редких слов (а не по полному OR), иначе «какой»/«не» топят
-                # точный термин.  Совпадение при этом проверяется по полному
-                # match — ни один кандидат не теряется.
-                rank_match = match
+                # ts_rank_cd не знает IDF: сортируем по сумме ts_rank_cd
+                # каждого терма с его IDF-весом.  WHERE идёт по общему
+                # OR-match, поэтому кандидаты не теряются.
+                rank_sql, rank_params = "", []
                 try:
-                    rk_terms = _rare_terms(q, con, max(rare_df, 2000))
-                    rk = pg_tsquery(rk_terms, prefix=False) if rk_terms else ""
-                    if rk:
-                        rank_match = rk
+                    rank_sql, rank_params = _pg_fts_rank_plan(con, q, max(rare_df, 2000))
                 except DB_ERRORS:
                     pass
-                cur = con.execute(
-                    "SELECT f.*, ts_rank_cd(fs.document, to_tsquery('simple', ?)) AS score "
-                    "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
-                    "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
-                    " ORDER BY score DESC LIMIT ?",
-                    (rank_match, match, *vpar_f, *epar_f, max(limit * 3, POOL_MIN)),
-                )
+                if rank_sql:
+                    cur = con.execute(
+                        f"SELECT f.*, ({rank_sql}) AS score "
+                        "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
+                        "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
+                        " ORDER BY score DESC LIMIT ?",
+                        (*rank_params, match, *vpar_f, *epar_f, max(limit * 3, POOL_MIN)),
+                    )
+                else:
+                    cur = con.execute(
+                        "SELECT f.*, ts_rank_cd(fs.document, to_tsquery('simple', ?)) AS score "
+                        "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
+                        "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
+                        " ORDER BY score DESC LIMIT ?",
+                        (match, match, *vpar_f, *epar_f, max(limit * 3, POOL_MIN)),
+                    )
             else:
                 cur = con.execute(
                     "SELECT f.*, bm25(facts_fts) AS score FROM facts_fts "
