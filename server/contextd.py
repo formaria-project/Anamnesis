@@ -535,6 +535,9 @@ PRIO_W = float(os.environ.get("CONTEXTD_PRIO_W", "1.0"))
 # Канал редких термов: вес и порог «редкости» (в записях базы).
 RARE_W = float(os.environ.get("CONTEXTD_RARE_W", "1.0"))
 RARE_DF = int(os.environ.get("CONTEXTD_RARE_DF", "20"))
+# FTS-скоринг PostgreSQL: термы чаще этого df не участвуют в IDF-сумме.
+# 2000 подобрано на gold-200: частые «какой/про/что» иначе топят редкий терм.
+PG_RANK_DF = int(os.environ.get("CONTEXTD_PG_RANK_DF", "2000"))
 RECENCY_DAYS = float(os.environ.get("CONTEXTD_RECENCY_DAYS", "14"))
 CHAT_W = float(os.environ.get("CONTEXTD_CHAT_W", "1.0"))
 # Лимит обрезки для чанков истории чата. Замер 09.12.2026 на 50 реальных
@@ -1548,13 +1551,15 @@ def _pg_fts_rank_plan(con, q: str, max_df: int = 2000) -> tuple[str, list]:
     parts: list[str] = []
     params: list = []
     for base, forms in groups:
-        df = _term_df(con, base, forms[1] if len(forms) > 1 else None)
+        # Для скора берём только полное слово, без усечённой основы: форма
+        # с :* расширяет совпадение, но размывает IDF-вес rare-term'ов.
+        df = _term_df(con, base)
         if df <= 0 or df > max_df:
             continue
         idf = math.log(1.0 + (total - df + 0.5) / (df + 0.5))
         if idf <= 0:
             continue
-        tq = pg_tsquery(forms, prefix=FTS_PREFIX)
+        tq = pg_tsquery([base], prefix=False)
         if not tq:
             continue
         parts.append("ts_rank_cd(fs.document, to_tsquery('simple', ?), 4) * ?")
@@ -3099,7 +3104,7 @@ async def _recall_run(
                 # OR-match, поэтому кандидаты не теряются.
                 rank_sql, rank_params = "", []
                 try:
-                    rank_sql, rank_params = _pg_fts_rank_plan(con, q, max(rare_df, 2000))
+                    rank_sql, rank_params = _pg_fts_rank_plan(con, q, max(rare_df, PG_RANK_DF))
                 except DB_ERRORS:
                     pass
                 if rank_sql:
