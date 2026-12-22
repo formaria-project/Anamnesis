@@ -538,6 +538,16 @@ RARE_DF = int(os.environ.get("CONTEXTD_RARE_DF", "20"))
 # FTS-скоринг PostgreSQL: термы чаще этого df не участвуют в IDF-сумме.
 # 2000 подобрано на gold-200: частые «какой/про/что» иначе топят редкий терм.
 PG_RANK_DF = int(os.environ.get("CONTEXTD_PG_RANK_DF", "2000"))
+# BM25-переранжирование top60 PostgreSQL FTS.  ts_rank_cd*IDF даёт мало
+# уровней скора (десятки документов с одинаковым score), к тому же norm=4
+# наказывает повторения термов.  Здесь считается формула FTS5 bm25() по тем же
+# позициям tsvector; проверено на gold-200, отключается CONTEXTD_PG_BM25_RERANK=0.
+PG_BM25_RERANK = os.environ.get("CONTEXTD_PG_BM25_RERANK", "1") not in ("0", "false", "no", "")
+PG_BM25_CANDIDATES = int(os.environ.get("CONTEXTD_PG_BM25_CANDIDATES", "200"))
+PG_BM25_AVGDL = float(os.environ.get("CONTEXTD_PG_BM25_AVGDL", "93.29330631964467"))
+PG_BM25_K1 = float(os.environ.get("CONTEXTD_PG_BM25_K1", "1.2"))
+PG_BM25_B = float(os.environ.get("CONTEXTD_PG_BM25_B", "0.75"))
+_PG_BM25_INFO: dict[tuple[str, str, bool], tuple[float, list[str], float]] = {}
 RECENCY_DAYS = float(os.environ.get("CONTEXTD_RECENCY_DAYS", "14"))
 CHAT_W = float(os.environ.get("CONTEXTD_CHAT_W", "1.0"))
 # Лимит обрезки для чанков истории чата. Замер 09.12.2026 на 50 реальных
@@ -1565,6 +1575,121 @@ def _pg_fts_rank_plan(con, q: str, max_df: int = 2000) -> tuple[str, list]:
         parts.append("ts_rank_cd(fs.document, to_tsquery('simple', ?), 4) * ?")
         params.extend([tq, idf])
     return " + ".join(parts), params
+
+
+def _pg_bm25_form_info(con, form: str, total: int, prefix: bool = True) -> tuple[list[str], float]:
+    """Лексемы pref-формы запроса и её IDF по FTS5-формуле.
+
+    Форма ``state.json`` в PostgreSQL — один lexeme, а ``NUT_DEPTH`` — фраза
+    из двух.  Поэтому не угадываем разбиение, а просим PostgreSQL разобрать
+    ту же самую pref-форму и сохраняем порядок лексем для фразового tf.
+    """
+    key = (_db_key(con), form, bool(prefix))
+    now = time.monotonic()
+    hit = _PG_BM25_INFO.get(key)
+    if hit and now - hit[0] < _DF_TTL:
+        return hit[1], hit[2]
+    expr = pg_tsquery([form], prefix=prefix)
+    row = con.execute(
+        "SELECT to_tsquery('simple', ?)::text AS q", (expr,)).fetchone()
+    qtext = str(row["q"] if row else "")
+    parts = [m.replace("''", "'").lower()
+             for m in re.findall(r"'((?:[^']|'')*)'", qtext)]
+    parts = [p for p in parts if p]
+    nhit = _pg_term_count(con, form, prefix=prefix) if parts else 0
+    if nhit:
+        idf = math.log((total - nhit + 0.5) / (nhit + 0.5))
+        if idf <= 0:
+            idf = 1e-6
+    else:
+        idf = 0.0
+    if len(_PG_BM25_INFO) >= _DF_CACHE_MAX:
+        _PG_BM25_INFO.clear()
+    _PG_BM25_INFO[key] = (now, parts, idf)
+    return parts, idf
+
+
+def _pg_bm25_rerank(con, q: str, rows: list, avgdl: float | None = None,
+                    prefix_forms: bool = True) -> list:
+    """Переставить пул PostgreSQL FTS по BM25 (k1=1.2,b=0.75), как FTS5.
+
+    Кандидаты уже выбраны прежним OR-запросом (полный GIN-пул не теряется:
+    меняется только порядок внутри переданного пула).  tf и длина документа
+    берутся из позиций tsvector.  Формулы запроса те же, что у FTS5: полное
+    слово и усечённая основа — отдельные pref-фразы, их вклады складываются.
+    """
+    if not rows or not q.strip():
+        return rows
+    total = _fts_total(con)
+    if not total:
+        return rows
+    forms: list[tuple[list[str], float]] = []
+    for raw in _WORD.findall(q)[:12]:
+        base = raw.strip(".")
+        if not base:
+            continue
+        variants = [base]
+        if prefix_forms and FTS_PREFIX:
+            if len(base) >= 6:
+                variants.append(base[:-2])
+            elif len(base) == 5:
+                variants.append(base[:-1])
+        for form in variants:
+            parts, idf = _pg_bm25_form_info(con, form, total, prefix=prefix_forms)
+            if parts and idf > 0:
+                forms.append((parts, idf))
+    if not forms:
+        return rows
+    ids = [int(r["id"]) for r in rows]
+    marks = ",".join("?" for _ in ids)
+    tok_rows = con.execute(
+        "SELECT fs.fact_id, u.lexeme, u.positions FROM fact_search fs, "
+        "LATERAL unnest(fs.document) u WHERE fs.fact_id IN (" + marks + ")",
+        tuple(ids)).fetchall()
+    docs: dict[int, dict[str, list[int]]] = {}
+    for tr in tok_rows:
+        docs.setdefault(int(tr["fact_id"]), {})[tr["lexeme"]] = list(tr["positions"] or [])
+    av = PG_BM25_AVGDL if avgdl is None else float(avgdl)
+    k1, b = PG_BM25_K1, PG_BM25_B
+    scored: list[tuple[float, int, dict]] = []
+    for old, row in enumerate(rows):
+        fid = int(row["id"])
+        lexmap = docs.get(fid, {})
+        dl = sum(len(v) for v in lexmap.values()) or 1
+        posmap: dict[int, set[str]] = {}
+        for lex, poss in lexmap.items():
+            for p in poss:
+                posmap.setdefault(int(p), set()).add(lex)
+        score = 0.0
+        for parts, idf in forms:
+            if len(parts) == 1:
+                pref = parts[0]
+                if prefix_forms:
+                    tf = sum(len(poss) for lex, poss in lexmap.items()
+                             if lex.startswith(pref))
+                else:
+                    tf = len(lexmap.get(pref, ()))
+            else:
+                tf = 0
+                n = len(parts)
+                for st in range(1, (max(posmap) if posmap else 0) - n + 2):
+                    ok = True
+                    for j, part in enumerate(parts):
+                        at = posmap.get(st + j)
+                        if not at or not any(
+                                lex.startswith(part) if prefix_forms else lex == part
+                                for lex in at):
+                            ok = False
+                            break
+                    if ok:
+                        tf += 1
+            if tf > 0:
+                score += idf * (tf * (k1 + 1.0)) / (
+                    tf + k1 * (1.0 - b + b * dl / av))
+        scored.append((score, old, row))
+    # При равном BM25 сохраняем прежний порядок PostgreSQL (детерминированно).
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [row for _score, _old, row in scored]
 
 
 EMBED_MANY = int(os.environ.get("CONTEXTD_EMBED_MANY", "16"))
@@ -3098,6 +3223,11 @@ async def _recall_run(
     try:
         match = _fts_match(q, con)
         if match:
+            fts_pool = max(limit * 3, POOL_MIN)
+            # BM25 переранжирует более широкий старый пул, но в RRF отдаёт
+            # только те же 60 строк: интерфейс канала и его вес не меняются.
+            cand_limit = (max(fts_pool, PG_BM25_CANDIDATES)
+                          if BACKEND == "postgres" and PG_BM25_RERANK else fts_pool)
             if BACKEND == "postgres":
                 # ts_rank_cd не знает IDF: сортируем по сумме ts_rank_cd
                 # каждого терма с его IDF-весом.  WHERE идёт по общему
@@ -3112,16 +3242,16 @@ async def _recall_run(
                         f"SELECT f.*, ({rank_sql}) AS score "
                         "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
                         "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
-                        " ORDER BY score DESC LIMIT ?",
-                        (*rank_params, match, *vpar_f, *epar_f, max(limit * 3, POOL_MIN)),
+                        " ORDER BY score DESC, f.id LIMIT ?",
+                        (*rank_params, match, *vpar_f, *epar_f, cand_limit),
                     )
                 else:
                     cur = con.execute(
                         "SELECT f.*, ts_rank_cd(fs.document, to_tsquery('simple', ?)) AS score "
                         "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
                         "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
-                        " ORDER BY score DESC LIMIT ?",
-                        (match, match, *vpar_f, *epar_f, max(limit * 3, POOL_MIN)),
+                        " ORDER BY score DESC, f.id LIMIT ?",
+                        (match, match, *vpar_f, *epar_f, cand_limit),
                     )
             else:
                 cur = con.execute(
@@ -3130,6 +3260,16 @@ async def _recall_run(
                     "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f + " ORDER BY score LIMIT ?",
                     (match, *vpar_f, *epar_f, max(limit * 3, POOL_MIN)),
                 )
+            if BACKEND == "postgres" and PG_BM25_RERANK:
+                # Переранжируем только уже отобранный пул: BM25 непрерывен и
+                # снимает произвольный выбор среди десятков равных ts_rank_cd.
+                rows = list(cur)
+                try:
+                    cur = _pg_bm25_rerank(con, q, rows)[:fts_pool]
+                except Exception as exc:
+                    cur = rows
+                    print(f"contextd: bm25 rerank fallback ({type(exc).__name__}: {exc})",
+                          flush=True)
             for rank, r in enumerate(cur):
                 merged[r["id"]] = [dict(r), fts_w / (60 + rank)]
         else:
@@ -3190,9 +3330,20 @@ async def _recall_run(
                         "SELECT f.*, ts_rank_cd(fs.document, to_tsquery('simple', ?)) AS score "
                         "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
                         "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
-                        " ORDER BY score DESC LIMIT ?",
+                        " ORDER BY score DESC, f.id LIMIT ?",
                         (rmatch, rmatch, *vpar_f, *epar_f, max(limit * 2, POOL_MIN)),
                     )
+                    if PG_BM25_RERANK:
+                        # SQLite и здесь сортирует bm25(): у редких термов
+                        # запрос точный (без префиксных форм).
+                        rows = list(cur)
+                        try:
+                            cur = _pg_bm25_rerank(con, " ".join(rare), rows,
+                                                  prefix_forms=False)
+                        except Exception as exc:
+                            cur = rows
+                            print("contextd: rare bm25 rerank fallback "
+                                  f"({type(exc).__name__}: {exc})", flush=True)
                 else:
                     rmatch = " OR ".join(f'"{t}"' for t in rare)
                     cur = con.execute(
