@@ -547,6 +547,11 @@ PG_BM25_CANDIDATES = int(os.environ.get("CONTEXTD_PG_BM25_CANDIDATES", "200"))
 PG_BM25_AVGDL = float(os.environ.get("CONTEXTD_PG_BM25_AVGDL", "93.29330631964467"))
 PG_BM25_K1 = float(os.environ.get("CONTEXTD_PG_BM25_K1", "1.2"))
 PG_BM25_B = float(os.environ.get("CONTEXTD_PG_BM25_B", "0.75"))
+# Доля старого IDF-скора в нормализованной смеси с BM25 (0 — чистый BM25).
+# Смесь включается только в лексическом режиме (vec_w=0): на gold-200 она
+# улучшает pure FTS и FTS+rare/entity, но в полном гибриде с вектором
+# снижает hits@5; там остаётся чистый BM25.
+PG_BM25_BLEND = float(os.environ.get("CONTEXTD_PG_BM25_BLEND", "0.1"))
 _PG_BM25_INFO: dict[tuple[str, str, bool], tuple[float, list[str], float]] = {}
 RECENCY_DAYS = float(os.environ.get("CONTEXTD_RECENCY_DAYS", "14"))
 CHAT_W = float(os.environ.get("CONTEXTD_CHAT_W", "1.0"))
@@ -1610,7 +1615,8 @@ def _pg_bm25_form_info(con, form: str, total: int, prefix: bool = True) -> tuple
 
 
 def _pg_bm25_rerank(con, q: str, rows: list, avgdl: float | None = None,
-                    prefix_forms: bool = True) -> list:
+                    prefix_forms: bool = True,
+                    blend: float | None = None) -> list:
     """Переставить пул PostgreSQL FTS по BM25 (k1=1.2,b=0.75), как FTS5.
 
     Кандидаты уже выбраны прежним OR-запросом (полный GIN-пул не теряется:
@@ -1687,6 +1693,14 @@ def _pg_bm25_rerank(con, q: str, rows: list, avgdl: float | None = None,
                 score += idf * (tf * (k1 + 1.0)) / (
                     tf + k1 * (1.0 - b + b * dl / av))
         scored.append((score, old, row))
+    if blend is None:
+        blend = PG_BM25_BLEND
+    if blend > 0 and scored:
+        max_bm = max((s for s, _o, _r in scored), default=0.0) or 1.0
+        max_old = max((float(r.get("score") or 0.0) for _s, _o, r in scored),
+                      default=0.0) or 1.0
+        scored = [((s / max_bm) + blend * (float(r.get("score") or 0.0) / max_old),
+                   old, r) for s, old, r in scored]
     # При равном BM25 сохраняем прежний порядок PostgreSQL (детерминированно).
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [row for _score, _old, row in scored]
@@ -3265,7 +3279,10 @@ async def _recall_run(
                 # снимает произвольный выбор среди десятков равных ts_rank_cd.
                 rows = list(cur)
                 try:
-                    cur = _pg_bm25_rerank(con, q, rows)[:fts_pool]
+                    cur = _pg_bm25_rerank(
+                        con, q, rows,
+                        blend=PG_BM25_BLEND if vec_w <= 0 else 0.0,
+                    )[:fts_pool]
                 except Exception as exc:
                     cur = rows
                     print(f"contextd: bm25 rerank fallback ({type(exc).__name__}: {exc})",
@@ -3338,8 +3355,10 @@ async def _recall_run(
                         # запрос точный (без префиксных форм).
                         rows = list(cur)
                         try:
-                            cur = _pg_bm25_rerank(con, " ".join(rare), rows,
-                                                  prefix_forms=False)
+                            cur = _pg_bm25_rerank(
+                                con, " ".join(rare), rows, prefix_forms=False,
+                                blend=PG_BM25_BLEND if vec_w <= 0 else 0.0,
+                            )
                         except Exception as exc:
                             cur = rows
                             print("contextd: rare bm25 rerank fallback "
