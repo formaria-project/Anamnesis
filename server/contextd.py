@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""contextd - local memory service for limited-context LLMs.
+"""Anamnesis - local memory service for limited-context LLMs.
 
-Facts live in SQLite (source of truth + FTS5). Vectors live in sqlite-vec:
-одна база, один файл, без внешних сервисов (Qdrant убран как мёртвый код).
+Module name ``contextd`` and environment prefix ``CONTEXTD_`` are kept for
+backward compatibility. Production storage is PostgreSQL + pgvector; SQLite
+with FTS5 + sqlite-vec remains the self-contained fallback mode.
 """
 from __future__ import annotations
 
@@ -2180,7 +2181,7 @@ async def lifespan(_app: FastAPI):
         maint.cancel()
 
 
-app = FastAPI(title="contextd", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="Anamnesis", version="0.2.0", lifespan=lifespan)
 
 
 def _fill_provenance(con, fid: int, item: "RememberIn") -> None:

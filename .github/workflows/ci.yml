@@ -1,14 +1,22 @@
-name: ci
+name: CI
 
 on:
   push:
     branches: ["**"]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         # 3.12 — минимальная поддерживаемая, 3.13 — проверка вперёд.
         # Прод работает на 3.14; отдельной джобы нет, потому что actions
@@ -19,9 +27,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            ingest/requirements.txt
       - name: Install deps
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt -r ingest/requirements.txt
       - name: Compile check
-        run: python -m py_compile server/contextd.py server/contextd_mcp.py
+        run: >-
+          python -m py_compile
+          server/contextd.py
+          server/contextd_mcp.py
+          server/pg_store.py
+          server/session_ingest.py
+          clients/contextd_hook.py
+          scripts/migrate_sqlite_to_pg.py
+          scripts/ctx.py
+          examples/run_abstract_demo.py
       - name: Tests
         run: python -m pytest tests -q
