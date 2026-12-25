@@ -5,6 +5,25 @@
 
 ## [Unreleased] — Anamnesis, 2026-12-25
 
+### Публичный репозиторий, двуязычная документация и донаты
+
+- **README на двух языках.** `README.md` — английская версия по умолчанию,
+  `README.ru.md` — русская; вверху обеих есть переключатель языка. Содержание
+  синхронизировано: возможности, быстрый старт, командный режим, конфигурация,
+  качество, эксплуатация, документация, разработка, поддержка и лицензия.
+- **Поддержка проекта.** Добавлены кнопки DonationAlerts и ссылка
+  <https://www.donationalerts.com/r/wixxct> (для России), а также
+  `.github/FUNDING.yml` для кнопки Sponsor на GitHub.
+- **Чистка публичного дерева.** Внутренние планы, исследования, диаграммы,
+  приватные benchmark-наборы, отчёты и локальные артефакты вынесены из
+  публичной ветки. Пользовательская и эксплуатационная документация осталась;
+  ссылки на удалённые материалы убраны из README, docs и комментариев.
+- **Процедура обновления.** `docs/update.md` переписана под актуальный
+  PostgreSQL-контур: дамп, проверка TOC, копирование всех `server/*.py`,
+  рестарт через `kill MainPID`, проверки `/health`/`/platform/whoami` и откат.
+- **Выкат.** 25.12.2026 актуальный `main` установлен на боевой
+  PostgreSQL-контур (128 350 фактов); старый код и дамп сохранены для отката.
+
 ### Волна 13 — командный режим: профили и общие пространства
 
 - **Профили людей и команды.** Control-plane таблицы `platform_profile`,
@@ -36,9 +55,9 @@
 - **Тесты и документация.** `tests/test_teams.py` (изоляция store'ов,
   membership, пересечение прав, отключение, root-only управление) включён в
   SQLite- и PostgreSQL-job CI; новые тесты SDK. Добавлены
-  [docs/teamwork.md](docs/teamwork.md), обновлены README, platform/api/ops,
-  roadmap, backlog и sdk/README. Границы: нет паролей/SSO/OAuth/UI, аудита
-  входов, квот и ACL на отдельный факт внутри команды.
+  [docs/teamwork.md](docs/teamwork.md), обновлены README, platform/api/ops и
+  sdk/README. Границы: нет паролей/SSO/OAuth/UI, аудита входов, квот и ACL на
+  отдельный факт внутри команды.
 
 ### Волна 12 — PostgreSQL: границы полей, RRF_K=18, CI
 
@@ -104,7 +123,7 @@
   связей/открытых конфликтов; исходные факты не переписываются.
 - MCP-инструмент `memory_graph` (поиск узлов, соседи, путь, факты, конфликты,
   статистика) и документация `docs/graph-llm.md`; обновлены README, API,
-  архитектура, хранилище, поиск, эксплуатация, PostgreSQL, roadmap/backlog.
+  архитектура, хранилище, поиск, эксплуатация, PostgreSQL.
 - Тесты: `tests/test_graph.py`, `tests/test_llm_consolidation.py`,
   `tests/test_llm_client.py` и PostgreSQL-интеграционные тесты; на момент волн
   5–6 прошли 252 SQLite-теста (1 skipped), плюс 8 PostgreSQL-тестов.
@@ -132,8 +151,8 @@
   `MemoryDirectoryConnector`, `sdk/README.md`, тесты Python и `node:test`.
   Новые env: `CONTEXTD_TENANT_DIR`, `CONTEXTD_CODE_MAX_FILE_BYTES`,
   `CONTEXTD_CODE_MAX_FILES`, `CONTEXTD_CODE_MAX_TOTAL_BYTES`. Обновлены
-  README, `docs/api.md`, архитектура, хранилище, ops, PostgreSQL, roadmap/
-  backlog, SECURITY, CONTRIBUTING.
+  README, `docs/api.md`, архитектура, хранилище, ops, PostgreSQL, SECURITY,
+  CONTRIBUTING.
 - **Тесты волн 7–8:** `tests/test_code_parser.py` (21), `tests/test_code_api.py`
   (4), `tests/test_platform.py` (6), `tests/test_sdk.py` и
   `tests/test_sdk_connectors.py` (95 passed, 1 skipped),
@@ -186,7 +205,7 @@
   Фикстура
   PostgreSQL отказывается работать с именем БД без `test`. Документы —
   `docs/profile-timeline.md`, `docs/memfs.md`; обновлены README, API,
-  архитектура, хранилище, ops, platform, SECURITY, roadmap/backlog.
+  архитектура, хранилище, ops, platform, SECURITY.
 
 ### Исправлено
 

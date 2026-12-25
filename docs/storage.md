@@ -96,8 +96,8 @@ CREATE VIRTUAL TABLE fact_vec USING vec0(
 | тип | пример | вес |
 |---|---|---|
 | `code` | `AD5X`, `PF-450`, `bge_m3`, `P104-100` | 1.0 |
-| `ip` | `192.168.88.161` (ровно 4 октета 0–255) | 1.0 |
-| `path` | `C:\Users\boot8\work`, `/srv/contextd/context.db` | 1.0 |
+| `ip` | `192.0.2.10` (ровно 4 октета 0–255) | 1.0 |
+| `path` | `C:\Users\alice\work`, `/srv/contextd/context.db` | 1.0 |
 | `hex` | `0x1f3a`, `67383ea31c21a16d` | 1.0 |
 | `quoted` | «это дорого обходится» (2+ слова в кавычках) | 1.0 |
 | `port` | только по слову «порт/port» или из `ip:port` | 0.5 |

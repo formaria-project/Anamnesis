@@ -2,7 +2,7 @@
 """Тонкий клиент автопамяти для shell-хука Hermes (pre_llm_call).
 
 Вся логика отбора (recall, пороги, основы слов, бюджет) живёт в contextd на
-srv-ai: POST /recall_hook. Здесь только stdin -> HTTP -> stdout, поэтому править
+сервере: POST /recall_hook. Здесь только stdin -> HTTP -> stdout, поэтому править
 и тюнить нечего: меняешь contextd.py на сервере, клиент остаётся как есть.
 
 Формат входа:  {"hook_event_name":"pre_llm_call","session_id":"...","extra":{"user_message":"..."}}

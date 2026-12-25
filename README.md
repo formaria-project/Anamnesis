@@ -1,178 +1,198 @@
 <p align="center">
-  <img src="assets/anamnesis-banner.png" alt="Anamnesis — мозаичный баннер проекта" width="100%">
+  <a href="README.md"><strong>English</strong></a> · <a href="README.ru.md">Русский</a>
+</p>
+
+<p align="center">
+  <img src="assets/anamnesis-banner.png" alt="Anamnesis — project banner" width="100%">
 </p>
 
 # Anamnesis
 
-**Долговременная память для LLM-агентов: находит нужное прошлое и укладывает его в бюджет текущего запроса.**
+**Long-term memory for LLM agents: it finds the right past and fits it into the current request budget.**
 
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](requirements.txt)
 [![Backends](https://img.shields.io/badge/storage-PostgreSQL%20%2B%20pgvector%20%7C%20SQLite-informational.svg)](docs/postgres.md)
 [![CI](https://github.com/formaria-project/Anamnesis/actions/workflows/ci.yml/badge.svg)](https://github.com/formaria-project/Anamnesis/actions/workflows/ci.yml)
+[![DonationAlerts](https://img.shields.io/badge/Donate-DonationAlerts-FF5F5F.svg)](https://www.donationalerts.com/r/wixxct)
 
-> Anamnesis — самохостируемый HTTP-сервис и набор клиентов для памяти AI-агентов.
-> Проект раньше назывался `contextd`; технические имена `contextd`/`CONTEXTD_*` сохранены для совместимости
-> (см. [docs/NAMING.md](docs/NAMING.md)).
+> Anamnesis is a self-hosted HTTP service and client toolkit for AI-agent memory.
+> The project was formerly called `contextd`; technical names `contextd`/`CONTEXTD_*` are kept for compatibility
+> (see [docs/NAMING.md](docs/NAMING.md)).
 
-## Зачем это нужно
+## Contents
 
-Контекстное окно модели конечно, а полезная история работы — нет. В неё входят
-принятые решения, ограничения, проверенные факты, настройки и следы прошлых сессий.
-Хранить всё в системном промпте дорого, а простое `grep` по файлам не учитывает
-смысл, приоритеты и устаревание.
+- [Why it matters](#why-it-matters)
+- [Features](#features)
+- [Abstract example](#abstract-example)
+- [Architecture](#architecture)
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [Search quality](#search-quality)
+- [Security and operations](#security-and-operations)
+- [Documentation](#documentation)
+- [Development and tests](#development-and-tests)
+- [Support the project](#support-the-project)
+- [License](#license)
 
-Anamnesis принимает короткие атомарные записи, хранит их в БД и по запросу
-возвращает **готовый блок контекста** в заданном бюджете токенов. Агент вызывает
-`/remember` и `/recall` (или хук перед запросом к модели), а не собирает память
-заново из длинного транскрипта.
+## Why it matters
 
-Проект работает и как **личная память**, и как **небольшая командная база**:
-один сервис, без внешнего SaaS. В одиночном режиме достаточно SQLite и одного
-токена; в командном у каждого человека свой профиль и **личное физически
-изолированное хранилище**, а общие решения и факты живут в **общих
-пространствах команд** с ролями и ограничениями.
+A model's context window is finite; useful work history is not. It contains
+decisions, constraints, verified facts, settings and traces of earlier sessions.
+Keeping all of it in the system prompt is expensive, while plain `grep` over files
+ignores meaning, priority and aging.
 
-## Возможности
+Anamnesis accepts short atomic notes, stores them in a database and returns a
+**ready-to-use context block** within a requested token budget. An agent calls
+`/remember` and `/recall` (or a hook before a model request) instead of rebuilding
+memory from a long transcript every time.
 
-- **Гибридный поиск.** Лексический FTS-канал, редкие термы, векторная близость и
-  сущности объединяются через RRF с настраиваемыми весами.
-- **Бюджет и гигиена выдачи.** Ограничение токенов, дедупликация почти одинаковых
-  записей, лимит на тему, приоритеты и опциональная свежесть.
-- **Жизненный цикл записей.** Типы `fact`, `decision`, `constraint`, `settings`,
-  `skill`, `chat`, `code`; закрепление, срок жизни, ревью, погашение новой версией.
-- **История и провенанс.** Версии источника, откат, состояние на дату `as_of`,
-  путь/строка/эпизод происхождения записи.
-- **Граф знаний.** Типизированные узлы фактов и сущностей, направленные
-  типизированные рёбра с уверенностью и провенансом, BFS-обход до 4 шагов,
-  кратчайший путь, ручное и LLM-обогащение связей, опциональный графовый
-  сигнал в `/recall`. Карточки конфликтов (`fact_conflict`) с открытым
-  статусом и решением `keep_a`/`keep_b`/`both`/`dismiss`.
-- **LLM-консолидация и Dream.** Необязательный OpenAI-совместимый провайдер,
-  безопасные решения `ADD`/`UPDATE`/`DELETE`/`NOOP` только по проверенным
-  кандидатам, очередь с retry/backoff и аудитом, фоновый синтез выводов с
-  опорой на свидетельства. По умолчанию выключено; без настройки внешних
-  запросов нет.
-- **Профиль и таймлайн.** Слоты профиля `(topic, sub_topic)` с уверенностью,
-  источником, версией и ссылкой на факт; датированные события с
-  гранулярностью, интервалами, `dedupe_key` и связями с фактами. SQL без
-  эмбеддингов, keyset-курсоры, не входят в recall/TTL. См.
-  [docs/profile-timeline.md](docs/profile-timeline.md).
-- **MemFS: markdown как источник истины.** Канонические markdown-документы
-  (`profile.md`, `profile/**`, `topics/**`, `timeline/**`) хранятся в БД с
-  ревизиями, diff, rollback, optimistic locking и поиском по блокам; факты —
-  производный индекс с ownership-защитой. Детерминированный экспорт
-  JSON/tar/tar.gz/zip и **git-bare-tar** (stdlib), атомарный импорт
-  markdown/архивов, read-only проекции. MCP `memory_fs`, SDK и CLI
-  `scripts/ctx_memfs.py`. См. [docs/memfs.md](docs/memfs.md).
-- **Понимание кода.** Индексация исходников, AST-разбор Python и структурный
-  разбор других языков, поиск символов с camelCase/snake_case-совместимостью,
-  определения, ссылки, граф вызовов, анализ влияния и компактный контекст в
-  бюджете токенов. Код хранится отдельно от фактов памяти.
-- **Платформа и интеграции.** Мультитенантность с физической изоляцией
-  хранилищ (файл SQLite / схема PostgreSQL на тенанта), хешированные токены
-  `ana_`, роли `reader`/`editor`/`admin` и сужаемые скоупы, root-only
-  управление тенантами, фоновые воркеры по всем активным тенантам.
-- **Командная работа.** Профиль человека — личный store `u_<profile>` (его
-  факты, слоты профиля, таймлайн, MemFS и код не видны коллегам). Команда —
-  общий store `t_<team>` с участниками и ролями; заголовок
-  `X-Context-Team: <team>` выбирает общий store на один запрос, без него
-  токен работает с личным. Права — пересечение скоупов токена и роли
-  участника; team-admin управляет участниками, root — реестром. См.
-  [docs/teamwork.md](docs/teamwork.md).
-- **Два хранилища.** Production-путь — **PostgreSQL 16 + pgvector**; SQLite
-  (FTS5 + sqlite-vec) остаётся полноценным автономным одиночным режимом и
-  путём отката; команды работают и на SQLite (отдельный файл на store).
-- **Интеграции.** HTTP API, MCP-сервер, хук вставки памяти в промпт, CLI,
-  очередь `/ingest` с фоновым расчётом эмбеддингов, индексаторы истории и
-  SDK на Python/JavaScript без зависимостей (клиенты памяти, графа, кода,
-  платформы и коннекторы `CodeRepoConnector`/`MemoryDirectoryConnector`).
+The project works both as a **personal memory** and as a **small team knowledge
+base**: one service, no external SaaS. Single-user mode needs only SQLite and one
+token; in team mode every person has a profile with a **physically isolated
+personal store**, while shared decisions and facts live in **team spaces** with
+roles and access controls.
 
-## Абстрактный пример
+## Features
 
-Допустим, есть вымышленный сервис `project-meridian`, и агент уже знает правило
-«номера заявок не переиспользуются». Это ограничение стоит закрепить, а не
-повторять в каждом чате.
+- **Hybrid search.** Lexical FTS, rare terms, vector similarity and entity signals
+  are merged via RRF with configurable weights.
+- **Context budget and output hygiene.** Token limits, near-duplicate removal,
+  per-topic caps, priority and optional freshness.
+- **Record lifecycle.** Kinds `fact`, `decision`, `constraint`, `settings`,
+  `skill`, `chat`, `code`; pinning, TTL, review, and superseding by a new version.
+- **History and provenance.** Source versions, rollback, `as_of` snapshots, and
+  path/line/episode provenance for each record.
+- **Knowledge graph.** Typed fact and entity nodes, directed typed edges with
+  confidence and provenance, BFS up to 4 hops, shortest paths, manual and
+  LLM-assisted enrichment, and an optional graph signal in `/recall`. Conflict
+  cards (`fact_conflict`) with an open status and a `keep_a`/`keep_b`/`both`/`dismiss`
+  decision.
+- **LLM consolidation and Dream.** An optional OpenAI-compatible provider, safe
+  `ADD`/`UPDATE`/`DELETE`/`NOOP` decisions over verified candidates only, a queue
+  with retry/backoff and an audit trail, and background insight synthesis anchored
+  in evidence. Disabled by default; without configuration there are no external
+  calls.
+- **Profile and timeline.** Profile slots `(topic, sub_topic)` with confidence,
+  source, version and fact link; dated events with granularity, intervals,
+  `dedupe_key` and fact links. SQL without embeddings, keyset cursors, excluded
+  from recall/TTL. See [docs/profile-timeline.md](docs/profile-timeline.md).
+- **MemFS: markdown as the source of truth.** Canonical markdown documents
+  (`profile.md`, `profile/**`, `topics/**`, `timeline/**`) live in the database
+  with revisions, diff, rollback, optimistic locking and block search; facts are
+  a derived index with ownership protection. Deterministic export to
+  JSON/tar/tar.gz/zip and **git-bare-tar** (stdlib), atomic import of
+  markdown/archives, read-only projections. MCP `memory_fs`, SDK and CLI
+  `scripts/ctx_memfs.py`. See [docs/memfs.md](docs/memfs.md).
+- **Code understanding.** Source indexing, Python AST parsing and structural
+  parsing of other languages, symbol search compatible with camelCase and
+  snake_case, definitions, references, call graphs, impact analysis and compact
+  token-budgeted context. Code is stored separately from memory facts.
+- **Platform and integrations.** Multi-tenancy with physical storage isolation
+  (a SQLite file or PostgreSQL schema per tenant), hashed `ana_` tokens,
+  `reader`/`editor`/`admin` roles and narrowable scopes, root-only tenant
+  management, and background workers across active tenants.
+- **Teamwork.** A person's profile has a personal store `u_<profile>` (their facts,
+  profile slots, timeline, MemFS and code are invisible to colleagues). A team has
+  a shared store `t_<team>` with members and roles; the `X-Context-Team: <team>`
+  header selects the shared store for one request, and without it the token works
+  with the personal store. Effective rights are the intersection of token scopes
+  and the member role; team admins manage members, root manages the registry.
+  See [docs/teamwork.md](docs/teamwork.md).
+- **Two storage backends.** The production path is **PostgreSQL 16 + pgvector**;
+  SQLite (FTS5 + sqlite-vec) remains a fully capable standalone single-user mode
+  and rollback path. Teams also work on SQLite (one file per store).
+- **Integrations.** HTTP API, an MCP server, a prompt-injection hook, CLI, the
+  `/ingest` queue with background embeddings, history and skill indexers, and
+  dependency-free Python/JavaScript SDKs (memory, graph, code, platform clients
+  and `CodeRepoConnector`/`MemoryDirectoryConnector` connectors).
+
+## Abstract example
+
+Suppose there is a fictional service called `project-meridian`, and an agent
+already knows the rule “request IDs are never reused”. That constraint is worth
+recording instead of repeating in every chat.
 
 ```bash
-# Сохранить ограничение и решение
+# Store a constraint and a decision
 curl -s -X POST "$ANAMNESIS_URL/remember" \
   -H "X-Context-Token: $ANAMNESIS_TOKEN" -H 'Content-Type: application/json' \
   -d '{"topic":"project-meridian/constraints","kind":"constraint",
-       "text":"Номера заявок Meridian не переиспользуются после отмены.",
+       "text":"Meridian request IDs are never reused after cancellation.",
        "tags":"ids lifecycle"}'
 
 curl -s -X POST "$ANAMNESIS_URL/remember" \
   -H "X-Context-Token: $ANAMNESIS_TOKEN" -H 'Content-Type: application/json' \
   -d '{"topic":"project-meridian/queue","kind":"decision",
-       "text":"Очередь заказов Meridian работает с доставкой at-least-once; отправитель обязан быть идемпотентным.",
+       "text":"The Meridian order queue uses at-least-once delivery; the sender must be idempotent.",
        "tags":"queue reliability"}'
 ```
 
-Новый агент перед проектированием спрашивает словами, а не помнит ID записей:
+A new agent asks in natural language before designing anything; it does not need
+to remember record IDs:
 
 ```bash
 curl -s -G "$ANAMNESIS_URL/recall" \
   -H "X-Context-Token: $ANAMNESIS_TOKEN" \
-  --data-urlencode 'q=что решили про очередь заказов и номера заявок' \
+  --data-urlencode 'q=what did we decide about the order queue and request IDs' \
   --data-urlencode 'budget=500' --data-urlencode 'limit=5' \
   --data-urlencode 'track_hits=false'
 ```
 
-В поле `context` вернётся компактный текст, пригодный для вставки в промпт:
-решение про очередь и ограничение на номера заявок. Дальше агент отвечает с
-учётом ограничения и доставки at-least-once. Это синтетический пример;
-реальные записи здесь не используются.
+The `context` field contains compact text suitable for insertion into a prompt:
+the queue decision and the constraint on request IDs. The agent then answers with
+the constraint and at-least-once delivery in mind. This is a synthetic example;
+no real records are used here.
 
-Больше сценариев и машиночитаемый абстрактный набор — в
+More scenarios and a machine-readable abstract dataset are in
 [examples/README.md](examples/README.md).
 
-## Архитектура
+## Architecture
 
 ```text
- Агент / IDE / CLI                                  Бюджет контекста
+ Agent / IDE / CLI                                  Context budget
  ┌────────────────────┐    /remember, /recall      ┌──────────────────┐
- │ LLM-агент          │ ─────────────────────────► │ Anamnesis :8090 │
- │ хук, MCP, curl     │ ◄───────────────────────── │ FastAPI          │
- └────────────────────┘  context + items + метрики └────────┬─────────┘
+ │ LLM agent          │ ─────────────────────────► │ Anamnesis :8090 │
+ │ hook, MCP, curl    │ ◄───────────────────────── │ FastAPI          │
+ └────────────────────┘  context + items + metrics └────────┬─────────┘
                                                        │
                               ┌────────────────────────┴─────────────────────┐
                               ▼                                              ▼
                  PostgreSQL 16 + pgvector                         SQLite + FTS5 + sqlite-vec
-                 (production, GIN/HNSW)                           (автономный режим / откат)
+                 (production, GIN/HNSW)                           (standalone mode / rollback)
                               │
-                 FTS (BM25-rerank) + редкие термы
-                 + вектор + сущности → RRF → приоритет → дедуп → бюджет
+                 FTS (BM25-rerank) + rare terms
+                 + vectors + entities → RRF → priority → dedupe → budget
 ```
 
-Сервис хранит факты атомарно и возвращает не «сырые документы», а отсортированные
-записи с оценкой, происхождением и итоговым `context`. Встраиваемый эмбеддер
-OpenAI-совместимого `/v1/embeddings` необязателен: без него работает лексический
-поиск; при наличии векторов канал подключается отдельно.
+The service stores facts atomically and returns not raw documents but ranked
+records with scores, provenance and the final `context` block. An embedder
+compatible with OpenAI `/v1/embeddings` is optional: lexical search works
+without it, and the vector channel is added when vectors are available.
 
-| Компонент | Назначение |
+| Component | Purpose |
 |---|---|
-| `server/contextd.py` | HTTP API, запись, поиск, жизненный цикл, миграции схемы |
-| `server/pg_store.py` | PostgreSQL/pgvector-хранилище и SQL-поиск |
-| `server/code_understanding.py` | AST/структурный парсер кода: символы, токены, рёбра |
-| `server/llm_consolidator.py` | OpenAI-совместимый клиент, промпты и строгий разбор JSON (без доступа к БД) |
-| `server/contextd_mcp.py` | MCP-инструменты памяти для агента |
-| `clients/contextd_hook.py` | Вставка блока памяти в ход агента через `/recall_hook` |
-| `clients/ctx.sh`, `scripts/ctx.py` | CLI и история/диагностика |
-| `ingest/` | Индексаторы сессий, скилов и истории DSH |
-| `scripts/migrate_sqlite_to_pg.py` | Перенос SQLite-базы в PostgreSQL |
-| `sdk/` | Python/JS SDK без зависимостей и коннекторы кодовых репозиториев/каталогов памяти |
+| `server/contextd.py` | HTTP API, recording, search, lifecycle, schema migrations |
+| `server/pg_store.py` | PostgreSQL/pgvector storage and SQL search |
+| `server/code_understanding.py` | AST/structural code parser: symbols, tokens, edges |
+| `server/llm_consolidator.py` | OpenAI-compatible client, prompts and strict JSON parsing (no database access) |
+| `server/contextd_mcp.py` | MCP memory tools for agents |
+| `clients/contextd_hook.py` | Injects a memory block into an agent turn via `/recall_hook` |
+| `clients/ctx.sh`, `scripts/ctx.py` | CLI, history and diagnostics |
+| `ingest/` | Session, skill and DSH history indexers |
+| `scripts/migrate_sqlite_to_pg.py` | Migrates an SQLite database to PostgreSQL |
+| `sdk/` | Dependency-free Python/JS SDKs and code-repository/memory-directory connectors |
 
-## Быстрый старт
+## Quick start
 
-### Требования
+### Requirements
 
-- Python 3.12+ (боевой стенд проверен на Python 3.14; в CI проверяются 3.12 и 3.13).
-- Для SQLite-режима: стандартный `sqlite3` с FTS5 и пакет `sqlite-vec`.
-- Для PostgreSQL-режима: PostgreSQL 16 с расширением `pgvector`.
-- Эмбеддер — опционально. По умолчанию зарезервированы `bge-m3`, размерность 1024.
+- Python 3.12+ (the production stand is tested on Python 3.14; CI checks 3.12 and 3.13).
+- SQLite mode: standard `sqlite3` with FTS5 and the `sqlite-vec` package.
+- PostgreSQL mode: PostgreSQL 16 with the `pgvector` extension.
+- Embedder: optional. Defaults are reserved for `bge-m3`, dimension 1024.
 
-### Локальный запуск на SQLite (одиночный режим)
+### Local SQLite run (single-user mode)
 
 ```bash
 python3 -m venv .venv
@@ -183,53 +203,53 @@ mkdir -p data
 export CONTEXTD_BACKEND=sqlite
 export CONTEXTD_DB="$PWD/data/context.db"
 export CONTEXTD_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-# export CONTEXTD_EMBED_URL=http://127.0.0.1:8081/v1/embeddings  # опционально
+# export CONTEXTD_EMBED_URL=http://127.0.0.1:8081/v1/embeddings  # optional
 
 uvicorn --app-dir server contextd:app --host 127.0.0.1 --port 8090
 ```
 
-Проверка в другом терминале (токен — тот же, что выставлен выше):
+Check it from another terminal (use the token exported above):
 
 ```bash
 curl -s http://127.0.0.1:8090/health
 curl -s -X POST http://127.0.0.1:8090/remember \
   -H "X-Context-Token: $CONTEXTD_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"topic":"project-meridian/queue","kind":"decision","text":"Очередь Meridian: доставка at-least-once."}'
+  -d '{"topic":"project-meridian/queue","kind":"decision","text":"Meridian order queue uses at-least-once delivery."}'
 curl -s -G http://127.0.0.1:8090/recall \
-  -H "X-Context-Token: $CONTEXTD_TOKEN" --data-urlencode 'q=доставка очереди Meridian'
+  -H "X-Context-Token: $CONTEXTD_TOKEN" --data-urlencode 'q=Meridian order queue delivery'
 ```
 
-Ответ `/recall` содержит `items` и собранный `context`, а также `tokens_est`,
-`budget`, `dropped` и сведения о сработавших каналах.
+The `/recall` response contains `items`, the assembled `context`, plus
+`tokens_est`, `budget`, `dropped` and information about the channels that fired.
 
-### PostgreSQL + pgvector (рекомендуется для командного режима)
+### PostgreSQL + pgvector (recommended for team mode)
 
-Боевой контур использует PostgreSQL. Кратко:
+The production contour uses PostgreSQL. In brief:
 
 ```bash
 export CONTEXTD_BACKEND=postgres
 export CONTEXTD_PG_DSN='postgresql://contextd:***@127.0.0.1:5433/contextd'
 export CONTEXTD_TOKEN='…'
-# остальные переменные — как для SQLite
+# other variables are the same as for SQLite
 ```
 
-Поднять `pgvector/pgvector:pg16`, перенести существующую SQLite-базу и переключить
-службу: [docs/postgres.md](docs/postgres.md) и `deploy/postgres.compose.yml`.
-Мигратор сохраняет id, все таблицы и пересобирает поисковые индексы.
+Run `pgvector/pgvector:pg16`, migrate an existing SQLite database and switch the
+service: see [docs/postgres.md](docs/postgres.md) and `deploy/postgres.compose.yml`.
+The migrator preserves IDs, all tables and rebuilds the search indexes.
 
-Для системной службы есть примеры `deploy/contextd.service` и
-`deploy/contextd.env.example`; пути и переменные можно адаптировать под свой сервер.
+For a systemd service there are examples in `deploy/contextd.service` and
+`deploy/contextd.env.example`; adapt the paths and variables to your server.
 
-### Одиночный и командный режимы
+### Single-user and team modes
 
-**Одиночный режим** — это всё, что описано в разделе SQLite: один владелец,
-один `CONTEXTD_TOKEN`, данные в `CONTEXTD_DB`. PostgreSQL и какие-либо
-профили не нужны. **Командный режим** включается созданием команд и профилей
-через API; он доступен и на PostgreSQL, и на SQLite, но для нескольких
-активных людей рекомендуется PostgreSQL.
+**Single-user mode** is everything described in the SQLite section: one owner,
+one `CONTEXTD_TOKEN`, data in `CONTEXTD_DB`. PostgreSQL and profiles are not
+required. **Team mode** is enabled by creating teams and profiles through the
+API; it works on both PostgreSQL and SQLite, but PostgreSQL is recommended for
+several active people.
 
 ```bash
-# root создаёт команду, профиль Alice и её токен
+# root creates a team, Alice's profile and her token
 curl -s -X POST "$ANAMNESIS_URL/platform/teams" \
   -H "X-Context-Token: $ROOT_TOKEN" -H 'Content-Type: application/json' \
   -d '{"slug":"acme","name":"Acme"}'
@@ -240,133 +260,140 @@ curl -s -X POST "$ANAMNESIS_URL/platform/tokens" \
   -H "X-Context-Token: $ROOT_TOKEN" -H 'Content-Type: application/json' \
   -d '{"profile":"alice","name":"alice-laptop","role":"editor"}'
 
-# ALICE_TOKEN: без заголовка — личный store u_alice,
-# с X-Context-Team: acme — общий store команды t_acme
+# ALICE_TOKEN: without the header — personal store u_alice,
+# with X-Context-Team: acme — shared team store t_acme
 curl -s "$ANAMNESIS_URL/platform/whoami" \
   -H "X-Context-Token: $ALICE_TOKEN" -H 'X-Context-Team: acme'
 ```
 
-Добавление коллег, роли, ограничения, SDK/MCP и бэкап — в
-[docs/teamwork.md](docs/teamwork.md). В SDK команда задаётся параметром
-`team`, в MCP/hook/CLI — переменной `CONTEXTD_TEAM`.
+Adding colleagues, roles, restrictions, SDK/MCP usage and backups are described
+in [docs/teamwork.md](docs/teamwork.md). In SDKs the team is set with the `team`
+parameter; in MCP/hook/CLI it is the `CONTEXTD_TEAM` environment variable.
 
-## Конфигурация
+## Configuration
 
-Основные переменные окружения (полный список — в `server/contextd.py` и
+Main environment variables (the full list is in `server/contextd.py` and
 [docs/ops.md](docs/ops.md)):
 
-| Переменная | По умолчанию | Назначение |
+| Variable | Default | Purpose |
 |---|---|---|
-| `CONTEXTD_BACKEND` | `sqlite` | `sqlite` или `postgres` |
-| `CONTEXTD_DB` | `/srv/contextd/context.db` | файл SQLite-базы |
-| `CONTEXTD_PG_DSN` | — | DSN PostgreSQL для режима `postgres` |
-| `CONTEXTD_TOKEN` | — | токен `X-Context-Token` / `Authorization: Bearer`; на внешнем адресе пустой токен запрещён |
-| `CONTEXTD_TENANT_DIR` | каталог рядом с `CONTEXTD_DB` | каталог SQLite-файлов именованных тенантов (`<slug>.db`) |
-| `CONTEXTD_CODE_MAX_FILE_BYTES` | `262144` | максимальный размер одного файла при индексации кода |
-| `CONTEXTD_CODE_MAX_FILES` | `2000` | максимум файлов в одном `/code/index` |
-| `CONTEXTD_CODE_MAX_TOTAL_BYTES` | `16777216` | суммарный лимит байт файлов в одном запросе |
-| `CONTEXTD_EMBED_URL` | — | URL OpenAI-совместимого `/v1/embeddings`; пусто — только лексика |
-| `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | модель и размерность векторов |
-| `CONTEXTD_BUDGET` | `800` | бюджет токенов по умолчанию |
-| `CONTEXTD_RRF_K` | `18` | константа RRF для всех каналов; было `60`, пересборка индекса не нужна. Меняет шкалу score и дефолтный `min_score` хука (`0.0405` при 18) |
-| `CONTEXTD_PG_BM25_RERANK` | `1` | BM25-переранжирование FTS в PostgreSQL; `0` — выключить |
-| `CONTEXTD_PG_BM25_BLEND` | `0.1` | доля старого IDF-скора в лексическом режиме (`vec_w=0`) |
-| `CONTEXTD_GRAPH_W` | `0` | Вес графового канала в recall; `0` — канал выключен. Можно задать `graph_w` в запросе |
-| `CONTEXTD_GRAPH_HOPS` | `2` | Глубина обхода графа для сигнала ранжирования, 1…4 |
-| `CONTEXTD_GRAPH_AUTO_BACKFILL` | `1` | Фоновый backfill графа для старых фактов; `0` — только вручную |
-| `CONTEXTD_LLM_URL`, `CONTEXTD_LLM_MODEL` | — | OpenAI-совместимый `/v1/chat/completions` и модель; без обоих LLM выключена |
-| `CONTEXTD_LLM_API_KEY` | — | Необязательный Bearer-ключ провайдера (не логируется) |
-| `CONTEXTD_LLM_AUTO` | `1` | Ставить новые факты в очередь консолидации при включённой LLM |
-| `CONTEXTD_LLM_DREAM_EVERY` | `86400` | Интервал фонового Dream в секундах; `0` — только вручную |
+| `CONTEXTD_BACKEND` | `sqlite` | `sqlite` or `postgres` |
+| `CONTEXTD_DB` | `/srv/contextd/context.db` | SQLite database file |
+| `CONTEXTD_PG_DSN` | — | PostgreSQL DSN for `postgres` mode |
+| `CONTEXTD_TOKEN` | — | `X-Context-Token` / `Authorization: Bearer` token; an empty token is forbidden on an external address |
+| `CONTEXTD_TENANT_DIR` | directory next to `CONTEXTD_DB` | directory for SQLite files of named tenants (`<slug>.db`) |
+| `CONTEXTD_CODE_MAX_FILE_BYTES` | `262144` | maximum size of one file during code indexing |
+| `CONTEXTD_CODE_MAX_FILES` | `2000` | maximum files in one `/code/index` request |
+| `CONTEXTD_CODE_MAX_TOTAL_BYTES` | `16777216` | total byte limit of files in one request |
+| `CONTEXTD_EMBED_URL` | — | URL of an OpenAI-compatible `/v1/embeddings`; empty means lexical search only |
+| `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | embedding model and dimension |
+| `CONTEXTD_BUDGET` | `800` | default token budget |
+| `CONTEXTD_RRF_K` | `18` | RRF constant for all channels; was `60`, no index rebuild needed. Changes the score scale and the hook's default `min_score` (`0.0405` at 18) |
+| `CONTEXTD_PG_BM25_RERANK` | `1` | BM25 reranking of FTS in PostgreSQL; `0` disables it |
+| `CONTEXTD_PG_BM25_BLEND` | `0.1` | share of the legacy IDF score in lexical mode (`vec_w=0`) |
+| `CONTEXTD_GRAPH_W` | `0` | graph channel weight in recall; `0` disables the channel. Can be set per request as `graph_w` |
+| `CONTEXTD_GRAPH_HOPS` | `2` | BFS depth for the ranking graph signal, 1–4 |
+| `CONTEXTD_GRAPH_AUTO_BACKFILL` | `1` | background graph backfill for old facts; `0` means manual only |
+| `CONTEXTD_LLM_URL`, `CONTEXTD_LLM_MODEL` | — | OpenAI-compatible `/v1/chat/completions` and model; without both, LLM features are off |
+| `CONTEXTD_LLM_API_KEY` | — | Optional provider Bearer key (never logged) |
+| `CONTEXTD_LLM_AUTO` | `1` | Queue new facts for consolidation when an LLM is configured |
+| `CONTEXTD_LLM_DREAM_EVERY` | `86400` | Background Dream interval in seconds; `0` means manual only |
 
-Префикс `CONTEXTD_` — исторический; он оставлен для совместимости с уже
-развёрнутыми клиентами и конфигами. Секреты храните в файле с правами `600/640`,
-не в репозитории. Для внешнего доступа ставьте сервис за TLS-прокси.
+The `CONTEXTD_` prefix is historical; it is kept for compatibility with deployed
+clients and configs. Keep secrets in a file with `600`/`640` permissions, never in
+the repository. For external access, put the service behind a TLS proxy.
 
-## Качество поиска
+## Search quality
 
-На контрольном снимке **128 330 фактов в SQLite / 128 350 в PostgreSQL**, набор
-`bench/gold-200.json` (220 вопросов с известной целевой записью), ограничение
-выдачи 5 записей. Значения — `hits@5 / MRR`; это замер конкретной конфигурации,
-а не универсальная гарантия.
+On the internal control snapshot: **128,330 facts in SQLite / 128,350 in
+PostgreSQL**, internal `gold-200` set (220 questions with a known target record),
+retrieval limit 5. Values are `hits@5 / MRR` for one configuration, not a
+universal guarantee.
 
-| Режим | SQLite, `RRF_K=60` | SQLite, `RRF_K=18` | PostgreSQL, `RRF_K=60` до границ полей | PostgreSQL, схема 3, `RRF_K=18` |
+| Mode | SQLite, `RRF_K=60` | SQLite, `RRF_K=18` | PostgreSQL, `RRF_K=60` before field boundaries | PostgreSQL, schema 3, `RRF_K=18` |
 |---|---:|---:|---:|---:|
-| только FTS, budget 400 | 77/220, .198 | 77/220, .198 | 117/220, .412 | **117/220, .408** |
-| полный гибрид, budget 800 | 116/220, .442 | **122/220, .440** | 114/220, .402 | **115/220, .409** |
+| FTS only, budget 400 | 77/220, .198 | 77/220, .198 | 117/220, .412 | **117/220, .408** |
+| Full hybrid, budget 800 | 116/220, .442 | **122/220, .440** | 114/220, .402 | **115/220, .409** |
 
-Волна 12 добавила две вещи. `RRF_K` по умолчанию стал 18 (`CONTEXTD_RRF_K`,
-было 60): на одном снимке это подняло hits@5 SQLite 116→122, а PostgreSQL —
-112→115 (после исправления границ полей). В PostgreSQL поля `text/topic/tags`
-теперь разделены в `fact_search.document` служебным sentinel-токеном
-(`pg_search_schema=3`), поэтому фраза не может склеить конец одного поля с
-началом другого — как и в SQLite FTS5. Само исправление стоит 2 гибридных
-кейсов против прежнего замера (114→112 при `RRF_K=60`); `RRF_K=18` возвращает
-3 (итого 115).
+Wave 12 introduced two changes. The default `RRF_K` became 18 (`CONTEXTD_RRF_K`,
+previously 60): on one snapshot this raised hits@5 in SQLite from 116 to 122 and
+in PostgreSQL from 112 to 115 (after fixing field boundaries). In PostgreSQL the
+`text/topic/tags` fields are now separated in `fact_search.document` by a service
+sentinel token (`pg_search_schema=3`), so a phrase cannot join the end of one
+field to the start of another — just as in SQLite FTS5. The boundary fix itself
+cost 2 hybrid cases compared with the earlier measurement (114→112 at `RRF_K=60`);
+`RRF_K=18` returns 3 (115 total).
 
-В PostgreSQL FTS-ранжировщик считает BM25 (k1=1.2, b=0.75) по позициям
-`tsvector`, с фразовым tf и IDF по prefix-DF, детерминированным tie-break.
-Единая SQL-нормализация запроса и документа (`lower` + `unaccent` + пунктуация),
-`doc_len`/триггеры и динамический avgdl появились в волне 11. FTS+rare/entity
-по волне 11 — 120/220, .434; после sentinel отдельно не перемерялся.
-Остаточный разрыв честный: `unaccent` в PostgreSQL — надмножество SQLite
-`unicode61`, а HNSW/top-60 и веса каналов не входят в строгий паритет.
-Подробности, методика и границы —
-[docs/postgres.md](docs/postgres.md), [docs/retrieval.md](docs/retrieval.md).
+In PostgreSQL the FTS ranker computes BM25 (k1=1.2, b=0.75) over `tsvector`
+positions, with phrase tf and prefix-DF IDF and a deterministic tie-break. Query
+and document normalization (`lower` + `unaccent` + punctuation), `doc_len`/triggers
+and dynamic avgdl were added in wave 11. FTS+rare/entity from wave 11 measured
+120/220, .434; it has not been re-measured separately after the sentinel. The
+remaining gap is honest: `unaccent` in PostgreSQL is a superset of SQLite
+`unicode61`, and HNSW/top-60 and channel weights are outside strict parity.
+Details, methodology and limitations are in
+[docs/postgres.md](docs/postgres.md) and [docs/retrieval.md](docs/retrieval.md).
 
-## Безопасность и эксплуатация
+Evaluation sets with real queries are intentionally not published: they can
+contain users' private data. Use your own control set with `track_hits=false`.
 
-- Все эндпоинты, кроме `/health`, `/docs`/`/openapi.json`, требуют токен или
-  платформенный `ana_`-токен. Без токена сервис не стартует на внешнем
-  интерфейсе. Управление тенантами и чужими токенами — только для root.
-- Мультитенантность — физическая изоляция хранилищ: отдельный SQLite-файл или
-  схема PostgreSQL на тенанта; авторизация всегда идёт по control-plane
-  таблицам default-хранилища. Legacy `CONTEXTD_TOKEN` остаётся root-токеном
-  default. Подробности и границы — [docs/platform.md](docs/platform.md).
-- Команды и профили добавляют физически отдельные store'ы `t_<team>` и
-  `u_<profile>`; членство и роли — в control-plane. Личный store человека не
-  виден коллегам, общий store команды доступен только её участникам согласно
-  роли и скоупам токена. Паролей/SSO/UI и ACL на отдельный факт нет. См.
-  [docs/teamwork.md](docs/teamwork.md).
-- `/health` и `/doctor` помогают мониторингу и диагностике; `/stats` — счётчики.
-- LLM-консолидация выключена без `CONTEXTD_LLM_URL` и `CONTEXTD_LLM_MODEL`.
-  Ключ передаётся только провайдеру; `GET /llm/status` его не раскрывает.
-  Модель не может физически удалить факт: `DELETE`/`UPDATE` — мягкое
-  погашение только проверенных кандидатов, Dream не переписывает старые
-  факты и требует минимум двух свидетельств на вывод.
-- Резервные копии: `pg_dump` для PostgreSQL или согласованный снимок SQLite.
-- Регулярные операции и обновления: [docs/ops.md](docs/ops.md),
+## Security and operations
+
+- All endpoints except `/health`, `/docs` and `/openapi.json` require a token or
+  a platform `ana_` token. The service will not start on an external interface
+  without a token. Tenant and foreign-token management is root-only.
+- Multi-tenancy is physical storage isolation: a separate SQLite file or
+  PostgreSQL schema per tenant; authorization always goes through the
+  control-plane tables in the default store. Legacy `CONTEXTD_TOKEN` remains the
+  default root token. Details and limitations are in [docs/platform.md](docs/platform.md).
+- Teams and profiles add physically separate `t_<team>` and `u_<profile>` stores;
+  membership and roles live in the control plane. A person's personal store is
+  invisible to colleagues; a team store is available only to its members
+  according to their role and token scopes. There are no passwords, SSO, admin UI
+  or per-fact ACLs. See [docs/teamwork.md](docs/teamwork.md).
+- `/health` and `/doctor` support monitoring and diagnostics; `/stats` exposes counters.
+- LLM consolidation is off without `CONTEXTD_LLM_URL` and `CONTEXTD_LLM_MODEL`.
+  The key goes only to the provider; `GET /llm/status` never reveals it. The model
+  cannot physically delete a fact: `DELETE`/`UPDATE` are soft invalidation of
+  verified candidates only, and Dream never rewrites old facts and requires at
+  least two pieces of evidence for an insight.
+- Backups: `pg_dump` for PostgreSQL or a consistent SQLite snapshot.
+- Routine operations and upgrades: [docs/ops.md](docs/ops.md) and
   [docs/update.md](docs/update.md).
-- Сообщения об уязвимостях и правила гигиены — [SECURITY.md](SECURITY.md).
+- Vulnerability reports and hygiene rules: [SECURITY.md](SECURITY.md).
 
-## Документация
+## Documentation
 
-- [examples/README.md](examples/README.md) — абстрактные сценарии работы с контекстом.
-- [docs/architecture.md](docs/architecture.md) — устройство и потоки данных.
-- [docs/api.md](docs/api.md) — HTTP API и параметры (включая слои и историю).
-- [docs/retrieval.md](docs/retrieval.md) — каналы поиска, RRF и веса.
-- [docs/storage.md](docs/storage.md) — модель данных, TTL, ревью, версии.
-- [docs/graph-llm.md](docs/graph-llm.md) — граф знаний, обход, конфликты,
-  LLM-консолидация, Dream, safety-гарантии и новые API.
-- [docs/code.md](docs/code.md) — понимание кода: парсеры, индексация, навигация,
-  MCP-инструменты и ограничения.
-- [docs/platform.md](docs/platform.md) — тенанты, токены, роли/скоупы и
-  физическая изоляция SQLite/PostgreSQL.
-- [docs/teamwork.md](docs/teamwork.md) — командный режим: профили людей,
-  личные и общие store'ы, роли участников, `X-Context-Team`, SDK/MCP и границы.
-- [docs/profile-timeline.md](docs/profile-timeline.md) — профиль (слоты) и
-  таймлайн: контракт, гранулярности, курсоры, границы.
-- [docs/memfs.md](docs/memfs.md) — MemFS: markdown-формат, ревизии, факты-индекс,
-  импорт/экспорт, git-bare-tar, ownership и ограничения.
-- [sdk/README.md](sdk/README.md) — Python/JavaScript SDK и коннекторы.
-- [docs/ingestion.md](docs/ingestion.md) — очередь и индексаторы.
-- [docs/postgres.md](docs/postgres.md) — PostgreSQL, pgvector, миграция и FTS-замеры.
-- [docs/ops.md](docs/ops.md) — эксплуатация, бэкапы, диагностика.
-- [docs/NAMING.md](docs/NAMING.md) — Anamnesis и совместимость имён `contextd`.
-- [docs/roadmap.md](docs/roadmap.md), [docs/backlog.md](docs/backlog.md) — планы.
-- [CHANGELOG.md](CHANGELOG.md) — изменения и релизы.
+- [examples/README.md](examples/README.md) — abstract context-memory scenarios.
+- [docs/architecture.md](docs/architecture.md) — architecture and data flows.
+- [docs/api.md](docs/api.md) — HTTP API and parameters (including layers and history).
+- [docs/retrieval.md](docs/retrieval.md) — search channels, RRF and weights.
+- [docs/storage.md](docs/storage.md) — data model, TTL, review and versions.
+- [docs/writing.md](docs/writing.md) — what to write, deduplication, priorities and secrets.
+- [docs/graph-llm.md](docs/graph-llm.md) — knowledge graph, traversal, conflicts,
+  LLM consolidation, Dream, safety guarantees and new APIs.
+- [docs/code.md](docs/code.md) — code understanding: parsers, indexing, navigation,
+  MCP tools and limitations.
+- [docs/platform.md](docs/platform.md) — tenants, tokens, roles/scopes and physical
+  SQLite/PostgreSQL isolation.
+- [docs/teamwork.md](docs/teamwork.md) — team mode: people profiles, personal and
+  shared stores, member roles, `X-Context-Team`, SDK/MCP and limitations.
+- [docs/profile-timeline.md](docs/profile-timeline.md) — profile (slots) and
+  timeline: contract, granularity, cursors and limitations.
+- [docs/memfs.md](docs/memfs.md) — MemFS: markdown format, revisions, derived facts,
+  import/export, git-bare-tar, ownership and limitations.
+- [sdk/README.md](sdk/README.md) — Python/JavaScript SDKs and connectors.
+- [docs/ingestion.md](docs/ingestion.md) — queue and indexers.
+- [docs/postgres.md](docs/postgres.md) — PostgreSQL, pgvector, migration and FTS measurements.
+- [docs/ops.md](docs/ops.md) — operations, backups and diagnostics.
+- [docs/update.md](docs/update.md) — safe upgrade procedure for PostgreSQL and SQLite.
+- [docs/NAMING.md](docs/NAMING.md) — Anamnesis and the compatibility of `contextd` names.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — contribution rules and test checklist.
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — community standards.
+- [CHANGELOG.md](CHANGELOG.md) — changes and releases.
+- [README.ru.md](README.ru.md) — русская версия этого документа.
 
-## Разработка и тесты
+## Development and tests
 
 ```bash
 pip install -r requirements.txt -r ingest/requirements.txt
@@ -374,10 +401,10 @@ pytest -q
 node sdk/javascript/test.mjs
 ```
 
-PostgreSQL-тесты делают `TRUNCATE`, поэтому фикстура отказывается запускаться,
-если имя БД не содержит `test` (и особенно для `contextd`/`postgres`).
+PostgreSQL tests `TRUNCATE` tables, so the fixture refuses to run unless the
+database name contains `test` (and is not `contextd` or `postgres`).
 
-Интеграционные тесты PostgreSQL запускаются только при явной отдельной тестовой БД:
+PostgreSQL integration tests run only with an explicit, separate test database:
 
 ```bash
 CONTEXTD_BACKEND=postgres \
@@ -385,20 +412,34 @@ CONTEXTD_TEST_PG_DSN='postgresql://contextd:***@127.0.0.1:5433/contextd_test' \
 pytest -q tests/test_postgres_backend.py
 ```
 
-Не запускайте мигратор и тесты на боевой базе. Правила участия — [CONTRIBUTING.md](CONTRIBUTING.md).
+Never run the migrator or tests against a production database. Contribution rules
+are in [CONTRIBUTING.md](CONTRIBUTING.md). Evaluation sets built from real
+queries are kept out of the public repository; use synthetic data or your own
+control set.
 
-## Лицензия
+## Support the project
 
-Anamnesis — свободное программное обеспечение, распространяемое по
-**GNU Affero General Public License v3.0 или любой более поздней версии
-(AGPL-3.0-or-later)**. Текст лицензии — в [LICENSE](LICENSE).
+Anamnesis is developed as an open, self-hosted project. If it is useful to you,
+you can support its development through **DonationAlerts** (for supporters in
+Russia):
 
-Вы можете использовать, изучать, изменять и распространять проект на условиях
-AGPL. Если вы предоставляете пользователям доступ к изменённой версии по сети,
-AGPL требует предоставить им исходный код этой версии под той же лицензией.
-Лицензия не даёт разрешения использовать название проекта или имена авторов
-для продвижения производных без согласия правообладателей.
+[![Donate via DonationAlerts](https://img.shields.io/badge/Donate%20via-DonationAlerts-FF5F5F?style=for-the-badge)](https://www.donationalerts.com/r/wixxct)
 
-Copyright © 2026 EaSeInc и участники Anamnesis. Проект ранее публиковался как
-`contextd`. Сторонние зависимости, шрифты и вендорные файлы сохраняют собственные
-лицензии; они перечислены рядом с соответствующими файлами.
+The repository also contains [`.github/FUNDING.yml`](.github/FUNDING.yml), which
+enables GitHub's Sponsor button with the same link. Thank you for your support.
+
+## License
+
+Anamnesis is free software distributed under the **GNU Affero General Public
+License v3.0 or any later version (AGPL-3.0-or-later)**. The license text is in
+[LICENSE](LICENSE).
+
+You may use, study, modify and redistribute the project under the terms of the
+AGPL. If you make a modified version available to users over a network, the AGPL
+requires you to provide them with the source code of that version under the same
+license. The license does not grant permission to use the project name or author
+names to promote derivatives without the rightsholders' consent.
+
+Copyright © 2026 EaSeInc and Anamnesis contributors. The project was previously
+published as `contextd`. Third-party dependencies, fonts and vendored files keep
+their own licenses; they are listed next to the corresponding files.

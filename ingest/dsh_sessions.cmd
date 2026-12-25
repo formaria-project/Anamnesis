@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-rem Инкрементальный индексатор истории чатов DSH в память srv-ai.
+rem Инкрементальный индексатор истории чатов DSH в память Anamnesis.
 rem Запускается планировщиком (задача DshSessionsIndex) и вручную.
 set PY=%~dp0..\.venv\Scripts\python.exe
 set SCRIPT=%~dp0dsh_sessions.py

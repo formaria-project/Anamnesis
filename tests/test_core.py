@@ -17,9 +17,9 @@ def test_health_reports_vec_state(client):
 def test_remember_then_find_by_another_wordform(client, mod, monkeypatch):
     """«сопла» находит «сопло» при `FTS_PREFIX=1`.
 
-    По умолчанию префикс выключен (он переворачивает bm25 и теряет попадания,
-    см. docs/research/measurement-traps.md), так что падежи добираются только
-    с флагом — тест фиксирует саму механику, а не дефолт.
+    По умолчанию префикс выключен (он переворачивает bm25 и теряет попадания),
+    так что падежи добираются только с флагом — тест фиксирует саму механику,
+    а не дефолт.
     """
     monkeypatch.setattr(mod, "FTS_PREFIX", True)
     client.post("/remember", json={"text": "Сопло 0.6 установлено на AD5X", "topic": "print"})
@@ -152,4 +152,3 @@ def test_migrate_finishes_partially_migrated_schema(tmp_path, mod):
     for name in ("invalid_at", "superseded_by", "review_after", "duplicate_count",
                  "revision_count"):
         assert name in cols, name
-

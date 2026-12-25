@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Индекс истории чатов Hermes (state.db) в память contextd на srv-ai.
+"""Индекс истории чатов Hermes (state.db) в память Anamnesis.
 
 Что забираем: реплики user/assistant (chat), поток рассуждений (reasoning),
 вызовы инструментов и их вывод (tool), написанный агентом код (code — из

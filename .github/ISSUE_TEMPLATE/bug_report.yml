@@ -1,0 +1,48 @@
+name: Bug report
+description: Сообщить об ошибке в Anamnesis
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за сообщение. Не прикладывайте токены, пароли, DSN, дампы
+        памяти и другие секреты. Уязвимости — через Security Advisories, см.
+        SECURITY.md.
+  - type: textarea
+    id: what
+    attributes:
+      label: Что произошло?
+      description: Ожидаемое и фактическое поведение, текст ошибки.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Как воспроизвести
+      description: Команды или шаги; используйте синтетические данные.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Версия или коммит
+      placeholder: "например, main @ 49f102d"
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Хранилище
+      options:
+        - sqlite
+        - postgres
+        - оба
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Окружение
+      description: Python, OS, модель эмбеддера — без секретов.

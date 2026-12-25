@@ -1,112 +1,197 @@
 # Обновление версии на сервере
 
-Короткая процедура для обычного выката, когда база уже доведена схемой и нужно
-только заменить файл и перезапустить службу. Первый выкат на большой базе с
-созданием схемы и чисткой сирот описан отдельно в
-[`first-start.md`](first-start.md) — там же объяснения, почему шаги именно такие.
+Практическая процедура для выката новой версии Anamnesis на существующий сервер.
+Основной production-путь — **PostgreSQL 16 + pgvector**; SQLite остаётся
+автономным одиночным режимом. Команды ниже приведены для типовой службы
+`contextd` из `deploy/contextd.service`; подставьте свои пути, имя контейнера и
+сервиса, если они отличаются.
 
-Замеры ниже — с боевого srv-ai 09.12.2026: база 0,74 ГБ, 121 423 факта,
-31 955 векторов, миграция на доведённой схеме **6–27 с** простоя, WAL не растёт.
+Перед выкатом убедитесь, что:
 
-## 0. Что должно быть на входе
+- рабочее дерево чистое, тесты зелёные, а нужный коммит уже в `main`;
+- на сервере достаточно места под дамп базы (минимум 2× размера БД);
+- вы понимаете, какую версию кода заменяете, и сохранили её для отката.
 
-| Проверка | Команда | Ожидание |
-|---|---|---|
-| Код компилируется | `.venv/Scripts/python.exe -m py_compile server/contextd.py` | exit 0 |
-| Тесты | `.venv/Scripts/python.exe -m pytest tests -q` | все зелёные |
-| md5 локального файла | `md5sum server/contextd.py` | записать |
-| Место на сервере | `df -h /` | ≥ 2× размер базы |
-| Один процесс на базе | `pgrep -af contextd` | ровно один слушает `:8090` |
+## 1. Зафиксировать версию и сделать бэкап PostgreSQL
 
-Второй процесс на той же базе ломает схему и ловит `database is locked` — перед
-выкатом убедиться, что тестовых стендов на боевой базе нет.
-
-## 1. Копия для отката
-
-`cp` живой WAL-базы нельзя — только `Connection.backup`:
+Для PostgreSQL-контура (рекомендуемый и боевой путь):
 
 ```bash
-ssh srv-ai '/opt/contextd/.venv/bin/python /tmp/ctxbackup.py \
-  /srv/contextd/backup-manual/pre-$(git -C /home/user rev-parse --short HEAD).db'
+STAMP=$(date +%Y%m%d-%H%M%S)
+DUMP=/srv/contextd/backup-manual/contextd-pg-$STAMP.dump
+
+docker exec contextd-pg pg_dump -U contextd -d contextd -Fc > "$DUMP"
+test -s "$DUMP"
+docker exec -i contextd-pg pg_restore --list < "$DUMP" | wc -l
+sha256sum "$DUMP" > "$DUMP.sha256"
 ```
 
-Скрипт печатает `quick_check` и сверяет `count(*) from facts` источника и копии.
-Число фактов записать: на него ссылаются проверки в шаге 4.
+Имя контейнера `contextd-pg`, пользователь `contextd` и база `contextd` —
+пример; возьмите значения из своего `deploy/postgres.compose.yml` и
+`/etc/contextd/contextd.env`. Дамп в формате `-Fc` включает все схемы, включая
+`tenant_*`, `u_*` и `t_*`. `pg_restore --list` должен показать непустой список
+записей (TOC). Размер дампа для базы с 128 тыс. фактов — около 260 МБ.
 
-## 2. Подмена файла
+Для SQLite-режима используйте согласованный снимок через `Connection.backup`
+или `sqlite3 .backup`, а не копирование живого WAL-файла:
 
 ```bash
-scp server/contextd.py srv-ai:/tmp/contextd-<sha>.py
-ssh srv-ai 'md5sum /tmp/contextd-<sha>.py'            # сверить с локальным
-ssh srv-ai 'cp -p /opt/contextd/contextd.py /opt/contextd/contextd.py.bak-pre-<sha>'
-ssh srv-ai 'install -m 664 /tmp/contextd-<sha>.py /opt/contextd/contextd.py \
-  && /opt/contextd/.venv/bin/python -m py_compile /opt/contextd/contextd.py && echo COMPILE_OK'
+sqlite3 /srv/contextd/context.db ".backup '/srv/contextd/backup-manual/context-$STAMP.db'"
 ```
 
-Подмена файла сама по себе ничего не ломает: работающий процесс держит старый
-код в памяти, новый подхватится на следующем старте.
+Проверьте снимок через `PRAGMA quick_check` и сравните число фактов источника
+и копии. Секреты и DSN с паролем в дамп не печатайте.
 
-## 3. Рестарт — один `kill`, но сначала пустая очередь
-
-**Проверка перед kill:** `/ingest/stats` → `depth: 0`. Если очередь не пуста,
-воркер может быть внутри эмбеддинга, и uvicorn повиснет на
-«Waiting for background tasks» до `TimeoutStopSec` (90 с), а потом получит
-SIGKILL. На боевом 10.12.2026 так и вышло: SIGTERM не отпустил процесс за 90 с,
-понадобился `kill -9` по тому же PID (systemd поднял службу через `Restart=always`).
+## 2. Сохранить старый код и установить новый
 
 ```bash
-ssh srv-ai 'pid=$(systemctl show -p MainPID --value contextd); kill "$pid"'
+cd /home/user/anamnesis            # каталог репозитория; подставьте свой
+git status --short                 # должно быть пусто
+git rev-parse --short HEAD
+
+CODE_BACKUP=/srv/contextd/backup-manual/code-pre-deploy-$STAMP
+mkdir -p "$CODE_BACKUP"
+for f in /opt/contextd/contextd.py /opt/contextd/contextd_mcp.py \
+         /opt/contextd/pg_store.py /opt/contextd/session_ingest.py \
+         /opt/contextd/code_understanding.py /opt/contextd/llm_consolidator.py \
+         /opt/contextd/memfs.py; do
+  [ -f "$f" ] && cp -p "$f" "$CODE_BACKUP/"
+done
+
+STAGE=/home/user/anamnesis-stage-$STAMP
+mkdir -p "$STAGE"
+cp -a server/*.py "$STAGE/"
+/opt/contextd/.venv/bin/python -m py_compile "$STAGE"/*.py
+
+for f in "$STAGE"/*.py; do
+  install -m 664 "$f" "/opt/contextd/$(basename "$f")"
+done
+cmp /opt/contextd/contextd.py "$PWD/server/contextd.py"
 ```
 
-`Restart=always` поднимает службу через `RestartSec=3`. **Kill ровно один.**
-`StartLimitBurst=5` за 60 с: пять падений подряд → `start-limit-hit`, а
-`systemctl start` требует root, которого на сервере нет.
+Почему копируются все `server/*.py`: production-служба запускается с
+`WorkingDirectory=/opt/contextd` и импортирует `pg_store`, `code_understanding`,
+`llm_consolidator`, `memfs` и `session_ingest` как соседние модули. Одной
+подмены `contextd.py` недостаточно. Скопируйте и `contextd_mcp.py`, если на
+сервере используется MCP-сервер.
 
-Не `pkill -f contextd` (шаблон совпадёт с собственной командой ssh) и не
-`pkill -f uvicorn` (на хосте живут ctxagent, ctxproxy и другие uvicorn).
+## 3. Рестарт
 
-## 4. Готовность и проверки
-
-Порт вяжется **после** миграции, поэтому `is-active` — не критерий:
+Сначала убедитесь, что фоновая очередь пуста, а затем перезапустите службу.
+`contextd.service` обычно настроен с `Restart=always`: достаточно убить
+MainPID. Не используйте `pkill -f contextd` или `pkill -f uvicorn` — шаблон
+может задеть другие процессы.
 
 ```bash
-ssh srv-ai 'for i in $(seq 1 40); do sleep 3; \
-  curl -sf -m 2 localhost:8090/health >/dev/null && { echo "up ~$((i*3))s"; break; }; done'
+TOKEN=$(sed -n 's/^CONTEXTD_TOKEN=//p' /etc/contextd/contextd.env | tail -1 | tr -d '"')
+curl -s -H "X-Context-Token: $TOKEN" localhost:8090/ingest/stats
+
+OLD=$(systemctl show -p MainPID --value contextd)
+echo "old_pid=$OLD"
+kill "$OLD"
+
+for i in $(seq 1 120); do
+  sleep 2
+  NEW=$(systemctl show -p MainPID --value contextd 2>/dev/null || echo 0)
+  if [ "$NEW" != "$OLD" ] && [ "$NEW" != "0" ] && curl -sf -m 2 localhost:8090/health >/dev/null; then
+    echo "up after ~$((i*2))s, new_pid=$NEW"
+    break
+  fi
+done
+systemctl is-active contextd
+```
+
+Для базы около 128 тыс. фактов первый старт после волн 11–13 занял примерно
+**80 секунд**: создаются новые таблицы и пересобирается `fact_search.document`.
+Ждите до 2–3 минут; не запускайте второй процесс на той же базе и не делайте
+повторный `kill`, пока идёт миграция.
+
+Если служба не поднялась, смотрите журнал:
+
+```bash
+journalctl -u contextd --since '-5 min' --no-pager | tail -100
+```
+
+## 4. Проверки после старта
+
+```bash
 curl -s localhost:8090/health
+curl -s -H "X-Context-Token: $TOKEN" localhost:8090/platform/whoami
+curl -s -H "X-Context-Token: $TOKEN" localhost:8090/platform/teams
+curl -s -G -H "X-Context-Token: $TOKEN" \
+  --data-urlencode 'q=Anamnesis' --data-urlencode 'limit=1' \
+  --data-urlencode 'track_hits=false' localhost:8090/recall
 ```
 
-| Поле | Ожидание | Что значит отклонение |
-|---|---|---|
-| `ok` | `true` | `false` — служба живёт, но что-то внутри сломано |
-| `facts` | ≥ числа из шага 1 | меньше — кто-то зовёт `/forget`; больше — норма, ingest не останавливали |
-| `vec_orphans` | `0` | не ноль — удаление векторов не сработало, смотреть `_migrate` |
-| `entities_pending` | `0` после `POST /entity_backfill` | ненулевое — сущности ещё не считали |
-| `vec_error` | пусто | текст — векторный канал деградировал, см. журнал |
+Ожидания:
 
-Плюс журнал и одна живая запись:
+| Проверка | Что должно быть |
+|---|---|
+| `/health` | `ok: true`, `facts` не меньше значения до обновления, `vec_orphans: 0`, `vec_error` пуст |
+| `/health` | `embed_model` совпадает с `embed_model_stored`, `embed_mismatch: false` |
+| `/platform/whoami` | прежние поля плюс `profile`, `team`, `space`, `store`, `token_role`, `teams` |
+| `/platform/teams` | `ok: true`, список команд (для root допустим пустой список) |
+| `/recall` | HTTP 200, есть `items` и `context` |
+| PostgreSQL | есть `platform_team`, `platform_profile`, `platform_member`, `profile_slot`, `timeline_event`, `memfs_doc`; `SELECT value FROM meta WHERE key='pg_search_schema'` = `3` |
+
+Полезные SQL-проверки для PostgreSQL:
 
 ```bash
-ssh srv-ai 'journalctl -u contextd --since "-3 min" --no-pager | grep -E "миграция|Traceback|Uvicorn running"'
-curl -s "localhost:8090/recall?q=<известный_термин>&limit=2"
+docker exec contextd-pg psql -U contextd -d contextd -c \
+  "SELECT count(*) AS facts FROM facts"
+docker exec contextd-pg psql -U contextd -d contextd -c \
+  "SELECT count(*), count(doc_len > 0) FROM fact_search"
+docker exec contextd-pg psql -U contextd -d contextd -c \
+  "SELECT value FROM meta WHERE key='pg_search_schema'"
+```
+
+Проверьте журнал на `Traceback` и сообщения о миграции:
+
+```bash
+journalctl -u contextd --since '-10 min' --no-pager \
+  | grep -Ei 'миграц|Traceback|Uvicorn running|Started server'
 ```
 
 ## 5. Откат
 
+Если новый код не стартует до миграции или ошибка явно связана с кодом:
+
 ```bash
-ssh srv-ai 'cp -p /opt/contextd/contextd.py.bak-pre-<sha> /opt/contextd/contextd.py'
-ssh srv-ai 'kill $(systemctl show -p MainPID --value contextd)'
+# служба должна быть остановлена или перезапущена после подмены
+for f in "$CODE_BACKUP"/*.py; do
+  install -m 664 "$f" "/opt/contextd/$(basename "$f")"
+done
+/opt/contextd/.venv/bin/python -m py_compile /opt/contextd/contextd.py
+OLD=$(systemctl show -p MainPID --value contextd); kill "$OLD"
 ```
 
-Если новые миграции уже прошли и откат нужен вместе с базой — только на
-остановленной службе (подмена файла под живым процессом ломает схему), то есть
-нужен root для `systemctl stop`, либо снимок отдаётся на восстановление
-отдельным окном. Всё, что записано после шага 1, при откате базы теряется —
-поэтому окно между снимком и рестартом держать коротким.
+Миграции Anamnesis аддитивны: старый код обычно продолжает работать после того,
+как новые таблицы уже созданы. Если нужна полная откат к дампу базы, служба
+должна быть остановлена; восстановление выполняется в отдельную базу или на
+остановленном контуре:
 
-## 6. После успеха
+```bash
+docker exec -i contextd-pg pg_restore -U contextd -d contextd --clean --if-exists < "$DUMP"
+```
 
-- Копия из шага 1 живёт день-два, потом удаляется: `rm /srv/contextd/backup-manual/pre-*.db`.
-- `VACUUM` после выката не делать: освободившиеся страницы уходят во freelist и
-  переиспользуются, а VACUUM требует свободного места под копию и блокирует базу.
-- Если выкатывался репозиторий-ветка, а не тег, записать в памяти/README, какой
-  именно коммит стоит на проде: `md5sum /opt/contextd/contextd.py` + `git show`.
+Не откатывайте базу под работающим процессом. Всё, что записано после дампа,
+при полном откате теряется — держите окно обновления коротким.
+
+## 6. После успешного выката
+
+- Запишите установленный коммит и md5/sha256 файлов: `git rev-parse --short HEAD`,
+  `sha256sum /opt/contextd/contextd.py`.
+- Храните дамп и копию кода день-два; затем удалите старые бэкапы по политике
+  хранения.
+- Проверьте, что новые клиентские возможности (команды, SDK, MCP) работают на
+  тестовом профиле/команде, и только после этого объявляйте выкат завершённым.
+- Повторный выкат выполняйте с новым `STAMP`; не перезаписывайте предыдущие
+  бэкапы.
+
+## 7. Кратко для SQLite-одиночки
+
+1. Остановите запись или снимите `.backup`.
+2. Скопируйте `server/*.py` в каталог, откуда запускается uvicorn (плоско).
+3. Проверьте `py_compile`, перезапустите процесс и дождитесь `/health`.
+4. Проверьте `/health`, `/recall`, а после волны 13 — `/platform/whoami`.
+5. Откат — вернуть сохранённые `.py` и, при необходимости, снимок базы.
