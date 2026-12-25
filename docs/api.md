@@ -29,6 +29,11 @@
 | POST | `/expire` | проставить срок задним числом (`dry_run` по умолчанию) |
 | DELETE | `/forget` | удалить запись или тему |
 | POST | `/dedupe` | уборка накопленных дублей и мусора |
+| GET/POST/DELETE | `/profile`, `/profile/slot` | слоты профиля `(topic, sub_topic)` — [profile-timeline.md](profile-timeline.md) |
+| GET/POST/PATCH/DELETE | `/timeline`, `/timeline/event` | события с датой/интервалом и ссылками на факты — [profile-timeline.md](profile-timeline.md) |
+| GET/PUT/DELETE | `/memfs/file`, `/memfs/tree`, `/memfs/history`, `/memfs/diff`, `/memfs/search` | MemFS: markdown-документы, ревизии, diff, поиск по блокам — [memfs.md](memfs.md) |
+| POST | `/memfs/rollback`, `/memfs/import` | rollback ревизии; импорт markdown/zip/tar (import — admin) |
+| GET | `/memfs/export` | json / tar / tar.gz / zip / git-bare-tar |
 
 ## GET /health
 
@@ -835,9 +840,56 @@ SQLite-файл `<TENANT_DIR>/<slug>.db` или PostgreSQL-схема `tenant_<s
   другого тенанта. `admin` тенанта управляет только его токенами и не может
   стать root. `whoami` доступен с любым действующим токеном.
 - Административные маршруты (`/reindex`, `/dedupe`, `/doctor`,
-  `/maintenance/run`, `/source/forget`, `/llm/consolidate`, `/llm/dream`)
+  `/maintenance/run`, `/source/forget`, `/llm/consolidate`, `/llm/dream`,
+  `/memfs/import`)
   требуют `admin`; `/recall_hook` — `read`; остальные GET — `read`, POST/
   PATCH/DELETE изменяющие — `write`.
 - Фоновые воркеры (очередь `/ingest`, LLM, maintenance, graph backfill)
   обходят активных тенантов; действия с токеном тенанта выполняются только в
   его хранилище. Коннекторы/SDK см. [sdk/README.md](../sdk/README.md).
+
+## Профиль и таймлайн
+
+Полный контракт, гранулярности, курсоры и семантику PATCH —
+[profile-timeline.md](profile-timeline.md). Коротко:
+
+| Метод и путь | Параметры / тело | Ответ |
+|---|---|---|
+| `POST /profile/slot` | `{topic, sub_topic, value, kind?, confidence?, source?, source_fact_id?}` | `{ok, action: inserted\|updated\|unchanged, slot}` |
+| `GET /profile/slot` | `topic`, `sub_topic` | `{ok, slot}` или 404 |
+| `GET /profile` | `topic?`, `topic_prefix?`, `kind?`, `limit?` (1…500), `cursor?`, `order?` | `{ok, count, order, has_more, next_cursor, items}` |
+| `DELETE /profile/slot` | `topic`, `sub_topic` | `{ok, deleted: 0\|1}` |
+| `DELETE /profile` | `topic=` или `all=true` | `{ok, deleted}`; иначе 400 |
+| `POST /timeline` | `{occurred_at, title, detail?, granularity?, source?, topic?, fact_ids?, dedupe_key?}` | `{ok, action: inserted\|duplicate, id, event}` |
+| `GET /timeline` | `from?`, `to?`, `q?`, `source?`, `topic?`, `topic_prefix?`, `fact_id?`, `limit?` (1…200), `cursor?`, `order?` | `{ok, count, order, has_more, next_cursor, items}` |
+| `GET /timeline/event` | `id` | `{ok, event, facts}` или 404 |
+| `PATCH /timeline/event` | `id` + только изменяемые поля | `{ok, changed, action, event}`; конфликт `dedupe_key` → 409 |
+| `DELETE /timeline/event` | `id` | `{ok, deleted: 0\|1}` |
+
+Слоты и события не попадают в `facts`/`/recall`, не требуют эмбеддингов и не
+протухают. Менять их — scope `write`, читать — `read`. MCP-инструменты
+`memory_profile` и `memory_timeline`; SDK-методы `profile_slot_*`,
+`profile_list`, `profile_clear`, `timeline_*` (Python и JS).
+
+## MemFS
+
+Полный контракт, формат markdown, факты-индекс, импорт/экспорт и границы —
+[memfs.md](memfs.md). Коротко:
+
+| Метод и путь | Параметры / тело | Ответ |
+|---|---|---|
+| `GET /memfs/tree` | `prefix?`, `include?` (`docs,service,inbox,sources,streams,all`), `limit?`, `offset?` | `{ok, count, total, limit, offset, commit, tree_hash, items}` |
+| `GET /memfs/file` | `path`, `rev?` | `{ok, path, content, content_hash, rev, …}` или 404 |
+| `PUT /memfs/file` | `path` + `{content, base_rev?, force?, message?}` | `{ok, action: created\|updated\|unchanged, rev, content_hash, content, blocks, commit_id, tree_hash}` |
+| `DELETE /memfs/file` | `path`, `base_rev?`, `force?`, `message?` | `{ok, action, deleted: 0\|1, rev?}` |
+| `GET /memfs/history` | `path`, `limit?`, `offset?` | `{ok, path, current_rev, status, total, items}` |
+| `GET /memfs/diff` | `path`, `from_rev?`, `to_rev?`, `context_lines?` | `{ok, path, from_rev, to_rev, changed, diff, added, removed}` |
+| `POST /memfs/rollback` | `path` + `{to_rev, base_rev?, force?, message?}` | `{ok, action, path, rev, to_rev, content_hash, commit_id, tree_hash}` |
+| `GET /memfs/search` | `q`, `path?`, `limit?` (1…100) | `{ok, query, count, items:[{path, block_id, fact_id, kind, tags, text, snippet}]}` |
+| `GET /memfs/export` | `format?` (json по умолчанию), `scope?` (docs по умолчанию) | JSON-объект или бинарный ответ с `X-Memfs-Commit` / `X-Memfs-Tree-Hash` |
+| `POST /memfs/import` | JSON `{files, mode?, base_commit?, force?, dry_run?, message?}` или zip/tar body | `{ok, mode, changed, changes, ignored, action, …}` |
+
+`PUT`/`DELETE`/`rollback` для существующего файла без `base_rev` отвечают 400
+`base_rev_required`; при несовпадении — 409 `rev_conflict` с `current_rev` и
+`current_hash`. Импорт — `admin` (как `/reindex`/`/dedupe`). MCP — инструмент
+`memory_fs`; SDK — `memfs_*`; CLI — `scripts/ctx_memfs.py`.

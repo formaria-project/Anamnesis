@@ -379,3 +379,58 @@ tenant/role/scopes, а `/recall` — не видеть факты default. Не 
 `CONTEXTD_TOKEN` остаётся root-токеном default; старые клиенты не меняются.
 После обновления проверьте `/health`, `/platform/whoami`, `/code/status` и
 сделайте бэкап ДО создания первых тенантов.
+
+## Обновление до волн 9–11: профиль, таймлайн, MemFS и поиск PostgreSQL
+
+**Новые таблицы аддитивны и создаются при старте.** SQLite — `_migrate`,
+PostgreSQL — `_PG_TABLES`/`_PG_INDEXES` в `public` и в схемах тенантов при
+`init_db`/`_ensure_tenant_store`: `profile_slot`, `timeline_event`,
+`timeline_fact`, `memfs_doc`, `memfs_commit`, `memfs_revision`, `memfs_block`.
+Старый код их просто не читает, откат кода безопасен; миграция данных фактов
+не меняет. Как обычно, сделайте бэкап перед обновлением.
+
+**PostgreSQL: `unaccent` и пересборка поискового документа.** `init_pg`
+выполняет `CREATE EXTENSION IF NOT EXISTS unaccent` и проверяет
+`meta.pg_search_schema`; для старой схемы (`pg_search_schema != "2"`)
+пересобирает `fact_search.document`/`doc_len` (триггеры обновляют их и дальше
+при INSERT/UPDATE/DELETE). Это требует прав на создание расширения либо
+заранее установленного `unaccent` в БД; при ошибке прав старт PostgreSQL-
+бэкенда не поднимется — установите расширение администратором БД или дайте
+владельцу БД право `CREATE` в схеме. На проверочной копии боевого дампа
+(128 350 фактов, 38 886 векторов, старая схема `fact_search` без `doc_len`)
+миграция при старте прошла: `fact_search=128350`, `doc_len>0=128350`,
+`avg(doc_len)=106.0397`, `pg_search_schema=2`, расширения
+`plpgsql,vector,unaccent`, три триггера `facts_search_*`. Время старта в этом
+прогоне отдельно не замерялось; для боевой 128k-базы закладывайте паузу на
+пересборку `fact_search` и не запускайте миграцию одновременно с записью.
+
+`CONTEXTD_PG_BM25_AVGDL` теперь по умолчанию `0` — средняя длина берётся
+динамически из `fact_search.doc_len` (результат кешируется на 5 минут, ключ
+включает имя БД/схемы). Положительное значение по-прежнему жёстко задаёт
+avgdl (например, для воспроизведения старого замера). `CONTEXTD_PG_BM25_BLEND`
+(по умолчанию 0.1) — доля старого IDF-скора в лексическом режиме,
+`CONTEXTD_PG_BM25_HYBRID_BLEND` (по умолчанию 0.5) — та же смесь в гибриде с
+вектором; на gold-200 больший гибридный blend поднял hits@5 с 106 до
+113/220. Остальные переменные `CONTEXTD_PG_BM25_*` не менялись.
+
+**MemFS.** Таблицы входят в обычные `pg_dump`/SQLite-бэкап; отдельного
+каталога/файлов на диске нет. `POST /memfs/import` и
+`DELETE /profile`, `DELETE /memfs/file` меняют данные — перед массовым
+импортом делайте бэкап. `GET /memfs/export` не требует записи и может быть
+большим (JSON/архивы); MCP-экспорт ограничен 2 МиБ, для больших выгрузок
+используйте HTTP/CLI `scripts/ctx_memfs.py export -o файл`. При удалении
+факта MemFS вернёт `409 memfs_owned` — это намеренно: менять производный факт
+нужно через `/memfs/file`, rollback или import.
+
+**Тесты на PostgreSQL.** `tests/conftest.py` теперь отказывается запускать
+PG-прогон, если имя БД из `CONTEXTD_PG_DSN`/`CONTEXTD_TEST_PG_DSN` не содержит
+`test` (либо равно `contextd`/`postgres`): фикстура делает `TRUNCATE`.
+Одноразовую БД создавайте отдельно, например `contextd_test_waveN`, и удаляйте
+после прогона. Боевую БД в тестах и миграторе не используйте.
+
+Проверка после обновления: `GET /health` (backend/факты/векторы),
+`GET /doctor`, `GET /profile`, `GET /timeline`, `GET /memfs/tree`,
+`GET /memfs/export?format=json`, а для PostgreSQL —
+`SELECT extname FROM pg_extension` (нужен `unaccent`),
+`SELECT count(*), count(doc_len>0) FROM fact_search` и
+`SELECT value FROM meta WHERE key='pg_search_schema'` (`2`).

@@ -179,12 +179,61 @@ try {
 | `create_token(tenant=None, name="", role="editor", scopes=None, expires_at=None)` | `createToken({ tenant, name, role = "editor", scopes, expiresAt })` | `POST /platform/tokens` |
 | `list_tokens(tenant=None, include_revoked=False)` | `listTokens(tenant, includeRevoked = false)` / `listTokens({ tenant, includeRevoked })` | `GET /platform/tokens` |
 | `revoke_token(token_id)` | `revokeToken(tokenId)` | `DELETE /platform/tokens/{id}` |
+| `profile_slot_get(topic, sub_topic)` | `profileSlotGet(topic, subTopic)` | `GET /profile/slot` |
+| `profile_slot_set(topic, sub_topic, value, kind=None, confidence=None, source=None, source_fact_id=None)` | `profileSlotSet(topic, subTopic, value, { kind, confidence, source, sourceFactId })` | `POST /profile/slot` |
+| `profile_slot_delete(topic, sub_topic)` | `profileSlotDelete(topic, subTopic)` | `DELETE /profile/slot` |
+| `profile_list(topic=None, topic_prefix=None, kind=None, limit=200, cursor=None, order="asc")` / `profile_get` (алиас) | `profileList(options = {})` / `profileGet(options = {})` | `GET /profile` |
+| `profile_clear(topic=None, all=False)` | `profileClear(topic = "", all = false)` | `DELETE /profile` |
+| `timeline_add(occurred_at, title, detail="", **extra)` | `timelineAdd(event = {})` (camelCase или snake_case поля) | `POST /timeline` |
+| `timeline_list(from_=None, to=None, **params)` | `timelineList(options = {})` (в т.ч. `from`/`from_`) | `GET /timeline` |
+| `timeline_get(id)` | `timelineGet(id)` | `GET /timeline/event` |
+| `timeline_update(id, **fields)` | `timelineUpdate(id, fields = {})` | `PATCH /timeline/event` |
+| `timeline_delete(id)` | `timelineDelete(id)` | `DELETE /timeline/event` |
+| `memfs_tree(prefix="", include="docs,service", limit=500, offset=0)` | `memfsTree(options = {})` | `GET /memfs/tree` |
+| `memfs_read(path, rev=None)` | `memfsRead(path, rev = null)` | `GET /memfs/file` |
+| `memfs_write(path, content, base_rev=None, force=False, message=None)` | `memfsWrite(path, content, { baseRev, force = false, message })` | `PUT /memfs/file` |
+| `memfs_delete(path, base_rev=None, force=False, message=None)` | `memfsDelete(path, options = {})` | `DELETE /memfs/file` |
+| `memfs_history(path, limit=50, offset=0)` | `memfsHistory(path, options = {})` | `GET /memfs/history` |
+| `memfs_diff(path, from_rev=0, to_rev=0, context_lines=3)` | `memfsDiff(path, options = {})` | `GET /memfs/diff` |
+| `memfs_rollback(path, to_rev, base_rev=None, force=False, message=None)` | `memfsRollback(path, toRev, { baseRev, force = false, message })` | `POST /memfs/rollback` |
+| `memfs_search(q, path="", limit=20)` | `memfsSearch(q, options = {})` | `GET /memfs/search` |
+| `memfs_export(format="json", scope="docs")` | `memfsExport(format = "json", scope = "docs")` | `GET /memfs/export` |
+| `memfs_import(files, mode="merge", base_commit=None, force=False, dry_run=False, message=None)` | `memfsImport(files, options = {})` или `memfsImport({ files, ... })` | `POST /memfs/import` |
 
 `remember(..., **extra)` / `remember(text, { ...extra })` пробрасывают
 дополнительные поля `RememberIn`: `priority`, `ttl_days`, `expires_at`,
 `source_path`, `source_line`, `episode_id` и др. (значения `None`/`null`
 опускаются). `remember_bulk` принимает готовый список словарей и не
 дополняет их значениями по умолчанию — это делает сервер.
+
+### Профиль, таймлайн, MemFS
+
+Полные контракты — [docs/profile-timeline.md](../docs/profile-timeline.md) и
+[docs/memfs.md](../docs/memfs.md).
+
+- `profile_slot_set`/`profileSlotSet` отправляют только переданные поля:
+  непереданный `kind`/`confidence`/`source_fact_id` не затирает значения слота.
+  Возвращается `{ok, action, slot}`; `profile_list`/`profileList` принимает
+  `topic`, `topic_prefix`, `kind`, `limit`, `cursor`, `order`.
+- `timeline_add`/`timelineAdd` принимает `occurred_at`/`occurredAt`, `title`,
+  `detail`, `granularity`, `source`, `topic`, `fact_ids`/`factIds`,
+  `dedupe_key`/`dedupeKey`; `timeline_update` — те же изменяемые поля плюс
+  `id`. `timeline_list` — `from`, `to`, `q`, `source`, `topic`,
+  `topic_prefix`, `fact_id`, `limit`, `cursor`, `order`. `timeline_get`
+  возвращает `{ok, event, facts}`.
+- `memfs_export`/`memfsExport` для `format="json"` возвращает разобранный
+  JSON-объект; для `tar`, `tar.gz`, `zip`, `git-bare-tar` — бинарный ответ:
+  Python `{data: bytes, content_type, filename, commit, tree_hash}`, JS
+  `{data: Uint8Array, content_type, filename, commit, tree_hash}`. В JS
+  `memfsRead`/`memfsWrite` возвращают объекты ответа сервера; `memfsWrite`
+  принимает `content` строкой.
+- `memfs_import`/`memfsImport` — только JSON-пакет `files` (до 2000 markdown-
+  файлов); архивы и `archive_base64` — через MCP `memory_fs` или HTTP.
+  `base_commit`/`baseCommit` — оптимистичная блокировка импорта; `force`
+  обходит её и `base_rev`. `dry_run`/`dryRun` возвращает план без записи.
+- Ошибки приходят как `AnamnesisError` (Python) / `AnamnesisError` с
+  `status` и `body` (JS); `detail` может быть объектом `{code, message}` —
+  SDK не маскирует его.
 
 ## Код: индексация и навигация
 
@@ -439,9 +488,11 @@ console.log(await docs.sync());
   Повторы и очередь — на стороне вызывающего кода.
 * Python-транспорт по умолчанию — синхронный `urllib.request` (без
   connection pooling и HTTP/2); JS — `fetch` (Node 18+ / браузер).
-* Только JSON; загрузка файлов multipart и скачивание вложений не
-  поддерживаются. `base_url` должен включать схему (`http://` или
-  `https://`).
+* Обычные вызовы — только JSON; загрузка multipart не поддерживается.
+  Исключение — `GET /memfs/export`: бинарные форматы возвращаются как
+  `bytes`/`Uint8Array` (Python/JS); архивы в `POST /memfs/import` — только
+  через MCP или HTTP (SDK Python/JS шлёт JSON `files`). `base_url` должен
+  включать схему (`http://` или `https://`).
 * `code_index`/`sync` каждый раз отправляет полные тексты файлов (сервер
   сам решает, что не изменилось); инкрементальной отправки патчей нет.
   `CodeRepoConnector.collect()` держит тексты файлов в памяти.

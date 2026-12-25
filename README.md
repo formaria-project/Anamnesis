@@ -50,6 +50,18 @@ Anamnesis принимает короткие атомарные записи, �
   кандидатам, очередь с retry/backoff и аудитом, фоновый синтез выводов с
   опорой на свидетельства. По умолчанию выключено; без настройки внешних
   запросов нет.
+- **Профиль и таймлайн.** Слоты профиля `(topic, sub_topic)` с уверенностью,
+  источником, версией и ссылкой на факт; датированные события с
+  гранулярностью, интервалами, `dedupe_key` и связями с фактами. SQL без
+  эмбеддингов, keyset-курсоры, не входят в recall/TTL. См.
+  [docs/profile-timeline.md](docs/profile-timeline.md).
+- **MemFS: markdown как источник истины.** Канонические markdown-документы
+  (`profile.md`, `profile/**`, `topics/**`, `timeline/**`) хранятся в БД с
+  ревизиями, diff, rollback, optimistic locking и поиском по блокам; факты —
+  производный индекс с ownership-защитой. Детерминированный экспорт
+  JSON/tar/tar.gz/zip и **git-bare-tar** (stdlib), атомарный импорт
+  markdown/архивов, read-only проекции. MCP `memory_fs`, SDK и CLI
+  `scripts/ctx_memfs.py`. См. [docs/memfs.md](docs/memfs.md).
 - **Понимание кода.** Индексация исходников, AST-разбор Python и структурный
   разбор других языков, поиск символов с camelCase/snake_case-совместимостью,
   определения, ссылки, граф вызовов, анализ влияния и компактный контекст в
@@ -235,16 +247,19 @@ export CONTEXTD_TOKEN='…'
 вопросов с известной целевой записью), ограничение выдачи 5 записей. Значения —
 `hits@5 / MRR`; это замер конкретной конфигурации, а не универсальная гарантия.
 
-| Режим | SQLite FTS5 | PostgreSQL (старый скор) | PostgreSQL (BM25-rerank) |
+| Режим | SQLite FTS5 (128330) | PostgreSQL до волны 11 (128330) | PostgreSQL волна 11 (128350) |
 |---|---:|---:|---:|
-| только FTS, budget 400 | 77/220, .198 | 54/220, .148 | **72/220, .194** |
-| FTS + rare/entity, budget 800, без вектора | 111/220, .358 | 93/220, .311 | **98/220, .349** |
-| полный гибрид, budget 800 | 115/220, .442 | 108/220, .387 | **111–112/220, .417** |
+| только FTS, budget 400 | 77/220, .198 | 72/220, .194 | **117/220, .412** |
+| FTS + rare/entity, budget 800, без вектора | 111/220, .358 | 98/220, .349 | **120/220, .434** |
+| полный гибрид, budget 800 | 115/220, .442 | 111–112/220, .417 | **113/220, .391** |
 
 В PostgreSQL FTS-ранжировщик считает BM25 (k1=1.2, b=0.75) по позициям
-`tsvector`, с фразовым tf и IDF по prefix-DF, а также использует детерминированный
-tie-break. Остаточное отличие от SQLite в основном связано с разной токенизацией
-(`simple` против `unicode61`). Подробности, методика и ограничения —
+`tsvector`, с фразовым tf и IDF по prefix-DF, детерминированным tie-break.
+Волна 11 добавила единую SQL-нормализацию запроса и документа (`lower` +
+`unaccent` + пунктуация), `doc_len`/триггеры и динамический avgdl; чистый FTS
+и FTS+rare/entity теперь выше SQLite-эталона, в полном гибриде остаётся
+−2 кейса hits@5 и −0.051 MRR — честный остаточный разрыв. Подробности, методика и
+границы —
 [docs/postgres.md](docs/postgres.md), [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Безопасность и эксплуатация
@@ -280,6 +295,10 @@ tie-break. Остаточное отличие от SQLite в основном �
   MCP-инструменты и ограничения.
 - [docs/platform.md](docs/platform.md) — тенанты, токены, роли/скоупы и
   физическая изоляция SQLite/PostgreSQL.
+- [docs/profile-timeline.md](docs/profile-timeline.md) — профиль (слоты) и
+  таймлайн: контракт, гранулярности, курсоры, границы.
+- [docs/memfs.md](docs/memfs.md) — MemFS: markdown-формат, ревизии, факты-индекс,
+  импорт/экспорт, git-bare-tar, ownership и ограничения.
 - [sdk/README.md](sdk/README.md) — Python/JavaScript SDK и коннекторы.
 - [docs/ingestion.md](docs/ingestion.md) — очередь и индексаторы.
 - [docs/postgres.md](docs/postgres.md) — PostgreSQL, pgvector, миграция и FTS-замеры.
@@ -295,6 +314,9 @@ pip install -r requirements.txt -r ingest/requirements.txt
 pytest -q
 node sdk/javascript/test.mjs
 ```
+
+PostgreSQL-тесты делают `TRUNCATE`, поэтому фикстура отказывается запускаться,
+если имя БД не содержит `test` (и особенно для `contextd`/`postgres`).
 
 Интеграционные тесты PostgreSQL запускаются только при явной отдельной тестовой БД:
 

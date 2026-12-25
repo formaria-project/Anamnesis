@@ -87,6 +87,52 @@
   2 skipped**; PostgreSQL-прогон на одноразовой БД (backend + platform API +
   code API): **20 passed**, включая проверку физической изоляции схемы
   тенанта. CI дополнен компиляцией новых модулей и JS-тестами.
+- **Профиль и таймлайн (волна 9):** слоты `profile_slot(topic, sub_topic)`
+  с `value/kind/confidence/source/source_fact_id/version`, события
+  `timeline_event` с `occurred_at/occurred_end/granularity/title/detail`,
+  связями `timeline_fact`, `dedupe_key`, casefold-поиском и keyset-курсорами;
+  `/profile/*`, `/timeline/*`, MCP `memory_profile`/`memory_timeline`, SDK
+  Python/JS. SQL без эмбеддингов, не входит в recall/TTL/консолидацию;
+  ссылки на факты чистятся при `/forget`. Документация —
+  `docs/profile-timeline.md`; тесты `tests/test_profile_timeline.py` (7).
+- **MemFS полностью (волна 10):** `server/memfs.py` — строгий разбор/рендер
+  markdown, percent-пути, лимиты, детерминированные tar/tar.gz/zip и
+  `git-bare-tar` на stdlib; таблицы `memfs_doc/memfs_revision/memfs_block/
+  memfs_commit` в SQLite и PostgreSQL; `/memfs/tree|file|history|diff|
+  rollback|search|export|import`, optimistic locking (`base_rev`/`base_commit`),
+  tombstone/rollback, импорт JSON/zip/tar с `dry_run`/`merge`/`replace`.
+  Факты с `source='memfs'` — производный индекс: `memfs://path#block`,
+  перенос `hits`/`revision_count`, сущности/граф/векторы; ownership-защита от
+  `/forget`, `/pin`, `/verify`, `/expire`, `/dedupe`, `/source/*`. Read-only
+  проекции `README/index/timeline/.anamnesis/inbox/sources/streams`. MCP
+  `memory_fs`, SDK Python/JS, CLI `scripts/ctx_memfs.py`. Документация —
+  `docs/memfs.md`; тесты `tests/test_memfs_format.py` (173),
+  `tests/test_memfs.py` (6, SQLite и PostgreSQL).
+- **Паритет поиска PostgreSQL (волна 11):** SQL-функция
+  `contextd_search_normalize` (lower + `unaccent` + пунктуация), `fact_search.
+  doc_len`, триггеры INSERT/UPDATE/DELETE, нормализация запроса через
+  `pg_query_tokens`/`pg_tsquery` (фразы `<->`, `:*` только на последнем
+  токене), динамический `avg(doc_len)` в BM25 rerank и blend старого
+  IDF-скора. Тесты нормализации/пунктуации/диакритики и триггеров в
+  `tests/test_postgres_backend.py`. На копии боевого дампа (128 350 фактов,
+  38 886 векторов) миграция старой схемы прошла при старте; замер
+  `gold-200`: чистый FTS 117/220, MRR .412 (было 72/.194), FTS+rare/entity
+  120/220, .434 (было 98/.349), полный гибрид — 113/220, .391 (было
+  111–112/.417: hits@5 выше, MRR ниже; SQLite 115/.442; остаточный разрыв
+  гибрида и подбор `PG_BM25_HYBRID_BLEND` описаны в `docs/postgres.md`).
+  Документация — `docs/postgres.md`, `docs/retrieval.md`, `docs/ops.md`.
+- **MCP/SDK/CLI/CI:** `memory_profile`, `memory_timeline`, `memory_fs` в MCP;
+  методы профиля/таймлайна/MemFS и бинарный export в Python/JS SDK; новые
+  тесты `tests/test_mcp_new_tools.py` (3) и `tests/test_sdk.py`; JS-тесты
+  `46/46`; CI и `scripts/check.cmd` компилируют `server/memfs.py` и
+  `scripts/ctx_memfs.py`.
+- **Тесты волн 9–11:** локальный полный SQLite-прогон — **570 passed,
+  2 skipped** (из 572 собранных); PostgreSQL-прогон на одноразовой
+  `contextd_test_wave9` (backend + profile/timeline + MemFS) — **23 passed**.
+  Фикстура
+  PostgreSQL отказывается работать с именем БД без `test`. Документы —
+  `docs/profile-timeline.md`, `docs/memfs.md`; обновлены README, API,
+  архитектура, хранилище, ops, platform, SECURITY, roadmap/backlog.
 
 ### Исправлено
 

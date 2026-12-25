@@ -79,8 +79,8 @@ HTTP-запрос получает `Identity.tenant`; `_conn()` открывае
   `/forget`, `/pin`, `/code/index`, `DELETE /code/repo`, индексация графа,
   постановка в очередь `/ingest` и т.п.).
 - Административные операции — `admin`: `/reindex`, `/dedupe`, `/doctor`,
-  `/maintenance/run`, `/source/forget`, `/llm/consolidate`, `/llm/dream`, все
-  `/platform/*` кроме `whoami`.
+  `/maintenance/run`, `/source/forget`, `/llm/consolidate`, `/llm/dream`,
+  `/memfs/import`, все `/platform/*` кроме `whoami`.
 - **`admin`-скоуп тенанта не равен root.** Управление реестром тенантов
   (`POST/PATCH /platform/tenants`, список всех тенантов, выпуск/просмотр/отзыв
   токенов другого тенанта) — только `is_root` (legacy default admin). Админ
