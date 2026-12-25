@@ -1168,6 +1168,20 @@ PG_BM25_B = float(os.environ.get("CONTEXTD_PG_BM25_B", "0.75"))
 # ухудшает гибрид, а немного поднимает hits@5 относительно чистого BM25).
 PG_BM25_BLEND = float(os.environ.get("CONTEXTD_PG_BM25_BLEND", "0.1"))
 PG_BM25_HYBRID_BLEND = float(os.environ.get("CONTEXTD_PG_BM25_HYBRID_BLEND", "0.5"))
+# Токен-разделитель полей в fact_search.document (см. pg_store.py). Он есть
+# только в PostgreSQL-индексе, в doc_len и BM25-длину не входит.
+PG_FIELD_SENTINEL = "contextdfieldboundary"
+# Константа RRF. 60 — классическая, но на gold-200 она делает верхние ранги
+# почти равными: меньшая 18 усиливает различие мест и на одном снимке
+# поднимает SQLite 116→122 hits@5, PostgreSQL (с границами полей схемы 3)
+# 112→115. Значение можно переопределить без пересборки индекса.
+RRF_K = float(os.environ.get("CONTEXTD_RRF_K", "18"))
+# Порог хука был 0.015 при RRF_K=60 и соответствовал ~7-му рангу одного
+# канала. Сохраняем тот же ранг при другой константе, а не абсолютное число.
+HOOK_MIN_SCORE = round(min(
+    1.0,
+    1.0 / (max(RRF_K, 1e-9) + max(0.0, 1.0 / 0.015 - 60.0)),
+), 4)
 _PG_BM25_INFO: dict[tuple[str, str, bool], tuple[float, list[str], float]] = {}
 _PG_AVGDL_CACHE: dict[str, tuple[float, float]] = {}
 RECENCY_DAYS = float(os.environ.get("CONTEXTD_RECENCY_DAYS", "14"))
@@ -1486,17 +1500,19 @@ def _final_score(pair: tuple[dict, float], recency_w: float | None = None,
 
     `prio_w` — амплитуда веса по kind: 1.0 даёт привычные 0.5–1.5, 0 — выключает
     совсем, 0.1 — ±5 %. Амплитуду нельзя держать большой: соседние позиции RRF
-    отличаются на 1/(60+r) − 1/(61+r), то есть на 1.6 % при r=2, а вид записи
-    (`skill` 40 → 0.90 против `code` 55 → 1.05) менял вес на 17 % и уверенно
-    переворачивал порядок. Приоритет должен сдвигать на шаг-два, а не решать.
+    при RRF_K=60 отличались на 1.6 % при r=2, а вид записи (`skill` 40 → 0.90
+    против `code` 55 → 1.05) менял вес на 17 % и уверенно переворачивал
+    порядок. При RRF_K=18 шаг ранга сильнее, но приоритет по-прежнему мягкий
+    множитель: он должен сдвигать на шаг-два, а не решать.
 
     Свежесть — множитель до 1+recency_w с экспоненциальным спадом: запись
     недельной давности получает почти полный буст, месячной — около трети.
     По умолчанию выключена (recency_w=0), включается параметром recall.
 
     temporal_w — надбавка внутри скобки, приоритет снаружи: свежий `chat`
-    не обгонит старый `constraint`. Масштаб score не меняется (см. ниже),
-    поэтому порог min_score в хуке продолжает работать как раньше.
+    не обгонит старый `constraint`. Масштаб score относительно RRF не
+    меняется (см. ниже); абсолютный порог хука пересчитан от RRF_K
+    (`HOOK_MIN_SCORE`), чтобы отсекать тот же ранг одного канала.
     """
     fact, rrf = pair
     prio = fact.get("priority")
@@ -1512,9 +1528,9 @@ def _final_score(pair: tuple[dict, float], recency_w: float | None = None,
         weight *= 1.0 + w * math.exp(-_age_days(fact) / max(1.0, hl))
     if temporal_w > 0 and max_rrf > 0:
         # Спека требует base = rrf/max_rrf и final = w*(base + TW*ts). Умножать
-        # score на 1/max_rrf нельзя: min_score=0.015 в хуке и все пороги выдачи
-        # заданы в сырых единицах RRF. Поэтому надбавка переводится обратно в
-        # сырые: TW*max_rrf*ts — те же 3 % от лучшего совпадения, тот же порядок.
+        # score на 1/max_rrf нельзя: порог хука и UI ожидают сырые единицы RRF.
+        # Поэтому надбавка переводится обратно в сырые:
+        # TW*max_rrf*ts — те же 3 % от лучшего совпадения, тот же порядок.
         rrf = rrf + temporal_w * max_rrf * _temporal_ts(fact)
     return rrf * weight
 
@@ -2326,7 +2342,8 @@ def _pg_bm25_rerank(con, q: str, rows: list, avgdl: float | None = None,
     for old, row in enumerate(rows):
         fid = int(row["id"])
         lexmap = docs.get(fid, {})
-        dl = sum(len(v) for v in lexmap.values()) or 1
+        dl = (sum(len(v) for v in lexmap.values())
+              - len(lexmap.get(PG_FIELD_SENTINEL, ()))) or 1
         posmap: dict[int, set[str]] = {}
         for lex, poss in lexmap.items():
             for p in poss:
@@ -5584,7 +5601,7 @@ async def _recall_run(
                     print(f"contextd: bm25 rerank fallback ({type(exc).__name__}: {exc})",
                           flush=True)
             for rank, r in enumerate(cur):
-                merged[r["id"]] = [dict(r), fts_w / (60 + rank)]
+                merged[r["id"]] = [dict(r), fts_w / (RRF_K + rank)]
         else:
             # Пустой запрос — это «дай базовый контекст», а не «последнее».
             # Раньше здесь стоял ORDER BY updated_at DESC, и свежие записи
@@ -5625,7 +5642,7 @@ async def _recall_run(
                     if not groups[k]:
                         del groups[k]
             for rank, r in enumerate((mixed + rest)[:pool]):
-                merged[r["id"]] = [dict(r), fts_w / (60 + rank)]
+                merged[r["id"]] = [dict(r), fts_w / (RRF_K + rank)]
         fts_hits = len(merged)
     finally:
         con.close()
@@ -5668,7 +5685,7 @@ async def _recall_run(
                         (rmatch, *vpar_f, *epar_f, max(limit * 2, POOL_MIN)),
                     )
                 for rank, r in enumerate(cur):
-                    add = rare_w / (60 + rank)
+                    add = rare_w / (RRF_K + rank)
                     rare_hits += 1
                     if r["id"] in merged:
                         merged[r["id"]][1] += add
@@ -5708,7 +5725,7 @@ async def _recall_run(
             vec_hits = len(hits)
             for rank, (fid, _score) in enumerate(hits):
                 if fid in merged:
-                    merged[fid][1] += vec_w / (60 + rank)
+                    merged[fid][1] += vec_w / (RRF_K + rank)
                 else:
                     con = _conn()
                     try:
@@ -5716,7 +5733,7 @@ async def _recall_run(
                         if fr and (show_traces or fr["kind"] not in TRACE_KINDS) \
                                 and _valid_now(fr, as_of, include_superseded,
                                                include_expired, now):
-                            merged[fid] = [dict(fr), vec_w / (60 + rank)]
+                            merged[fid] = [dict(fr), vec_w / (RRF_K + rank)]
                     finally:
                         con.close()
 
@@ -5730,11 +5747,11 @@ async def _recall_run(
                                               vpar_f, epar_f)
             for rank, (fid, _w) in enumerate(ent_map.items()):
                 if fid in merged:
-                    merged[fid][1] += ent_w / (60 + rank)
+                    merged[fid][1] += ent_w / (RRF_K + rank)
                 else:
                     fr = con.execute("SELECT * FROM facts WHERE id=?", (fid,)).fetchone()
                     if fr:
-                        merged[fid] = [dict(fr), ent_w / (60 + rank)]
+                        merged[fid] = [dict(fr), ent_w / (RRF_K + rank)]
         finally:
             con.close()
 
@@ -5752,14 +5769,14 @@ async def _recall_run(
                     _graph_channel(con, q, base_ids, limit=max(limit * 2, 8),
                                    hops=max(1, int(graph_hops)))):
                 if fid in merged:
-                    merged[fid][1] += graph_w / (60 + rank)
+                    merged[fid][1] += graph_w / (RRF_K + rank)
                     graph_meta.setdefault(fid, _hop)
                 else:
                     fr = con.execute("SELECT * FROM facts WHERE id=?", (fid,)).fetchone()
                     if fr and (show_traces or fr["kind"] not in TRACE_KINDS) \
                             and _valid_now(fr, as_of, include_superseded,
                                            include_expired, now):
-                        merged[fid] = [dict(fr), graph_w / (60 + rank)]
+                        merged[fid] = [dict(fr), graph_w / (RRF_K + rank)]
                         graph_meta[fid] = _hop
                 graph_hits += 1
         finally:
@@ -6126,7 +6143,7 @@ class HookIn(BaseModel):
     q: str = ""
     limit: int = Field(4, ge=1, le=20)
     budget: int = Field(350, ge=100, le=2000)
-    min_score: float = Field(0.015, ge=0.0, le=1.0)
+    min_score: float = Field(HOOK_MIN_SCORE, ge=0.0, le=1.0)
     max_chars: int = Field(900, ge=100, le=4000)
     stem_boost: float = Field(0.02, ge=0.0, le=0.5)
     traces: bool = Field(False)
@@ -6137,9 +6154,10 @@ async def recall_hook(body: HookIn):
     """Блок памяти, готовый к вставке в промпт: recall + фильтр по основам слов.
 
     Вызывается shell-хуком агента (pre_llm_call). contextd на любой запрос
-    отдаёт хоть что-то, а RRF-скоры лежат в узкой полосе (0.015-0.035), поэтому
-    решает не score, а пересечение основ слов запроса с текстом факта; score
-    только поднимает в списке и отсекает совсем низ rank.
+    отдаёт хоть что-то, а RRF-скоры лежат в узкой полосе, поэтому решает не
+    score, а пересечение основ слов запроса с текстом факта; score только
+    поднимает в списке и отсекает совсем низ rank. Порог по умолчанию
+    считается от RRF_K (0.0405 при RRF_K=18; прежние 0.015 были для 60).
     """
     q = (body.q or "").strip()
     if len(q) < 8:

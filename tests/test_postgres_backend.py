@@ -386,7 +386,16 @@ def test_pg_search_normalization_matches_unaccent_and_punctuation(api):
         norm = con.execute(
             "SELECT contextd_search_normalize(?) AS n",
             (text + " test/parity",)).fetchone()["n"]
+        # Два sentinel-токена отделяют text/topic/tags; без них фраза
+        # «append → test» пересекала бы границу полей, чего FTS5 не делает.
+        # В doc_len (и BM25-длину) они не входят.
         assert doc_len == len(norm.split()) and doc_len > 0
+        def _matches(tsq):
+            return bool(con.execute(
+                "SELECT document @@ to_tsquery('simple', ?) AS m "
+                "FROM fact_search WHERE fact_id=?", (tsq, fid)).fetchone()["m"])
+        assert _matches("'steps' <-> 'append'")
+        assert not _matches("'append' <-> 'test'")
         # Query-side токенизация обязана совпадать с SQL-нормализацией.
         assert pg_store.pg_query_tokens(con, "жёсткий Straße") == [
             "жесткий", "strasse"]

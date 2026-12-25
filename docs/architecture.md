@@ -72,9 +72,9 @@ POST /remember {text, topic, kind, tags, source, pinned, priority}
 ```
 GET /recall?q=…&limit=5&budget=400
   ├── FTS: OR по 12 словам запроса, bm25, top limit*3
-  │        вклад: fts_w / (60 + rank)
+  │        вклад: fts_w / (RRF_K + rank), RRF_K=18
   ├── вектор: bge-m3 → cosine, top limit*2
-  │        вклад: vec_w / (60 + rank)      (складывается с FTS-вкладом)
+  │        вклад: vec_w / (RRF_K + rank)   (складывается с FTS-вкладом)
   ├── score = RRF × (0.5 + priority/100)   приоритет усиливает, но не переворачивает
   ├── опционально: реранк top-N (по умолчанию off)
   └── выдача: max_chars → per_topic → dedup → budget
@@ -87,7 +87,7 @@ hook_event → stdin JSON ─► клиент (4 мс) ─► POST /recall_hook
                                              ├── если q < 8 символов: пусто
                                              ├── _recall_run(limit*3, budget*3, max_chars≤500)
                                              ├── пересечение основ слов запроса и факта == 0 → выброс
-                                             ├── score < min_score (0.015) → выброс
+                                             ├── score < min_score (0.0405) → выброс
                                              ├── порядок: score + 0.02 × overlap
                                              └── построчная нарезка: per_line = max_chars // limit
                                             ◄── {"context": "- [тема] факт…", "n": 3}

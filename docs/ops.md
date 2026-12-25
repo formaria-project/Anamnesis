@@ -380,7 +380,7 @@ tenant/role/scopes, а `/recall` — не видеть факты default. Не 
 После обновления проверьте `/health`, `/platform/whoami`, `/code/status` и
 сделайте бэкап ДО создания первых тенантов.
 
-## Обновление до волн 9–11: профиль, таймлайн, MemFS и поиск PostgreSQL
+## Обновление до волн 9–12: профиль, таймлайн, MemFS и поиск PostgreSQL
 
 **Новые таблицы аддитивны и создаются при старте.** SQLite — `_migrate`,
 PostgreSQL — `_PG_TABLES`/`_PG_INDEXES` в `public` и в схемах тенантов при
@@ -389,17 +389,20 @@ PostgreSQL — `_PG_TABLES`/`_PG_INDEXES` в `public` и в схемах тен�
 Старый код их просто не читает, откат кода безопасен; миграция данных фактов
 не меняет. Как обычно, сделайте бэкап перед обновлением.
 
-**PostgreSQL: `unaccent` и пересборка поискового документа.** `init_pg`
+**PostgreSQL: `unaccent`, границы полей и пересборка поискового документа.** `init_pg`
 выполняет `CREATE EXTENSION IF NOT EXISTS unaccent` и проверяет
-`meta.pg_search_schema`; для старой схемы (`pg_search_schema != "2"`)
+`meta.pg_search_schema`; для старой схемы (`pg_search_schema != "3"`)
 пересобирает `fact_search.document`/`doc_len` (триггеры обновляют их и дальше
-при INSERT/UPDATE/DELETE). Это требует прав на создание расширения либо
+при INSERT/UPDATE/DELETE). В схеме 3 нормализованные `text`, `topic`, `tags`
+разделены в документе служебным токеном `contextdfieldboundary`: он не даёт
+фразе пересечь границу полей (как FTS5), но не входит в `doc_len` и
+BM25-длину. Это требует прав на создание расширения либо
 заранее установленного `unaccent` в БД; при ошибке прав старт PostgreSQL-
 бэкенда не поднимется — установите расширение администратором БД или дайте
 владельцу БД право `CREATE` в схеме. На проверочной копии боевого дампа
 (128 350 фактов, 38 886 векторов, старая схема `fact_search` без `doc_len`)
 миграция при старте прошла: `fact_search=128350`, `doc_len>0=128350`,
-`avg(doc_len)=106.0397`, `pg_search_schema=2`, расширения
+`avg(doc_len)=106.0397`, `pg_search_schema=3`, расширения
 `plpgsql,vector,unaccent`, три триггера `facts_search_*`. Время старта в этом
 прогоне отдельно не замерялось; для боевой 128k-базы закладывайте паузу на
 пересборку `fact_search` и не запускайте миграцию одновременно с записью.
@@ -412,6 +415,16 @@ avgdl (например, для воспроизведения старого з
 `CONTEXTD_PG_BM25_HYBRID_BLEND` (по умолчанию 0.5) — та же смесь в гибриде с
 вектором; на gold-200 больший гибридный blend поднял hits@5 с 106 до
 113/220. Остальные переменные `CONTEXTD_PG_BM25_*` не менялись.
+
+**`RRF_K` и порог хука (волна 12).** `CONTEXTD_RRF_K` теперь по умолчанию
+`18` (было `60`); это общий дефолт для SQLite и PostgreSQL. На одном снимке
+gold-200 он поднял hits@5 SQLite 116→122, PostgreSQL (с границами полей
+схемы 3) 112→115; MRR: SQLite .442→.440, PostgreSQL .394→.409. Абсолютные
+скоры при 18 примерно втрое выше прежних, поэтому стандартный порог
+`/recall_hook` пересчитан с `0.015` на `0.0405` (тот же ~7-й ранг одного
+канала). Если задаёте `CONTEXTD_RRF_K` вручную или передаёте `min_score` в
+старых конфигах, пересчитайте порог; явный `min_score` в теле запроса
+остаётся главнее дефолта. Пересборка индекса для смены `RRF_K` не нужна.
 
 **MemFS.** Таблицы входят в обычные `pg_dump`/SQLite-бэкап; отдельного
 каталога/файлов на диске нет. `POST /memfs/import` и
@@ -427,10 +440,14 @@ PG-прогон, если имя БД из `CONTEXTD_PG_DSN`/`CONTEXTD_TEST_PG_D
 `test` (либо равно `contextd`/`postgres`): фикстура делает `TRUNCATE`.
 Одноразовую БД создавайте отдельно, например `contextd_test_waveN`, и удаляйте
 после прогона. Боевую БД в тестах и миграторе не используйте.
+В CI GitHub Actions добавлен отдельный job `postgres` (Python 3.12/3.13,
+сервис `pgvector/pgvector:pg16`): он гоняет `tests/test_postgres_backend.py`,
+`tests/test_profile_timeline.py` и `tests/test_memfs.py` с
+`CONTEXTD_BACKEND=postgres`; SQLite job остаётся отдельным.
 
 Проверка после обновления: `GET /health` (backend/факты/векторы),
 `GET /doctor`, `GET /profile`, `GET /timeline`, `GET /memfs/tree`,
 `GET /memfs/export?format=json`, а для PostgreSQL —
 `SELECT extname FROM pg_extension` (нужен `unaccent`),
 `SELECT count(*), count(doc_len>0) FROM fact_search` и
-`SELECT value FROM meta WHERE key='pg_search_schema'` (`2`).
+`SELECT value FROM meta WHERE key='pg_search_schema'` (`3`).

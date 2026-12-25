@@ -22,7 +22,7 @@ PG_TEXT_CONFIG = "simple"
 # Версия формата лексического индекса PostgreSQL. Меняется вместе с
 # токенизатором/триггером; отсутствие или старое значение в meta запускает
 # идемпотентную пересборку fact_search при старте (включая схемы тенантов).
-PG_SEARCH_SCHEMA_VERSION = "2"
+PG_SEARCH_SCHEMA_VERSION = "3"
 
 _PG_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _PG_NORM_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
@@ -691,19 +691,33 @@ _PG_SEARCH_FN = """
 CREATE OR REPLACE FUNCTION contextd_search_sync() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
-  norm text;
+  nt text; np text; ng text;
+  norm text; plain text;
 BEGIN
   IF TG_OP = 'DELETE' THEN
     DELETE FROM fact_search WHERE fact_id = OLD.id;
     RETURN OLD;
   END IF;
-  norm := contextd_search_normalize(
-      coalesce(NEW.text, '') || ' ' || coalesce(NEW.topic, '') || ' ' ||
-      coalesce(NEW.tags, ''));
+  -- Фразы в FTS5 не пересекают границы колонок text/topic/tags.  В
+  -- PostgreSQL один document, поэтому между полями вставляем служебный
+  -- токен: он занимает позицию и не даёт фразе склеить конец одного поля
+  -- с началом другого.  Одинаковые sentinel-токены есть в документе у всех
+  -- записей и не встречаются в запросах пользователя.
+  nt := contextd_search_normalize(coalesce(NEW.text, ''));
+  np := contextd_search_normalize(coalesce(NEW.topic, ''));
+  ng := contextd_search_normalize(coalesce(NEW.tags, ''));
+  norm := nt ||
+      ' contextdfieldboundary ' ||
+      np ||
+      ' contextdfieldboundary ' ||
+      ng;
+  -- Длина документа для BM25 не включает служебные sentinel-токены:
+  -- она должна остаться прежней (сумма слов трёх полей).
+  plain := btrim(nt || ' ' || np || ' ' || ng);
   INSERT INTO fact_search(fact_id, document, doc_len)
   VALUES (NEW.id, to_tsvector('simple', norm),
-      CASE WHEN norm = '' THEN 0
-           ELSE length(norm) - length(replace(norm, ' ', '')) + 1 END)
+      CASE WHEN plain = '' THEN 0
+           ELSE length(plain) - length(replace(plain, ' ', '')) + 1 END)
   ON CONFLICT (fact_id) DO UPDATE
     SET document = excluded.document, doc_len = excluded.doc_len;
   RETURN NEW;
@@ -787,11 +801,14 @@ def rebuild_pg_search(con: PgConnection) -> None:
     con.execute("TRUNCATE fact_search")
     con.execute(
         "INSERT INTO fact_search(fact_id, document, doc_len) "
-        "SELECT id, to_tsvector('simple', n), "
-        "CASE WHEN n = '' THEN 0 ELSE length(n) - length(replace(n, ' ', '')) + 1 END "
-        "FROM (SELECT id, contextd_search_normalize("
-        "coalesce(text,'') || ' ' || coalesce(topic,'') || ' ' || coalesce(tags,'')) AS n "
-        "FROM facts) s"
+        "SELECT id, to_tsvector('simple', nt || ' contextdfieldboundary ' || np || "
+        "' contextdfieldboundary ' || ng), "
+        "CASE WHEN plain = '' THEN 0 "
+        "ELSE length(plain) - length(replace(plain, ' ', '')) + 1 END "
+        "FROM (SELECT id, nt, np, ng, btrim(nt || ' ' || np || ' ' || ng) AS plain "
+        "FROM (SELECT id, contextd_search_normalize(coalesce(text,'')) AS nt, "
+        "contextd_search_normalize(coalesce(topic,'')) AS np, "
+        "contextd_search_normalize(coalesce(tags,'')) AS ng FROM facts) p) s"
     )
     con.execute(
         "INSERT INTO meta(key, value) VALUES('pg_search_schema', ?) "
