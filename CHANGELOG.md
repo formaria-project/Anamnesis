@@ -52,9 +52,41 @@
   статистика) и документация `docs/graph-llm.md`; обновлены README, API,
   архитектура, хранилище, поиск, эксплуатация, PostgreSQL, roadmap/backlog.
 - Тесты: `tests/test_graph.py`, `tests/test_llm_consolidation.py`,
-  `tests/test_llm_client.py` и два PostgreSQL-интеграционных теста; всего
-  252 SQLite-теста прошли (1 skipped), плюс 8 PostgreSQL-тестов на одноразовой
-  базе.
+  `tests/test_llm_client.py` и PostgreSQL-интеграционные тесты; на момент волн
+  5–6 прошли 252 SQLite-теста (1 skipped), плюс 8 PostgreSQL-тестов.
+- **Понимание кода:** `server/code_understanding.py` (Python AST + структурный
+  zero-dependency разбор JS/TS, Go, Rust, Java, C/C++, C#, Kotlin, Ruby, PHP,
+  Swift, SQL, shell, JSON/YAML/Markdown), таблицы `code_repo`/`code_file`/
+  `code_symbol`/`code_edge` в SQLite и PostgreSQL, API `/code/index`,
+  `/code/repos`, `/code/status`, `/code/outline`, `/code/search`,
+  `/code/definition`, `/code/symbol`, `/code/references`, `/code/callgraph`,
+  `/code/impact`, `/code/context`, `DELETE /code/repo`. Инкремент по sha256,
+  `force`, `prune`, лимиты и фильтры секретных/игнорируемых путей; MCP
+  `code_index`/`code_navigate`. Документация — `docs/code.md`.
+- **Платформа:** мультитенантность с физической изоляцией (`TENANT_DIR/<slug>.db`
+  в SQLite, схема `tenant_<slug>` в PostgreSQL), control-plane
+  `platform_tenant`/`platform_token`, хешированные `ana_`-токены, роли
+  `reader`/`editor`/`admin`, сужаемые скоупы, срок, отзыв, `last_used_at`;
+  API `/platform/whoami`, `/platform/tenants`, `/platform/tokens`; root-only
+  управление тенантами/чужими токенами; фоновые воркеры (queue, LLM,
+  maintenance, graph backfill) по всем активным тенантам. Legacy
+  `CONTEXTD_TOKEN` — root default, старые API совместимы. Документация —
+  `docs/platform.md`.
+- **SDK и коннекторы:** независимые от внешних библиотек Python/JavaScript
+  клиенты `sdk/python/anamnesis.py` и `sdk/javascript/anamnesis.mjs` (память,
+  граф, код, платформа), коннекторы `CodeRepoConnector` и
+  `MemoryDirectoryConnector`, `sdk/README.md`, тесты Python и `node:test`.
+  Новые env: `CONTEXTD_TENANT_DIR`, `CONTEXTD_CODE_MAX_FILE_BYTES`,
+  `CONTEXTD_CODE_MAX_FILES`, `CONTEXTD_CODE_MAX_TOTAL_BYTES`. Обновлены
+  README, `docs/api.md`, архитектура, хранилище, ops, PostgreSQL, roadmap/
+  backlog, SECURITY, CONTRIBUTING.
+- **Тесты волн 7–8:** `tests/test_code_parser.py` (21), `tests/test_code_api.py`
+  (4), `tests/test_platform.py` (6), `tests/test_sdk.py` и
+  `tests/test_sdk_connectors.py` (95 passed, 1 skipped),
+  `sdk/javascript/test.mjs` (44). Итоговый SQLite-прогон: **379 passed,
+  2 skipped**; PostgreSQL-прогон на одноразовой БД (backend + platform API +
+  code API): **20 passed**, включая проверку физической изоляции схемы
+  тенанта. CI дополнен компиляцией новых модулей и JS-тестами.
 
 ### Исправлено
 
