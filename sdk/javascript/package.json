@@ -1,0 +1,30 @@
+{
+  "name": "@anamnesis/sdk",
+  "version": "1.0.0",
+  "description": "Минималистичный JavaScript SDK и коннекторы для HTTP API Anamnesis (contextd) без зависимостей",
+  "type": "module",
+  "main": "./anamnesis.mjs",
+  "exports": {
+    ".": "./anamnesis.mjs",
+    "./connectors": "./connectors.mjs"
+  },
+  "files": [
+    "anamnesis.mjs",
+    "connectors.mjs",
+    "test.mjs"
+  ],
+  "scripts": {
+    "test": "node test.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "anamnesis",
+    "contextd",
+    "memory",
+    "sdk",
+    "connectors"
+  ],
+  "license": "AGPL-3.0-or-later"
+}
