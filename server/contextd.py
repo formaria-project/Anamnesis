@@ -4839,10 +4839,15 @@ async def _queue_worker() -> None:
     pruned_at: dict[str, float] = {}
     while True:
         did_work = False
-        for slug in await asyncio.to_thread(_active_tenant_slugs):
+        # Первый _claim должен произойти сразу при старте воркера, как в
+        # исходной версии: иначе на медленном раннере фоновый воркер может
+        # впервые проверить очередь уже после того, как тест вставил строку
+        # и сам собирается вызвать _claim. Списки тенантов/claim — короткие
+        # синхронные SQLite/PG-вызовы (так было и до тенантов).
+        for slug in _active_tenant_slugs():
             with _worker_tenant(slug):
                 try:
-                    batch = await asyncio.to_thread(_claim, Q_CLAIM_BATCH)
+                    batch = _claim(Q_CLAIM_BATCH)
                 except Exception as exc:
                     print(f"contextd: queue claim failed tenant={slug} ({exc})", flush=True)
                     continue
@@ -4857,7 +4862,7 @@ async def _queue_worker() -> None:
                             time.monotonic() - last >= QUEUE_PRUNE_EVERY):
                         pruned_at[slug] = time.monotonic()
                         try:
-                            n = await asyncio.to_thread(_queue_prune_pass)
+                            n = _queue_prune_pass()
                             if n:
                                 print(f"contextd: queue pruned {n} stale rows "
                                       f"tenant={slug}", flush=True)
