@@ -571,6 +571,72 @@ def test_platform_tokens():
     assert path_of(transport.calls[6]["url"]) == "/platform/tokens/tok%2F2%20x"
 
 
+def test_platform_teams_profiles_team_header_and_profile_token():
+    client, transport = make_client(
+        *[json_response({}) for _ in range(14)], team="acme")
+    client.list_teams()
+    assert transport.calls[0]["method"] == "GET"
+    assert path_of(transport.calls[0]["url"]) == "/platform/teams"
+    client.create_team("acme", "Acme")
+    assert transport.calls[1]["body"] == {"slug": "acme", "name": "Acme"}
+    client.create_team("plain")
+    assert transport.calls[2]["body"] == {"slug": "plain"}
+    client.get_team("a/b c")
+    assert path_of(transport.calls[3]["url"]) == "/platform/teams/a%2Fb%20c"
+    client.update_team("acme", name="ACME", status="disabled")
+    call = transport.calls[4]
+    assert call["method"] == "PATCH"
+    assert path_of(call["url"]) == "/platform/teams/acme"
+    assert call["body"] == {"name": "ACME", "status": "disabled"}
+    client.list_profiles()
+    assert path_of(transport.calls[5]["url"]) == "/platform/profiles"
+    client.create_profile("alice", "Alice", team="acme", role="editor")
+    assert transport.calls[6]["body"] == {
+        "slug": "alice", "name": "Alice", "team": "acme", "role": "editor"}
+    client.create_profile("bob")
+    assert transport.calls[7]["body"] == {"slug": "bob"}
+    client.update_profile("alice", status="disabled")
+    call = transport.calls[8]
+    assert call["method"] == "PATCH"
+    assert path_of(call["url"]) == "/platform/profiles/alice"
+    assert call["body"] == {"status": "disabled"}
+    client.list_team_members("acme")
+    assert path_of(transport.calls[9]["url"]) == "/platform/teams/acme/members"
+    client.add_team_member("acme", "carol", role="reader")
+    call = transport.calls[10]
+    assert call["method"] == "POST"
+    assert call["body"] == {"profile": "carol", "role": "reader"}
+    client.update_team_member("acme", "carol", "editor")
+    call = transport.calls[11]
+    assert call["method"] == "PATCH"
+    assert path_of(call["url"]) == "/platform/teams/acme/members/carol"
+    assert call["body"] == {"role": "editor"}
+    client.remove_team_member("acme", "carol")
+    call = transport.calls[12]
+    assert call["method"] == "DELETE"
+    assert path_of(call["url"]) == "/platform/teams/acme/members/carol"
+    client.create_token(profile="alice", name="laptop", role="editor")
+    assert transport.calls[13]["body"] == {
+        "profile": "alice", "name": "laptop", "role": "editor"}
+    # Команда — заголовок каждого запроса, включая платформенные.
+    assert all(c["headers"].get("X-Context-Team") == "acme"
+               for c in transport.calls)
+    assert client.team == "acme"
+
+
+def test_team_header_optional_and_validated():
+    client, transport = make_client(json_response({"items": []}))
+    client.recall("x")
+    assert "X-Context-Team" not in transport.calls[0]["headers"]
+    team_client, team_transport = make_client(
+        json_response({"items": []}), team="  Acme  ")
+    assert team_client.team == "acme"
+    team_client.recall("x")
+    assert team_transport.calls[0]["headers"]["X-Context-Team"] == "acme"
+    with pytest.raises(TypeError):
+        AnamnesisClient(BASE, team=123)
+
+
 # --- ошибки ----------------------------------------------------------------
 
 

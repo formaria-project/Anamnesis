@@ -3,6 +3,10 @@
 Anamnesis поддерживает несколько независимых пространств памяти в одном
 процессе. Это **физическая изоляция хранилищ**, а не фильтр по колонке
 `tenant_id`: у каждого тенанта свои таблицы памяти, графа, LLM-очереди и кода.
+Поверх тенантов работает командный режим: у каждого человека есть личный
+профиль и личный store, а общая база команды — отдельный store с участниками и
+ролями (подробно — [teamwork.md](teamwork.md)). Одиночный SQLite-режим при этом
+не требует ни профилей, ни команд.
 
 ## Модель тенантов
 
@@ -31,6 +35,14 @@ Anamnesis поддерживает несколько независимых п�
   default, даже если запрос пришёл с токеном другого тенанта. В тенантных
   хранилищах есть пустые копии этих таблиц ради единого `SCHEMA`, но они не
   используются для авторизации.
+- Профили и команды — тоже control-plane таблицы `platform_profile`,
+  `platform_team`, `platform_member` в default. Профиль `alice` получает
+  store-тенант `u_alice`, команда `acme` — `t_acme` (обычные строки
+  `platform_tenant` и отдельные физические хранилища). Токен профиля — обычный
+  `ana_`-токен с `tenant=u_alice`; команда выбирается заголовком
+  `X-Context-Team: acme` на один запрос. Права в команде — роль участника
+  (`reader`/`editor`/`admin`) пересекается со скоупами токена. Полная модель,
+  примеры и границы — [teamwork.md](teamwork.md).
 
 Изоляция распространяется на память (`facts`, `fact_vec`, `fact_search`,
 `fact_link`), граф (`graph_node`, `graph_edge`, конфликты, LLM-задачи и логи),
@@ -62,6 +74,25 @@ HTTP-запрос получает `Identity.tenant`; `_conn()` открывае
 Токен передаётся в `X-Context-Token` (или `X-Api-Key`/`Authorization: Bearer`,
 как и раньше). Не передавайте его в query string и логи.
 
+### Профили и команды
+
+- **Профиль** (`platform_profile`) — человек. Его токены привязаны к личному
+  store `u_<profile>`; без `X-Context-Team` все data-запросы идут туда. Другой
+  профиль, даже в той же команде, личный store не видит.
+- **Команда** (`platform_team`) — общий store `t_<team>`. Заголовок
+  `X-Context-Team: <team>` (алиас `X-Anamnesis-Team`) выбирает его на время
+  запроса. Без заголовка запрос остаётся в личном store; с заголовком — в
+  общем. Автоматического слияния выдачи двух store нет.
+- Членство в команде и роль хранятся в `platform_member`. `reader` только
+  читает, `editor` читает и пишет, `admin` дополнительно управляет
+  участниками своей команды. Эффективные скоупы — пересечение скоупов токена
+  и роли в команде. Root (legacy default admin) может открыть любую активную
+  команду без membership; обычный admin-токен без профиля/членства — нет.
+- Создавать команды/профили и менять их статус может только root; root также
+  выпускает токены по `profile`. Team-admin может добавлять/менять/удалять
+  участников своей команды. Отключение команды блокирует её общий store, но
+  не личный store человека; отключение профиля блокирует его токены.
+
 ### Роли и скоупы
 
 | Роль | Скоупы по умолчанию |
@@ -81,14 +112,24 @@ HTTP-запрос получает `Identity.tenant`; `_conn()` открывае
 - Административные операции — `admin`: `/reindex`, `/dedupe`, `/doctor`,
   `/maintenance/run`, `/source/forget`, `/llm/consolidate`, `/llm/dream`,
   `/memfs/import`, все `/platform/*` кроме `whoami`.
+- В выбранной команде (`X-Context-Team`) к этому добавляется роль участника:
+  `reader` — только `read`; `editor` — `read`, `write`; `admin` — `read`,
+  `write`, `admin`. Если токен уже сужен, остаётся пересечение. Для управления
+  участниками нужны и `admin`-скоуп токена, и роль `admin` в команде (либо
+  root).
 - **`admin`-скоуп тенанта не равен root.** Управление реестром тенантов
   (`POST/PATCH /platform/tenants`, список всех тенантов, выпуск/просмотр/отзыв
   токенов другого тенанта) — только `is_root` (legacy default admin). Админ
   тенанта может выпускать/смотреть/отзывать только токены своего тенанта.
 
-`GET /platform/whoami` возвращает `{tenant, role, scopes, is_root, legacy,
-token_id, auth}` и работает с любым действующим токеном. Ответ на неверный
-токен — `401`, на нехватку скоупа/root — `403`.
+`GET /platform/whoami` возвращает прежние поля `{tenant, role, scopes, is_root,
+legacy, token_id, auth}` и дополнительные `{profile, team, space, store,
+token_role, teams}`. Работает с любым действующим токеном. `tenant` — всегда
+личный тенант токена; `store` — фактический store запроса (`u_*`, `t_*` или
+`default`); `role` — эффективная роль (в команде — роль участника);
+`token_role` — исходная роль токена. Ответ на неверный токен — `401`, на
+нехватку скоупа/root/membership — `403`, на неизвестную команду в заголовке —
+`404`.
 
 ## API платформы
 
@@ -98,9 +139,20 @@ token_id, auth}` и работает с любым действующим ток
 | `GET /platform/tenants` | root | Список тенантов |
 | `POST /platform/tenants` `{slug,name?}` | root | Создать тенант и его хранилище (`200`); дубликат — `409` |
 | `PATCH /platform/tenants/{slug}` `{name?,status?}` | root | Переименовать / `active|disabled` |
-| `POST /platform/tokens` `{tenant?,name?,role?,scopes?,expires_at?}` | root или admin тенанта | Выпустить токен; `tenant` по умолчанию — свой. Сырой `token` только в этом ответе |
+| `POST /platform/tokens` `{tenant?,profile?,name?,role?,scopes?,expires_at?}` | root или admin тенанта | Выпустить токен; `tenant` по умолчанию — свой; `profile` (вместо `tenant`) выбирает личный store профиля. Сырой `token` только в этом ответе |
 | `GET /platform/tokens?tenant=&include_revoked=false` | root или admin тенанта | Метаданные токенов без `token`/`token_hash`. Root без `tenant` видит все, админ тенанта — только свой |
 | `DELETE /platform/tokens/{id}` | root или admin тенанта | Мягкий отзыв (`revoked_at`), идемпотентно |
+| `POST /platform/teams` `{slug,name?}` | root | Создать команду и общий store `t_<slug>`; `409` на дубликат |
+| `GET /platform/teams` | root; профиль с admin-скоупом | Список команд: root — все, профиль — свои (с `role`) |
+| `GET /platform/teams/{slug}` | root или team-admin | Метаданные команды |
+| `PATCH /platform/teams/{slug}` `{name?,status?}` | root | Переименовать / `active|disabled`; store синхронизируется |
+| `POST /platform/profiles` `{slug,name?,team?,role?}` | root | Создать профиль и личный store `u_<slug>`; опционально сразу добавить в команду |
+| `GET /platform/profiles` | root | Список профилей |
+| `PATCH /platform/profiles/{slug}` `{name?,status?}` | root | Переименовать / `active|disabled`; store синхронизируется |
+| `GET /platform/teams/{team}/members` | root или team-admin | Участники команды |
+| `POST /platform/teams/{team}/members` `{profile,role}` | root или team-admin | Добавить существующий профиль в команду |
+| `PATCH /platform/teams/{team}/members/{profile}` `{role}` | root или team-admin | Сменить роль участника |
+| `DELETE /platform/teams/{team}/members/{profile}` | root или team-admin | Удалить из команды; профиль и его данные остаются |
 
 Пример:
 
@@ -125,10 +177,13 @@ curl -s "$ANAMNESIS_URL/platform/whoami" -H "X-Context-Token: $TOKEN"
 токены, не удаляя их.
 
 Python SDK предоставляет методы `whoami()`, `list_tenants()`, `create_tenant()`,
-`update_tenant()`, `create_token()`, `list_tokens()`, `revoke_token()`;
-в JavaScript — `whoami()`, `listTenants()`, `createTenant()`, `updateTenant()`,
-`createToken()`, `listTokens()`, `revokeToken()`. См.
-[`sdk/README.md`](../sdk/README.md).
+`update_tenant()`, `create_token()`, `list_tokens()`, `revoke_token()`, а также
+методы команд/профилей `list_teams()`, `create_team()`, `get_team()`,
+`update_team()`, `list_profiles()`, `create_profile()`, `update_profile()`,
+`list_team_members()`, `add_team_member()`, `update_team_member()`,
+`remove_team_member()`; в JavaScript — `camelCase`-аналоги и snake_case-алиасы.
+Конструктор клиента принимает `team`; MCP/hook/CLI читают `CONTEXTD_TEAM`. См.
+[`sdk/README.md`](../sdk/README.md) и [teamwork.md](teamwork.md).
 
 ## Совместимость и границы
 
@@ -141,10 +196,13 @@ Python SDK предоставляет методы `whoami()`, `list_tenants()`,
   с его БД/схемой default либо перенесите данные отдельным скриптом. Создание
   тенанта с уже существующим файлом/схемой не перезаписывает их, но и не
   импортирует.
-- Роли — на уровне токена, а не пользователя: отдельного реестра людей, SSO,
-  OAuth, аудита входов и ротации из UI нет. Root-токен один (env), для
-  нескольких root-администраторов используйте разные legacy-инстансы или
-  платформенные токены default с ролью admin (они не `is_root`).
+- Роли есть и у токена, и у участника команды (профиля). Но паролей, SSO/OAuth,
+  самостоятельной регистрации, UI-ротации, журнала аудита входов, прав на
+  отдельный факт и квот нет. Root-токен один (env), для нескольких
+  root-администраторов используйте разные legacy-инстансы или платформенные
+  токены default с ролью admin (они не `is_root`). Root может выпустить токен
+  любого профиля; это модель административного доверия, а не «секрет от
+  администратора».
 - Изоляция — логическая на уровне БД и файловая для SQLite. Все тенанты
   обслуживает один процесс и один пул подключений к PostgreSQL; вредоносный
   SQL-инъекцией пользователь мог бы выйти за схему, поэтому запросы
@@ -155,10 +213,13 @@ Python SDK предоставляет методы `whoami()`, `list_tenants()`,
   и общие функции создаются в БД как обычно. Бэкап `pg_dump` включает все
   схемы; при восстановлении проверьте список `tenant_*`.
 - SQLite-бэкап теперь должен включать не только `CONTEXTD_DB`, но и
-  `CONTEXTD_TENANT_DIR/*.db` (или использовать онлайн-бэкап через API/`VACUUM
-  INTO` для каждого файла). В `docs/ops.md` приведён чек-лист.
+  `CONTEXTD_TENANT_DIR/*.db` (включая `u_*.db`/`t_*.db`; или использовать
+  онлайн-бэкап через API/`VACUUM INTO` для каждого файла). PostgreSQL:
+  `pg_dump` всей базы включает схемы `u_*`/`t_*`. В `docs/ops.md` приведён
+  чек-лист.
 
-Проверка: `pytest tests/test_platform.py` (SQLite и физическая изоляция),
+Проверка: `pytest tests/test_platform.py tests/test_teams.py` (SQLite и
+физическая изоляция; `test_teams.py` также в PostgreSQL job CI),
 `tests/test_code_api.py::test_code_namespace_is_tenant_isolated`,
 `tests/test_postgres_backend.py::test_code_understanding_and_tenant_schema_on_postgres`
 (одноразовая БД PostgreSQL).

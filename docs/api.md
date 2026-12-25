@@ -816,21 +816,36 @@ curl -sG "$ANAMNESIS_URL/code/callgraph" -H "X-Context-Token: $ANAMNESIS_TOKEN" 
 
 ## Платформа: тенанты, токены и скоупы
 
-Подробная модель — [platform.md](platform.md). Legacy `CONTEXTD_TOKEN` —
-root/admin тенанта `default`. Платформенные токены начинаются с `ana_`, в БД
-хранится только sha256; открытый токен возвращается один раз при создании.
-Тенант запроса определяется токеном; данные хранятся физически отдельно:
-SQLite-файл `<TENANT_DIR>/<slug>.db` или PostgreSQL-схема `tenant_<slug>`.
+Подробная модель — [platform.md](platform.md), командный режим —
+[teamwork.md](teamwork.md). Legacy `CONTEXTD_TOKEN` — root/admin тенанта
+`default`. Платформенные токены начинаются с `ana_`, в БД хранится только
+sha256; открытый токен возвращается один раз при создании. Тенант запроса
+определяется токеном; данные хранятся физически отдельно: SQLite-файл
+`<TENANT_DIR>/<slug>.db` или PostgreSQL-схема `tenant_<slug>`. Профиль
+человека — store `u_<profile>`, команда — store `t_<team>`; заголовок
+`X-Context-Team: <team>` (алиас `X-Anamnesis-Team`) на время запроса выбирает
+общий store команды. Без заголовка профильный токен работает с личным store.
 
 | Метод и путь | Кто | Параметры / тело | Ответ |
 |---|---|---|---|
-| `GET /platform/whoami` | любой действующий токен | — | `{tenant,role,scopes,is_root,legacy,token_id,auth}` |
+| `GET /platform/whoami` | любой действующий токен | — | `{tenant,role,scopes,is_root,legacy,token_id,auth,profile,team,space,store,token_role,teams}` |
 | `GET /platform/tenants` | root | — | `{ok,items:[{slug,name,status,created_at,updated_at}]}` |
 | `POST /platform/tenants` | root | `{slug,name?}` | `{ok,slug,name,status,created_at,updated_at}`; `409` на дубликат |
 | `PATCH /platform/tenants/{slug}` | root | `{name?,status?:active|disabled}` | Обновлённый тенант; `404` если нет |
-| `POST /platform/tokens` | root или admin тенанта | `{tenant?,name?,role?:reader|editor|admin,scopes?,expires_at?}` | Метаданные + `token` (единственный раз) |
+| `POST /platform/tokens` | root или admin тенанта | `{tenant?,profile?,name?,role?:reader|editor|admin,scopes?,expires_at?}` | Метаданные + `token` (единственный раз); `profile` выбирает store профиля |
 | `GET /platform/tokens` | root или admin тенанта | `tenant`, `include_revoked=false` | `{ok,items:[...]}`, без `token`/`token_hash`; админ тенанта видит только свой |
 | `DELETE /platform/tokens/{id}` | root или admin тенанта | — | `{ok,id,tenant,revoked_at}`; мягкий отзыв, идемпотентно |
+| `POST /platform/teams` | root | `{slug,name?}` | `{ok,slug,name,status,tenant,created_at,updated_at}`; `409` на дубликат |
+| `GET /platform/teams` | root; профиль с admin-скоупом | — | `{ok,items:[...]}`; root видит все, профиль — свои команды с `role` |
+| `GET /platform/teams/{slug}` | root или team-admin | — | `{ok,slug,name,status,tenant,...,role}` |
+| `PATCH /platform/teams/{slug}` | root | `{name?,status?:active|disabled}` | Обновлённая команда; store-тенант синхронизируется |
+| `POST /platform/profiles` | root | `{slug,name?,team?,role?:reader|editor|admin}` | `{ok,...,membership}`; создаёт личный store `u_<slug>` |
+| `GET /platform/profiles` | root | — | `{ok,items:[{slug,name,status,tenant,...}]}` |
+| `PATCH /platform/profiles/{slug}` | root | `{name?,status?:active|disabled}` | Обновлённый профиль; store-тенант синхронизируется |
+| `GET /platform/teams/{team}/members` | root или team-admin | — | `{ok,team,items:[{team,profile,role,name,profile_status,...}]}` |
+| `POST /platform/teams/{team}/members` | root или team-admin | `{profile,role?:reader|editor|admin}` | `{ok,team,profile,role,...}`; `409` если уже участник |
+| `PATCH /platform/teams/{team}/members/{profile}` | root или team-admin | `{role}` | Обновлённое членство |
+| `DELETE /platform/teams/{team}/members/{profile}` | root или team-admin | — | `{ok,team,profile,deleted:true}`; профиль и его store остаются |
 
 - `scopes` — непустое подмножество скоупов роли; `expires_at` — ISO-8601 в
   будущем; роль можно сузить только вниз. Неизвестный `ana_`, отозванный,
@@ -839,6 +854,12 @@ SQLite-файл `<TENANT_DIR>/<slug>.db` или PostgreSQL-схема `tenant_<s
 - Root-only: список/создание/изменение тенантов, выпуск/просмотр/отзыв токенов
   другого тенанта. `admin` тенанта управляет только его токенами и не может
   стать root. `whoami` доступен с любым действующим токеном.
+- В команде роль участника (`reader`/`editor`/`admin`) пересекается со
+  скоупами токена; `X-Context-Team` с неизвестной командой → `404`, без
+  membership/для отключённой команды → `403`, недопустимый заголовок → `400`.
+  Root может открыть любую активную команду без membership; обычный admin-токен
+  — нет. Создание команд/профилей и `PATCH /platform/teams/*` — root-only;
+  участниками управляет root или team-admin (`admin` в токене и в команде).
 - Административные маршруты (`/reindex`, `/dedupe`, `/doctor`,
   `/maintenance/run`, `/source/forget`, `/llm/consolidate`, `/llm/dream`,
   `/memfs/import`)

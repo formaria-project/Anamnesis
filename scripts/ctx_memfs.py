@@ -38,7 +38,8 @@ def _client() -> AnamnesisClient:
     url = os.environ.get("CONTEXTD_URL") or env.get("CONTEXTD_URL") or "http://127.0.0.1:8090"
     token = (os.environ.get("CONTEXTD_TOKEN") or env.get("CONTEXTD_TOKEN")
              or env.get("CTXD_TOKEN") or "")
-    return AnamnesisClient(url, token=token, timeout=120)
+    team = (os.environ.get("CONTEXTD_TEAM") or env.get("CONTEXTD_TEAM") or "")
+    return AnamnesisClient(url, token=token, timeout=120, team=team or None)
 
 
 def _print_json(value) -> None:

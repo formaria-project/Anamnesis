@@ -5,6 +5,41 @@
 
 ## [Unreleased] — Anamnesis, 2026-12-25
 
+### Волна 13 — командный режим: профили и общие пространства
+
+- **Профили людей и команды.** Control-plane таблицы `platform_profile`,
+  `platform_team`, `platform_member` (SQLite `SCHEMA` и PostgreSQL
+  `_PG_TABLES`/`_PG_INDEXES`, миграции аддитивны). Профиль `alice` получает
+  личный физически изолированный store-тенант `u_alice`, команда `acme` —
+  общий `t_acme`. Личные факты, профиль/таймлайн, MemFS и код не видны
+  коллегам; общая база доступна участникам команды.
+- **Выбор пространства.** Заголовок `X-Context-Team: <team>` (алиас
+  `X-Anamnesis-Team`) переключает data-запрос на общий store команды; без
+  заголовка токен профиля работает с личным store. Автослияния выдачи нет.
+  `GET /platform/whoami` дополнен `profile`, `team`, `space`, `store`,
+  `token_role`, `teams`; прежние поля и поведение сохранены.
+- **Роли и ограничения.** Роль участника `reader`/`editor`/`admin`
+  пересекается со скоупами личного токена; root legacy может открыть любую
+  активную команду, обычный admin-токен — только будучи участником-админом.
+  API: `POST/GET/PATCH /platform/teams`, `GET/POST /platform/profiles` +
+  `PATCH /platform/profiles/{slug}`, `GET/POST/PATCH/DELETE
+  /platform/teams/{team}/members...`; `POST /platform/tokens` принимает
+  `profile`. Team-admin управляет участниками своей команды, реестр — только
+  root.
+- **Клиенты.** Python/JavaScript SDK получили параметр `team` и методы
+  команд/профилей/участников; MCP, hook и CLI (`scripts/ctx.py`,
+  `scripts/ctx_memfs.py`) читают `CONTEXTD_TEAM`. SDK и JS-тесты обновлены.
+- **Одиночный режим сохранён.** SQLite остаётся полноценным автономным
+  режимом без PostgreSQL/команд; старые тенанты и токены работают без
+  миграции данных. Команды поддерживаются и на SQLite, но для нескольких
+  активных людей рекомендуется PostgreSQL.
+- **Тесты и документация.** `tests/test_teams.py` (изоляция store'ов,
+  membership, пересечение прав, отключение, root-only управление) включён в
+  SQLite- и PostgreSQL-job CI; новые тесты SDK. Добавлены
+  [docs/teamwork.md](docs/teamwork.md), обновлены README, platform/api/ops,
+  roadmap, backlog и sdk/README. Границы: нет паролей/SSO/OAuth/UI, аудита
+  входов, квот и ACL на отдельный факт внутри команды.
+
 ### Волна 12 — PostgreSQL: границы полей, RRF_K=18, CI
 
 - **Поиск PostgreSQL: границы полей.** В `fact_search.document`

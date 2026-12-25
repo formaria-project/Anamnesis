@@ -47,7 +47,10 @@ source_fact_id?}` — upsert. Для существующего слота **н�
 При жёстком удалении факта (`/forget`, `/dedupe`, `/source/forget`) ссылка
 `source_fact_id` обнуляется, сам слот и его `version`/`updated_at` остаются.
 Профиль читается по `read`, меняется по `write`; у тенантов физическая
-изоляция (отдельный SQLite-файл / схема PostgreSQL).
+изоляция (отдельный SQLite-файл / схема PostgreSQL). Здесь «профиль» — слоты
+памяти, а не учётная запись человека: личные слоты лежат в его store
+`u_<profile>`, а слоты с `X-Context-Team: <team>` — в общем store команды
+`t_<team>` (см. [teamwork.md](teamwork.md)).
 
 ## Таймлайн: события
 

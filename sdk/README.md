@@ -41,6 +41,7 @@ from anamnesis_connectors import CodeRepoConnector, MemoryDirectoryConnector
 client = AnamnesisClient(
     os.environ.get("CONTEXTD_URL", "http://127.0.0.1:8090"),
     token=os.environ["CONTEXTD_TOKEN"],
+    team=os.environ.get("CONTEXTD_TEAM") or None,  # None — личный store профиля
     timeout=30,
 )
 ```
@@ -65,6 +66,7 @@ import { CodeRepoConnector, MemoryDirectoryConnector } from "./sdk/javascript/co
 const client = new AnamnesisClient({
   baseUrl: process.env.CONTEXTD_URL ?? "http://127.0.0.1:8090",
   token: process.env.CONTEXTD_TOKEN,
+  team: process.env.CONTEXTD_TEAM ?? "",  // пусто — личный store профиля
   timeoutMs: 30000,
 });
 ```
@@ -73,6 +75,11 @@ const client = new AnamnesisClient({
 `new AnamnesisClient(baseUrl, token, { timeoutMs, fetchImpl })` и
 `new AnamnesisClient({ baseUrl, token, timeoutMs, fetchImpl })`.
 `fetchImpl` можно подменить (тесты, прокси, кастомный HTTP-клиент).
+
+Если конструктору передан `team` (Python) / `team` в опциях (JavaScript),
+клиент добавляет `X-Context-Team: <team>` ко всем запросам: data-запросы
+работают с общим store команды, а без `team` — с личным store профиля.
+Подробная модель и ограничения — [docs/teamwork.md](../docs/teamwork.md).
 Модуль `anamnesis.mjs` не использует Node-API и пригоден для браузера при
 включённом CORS на сервере; `connectors.mjs` работает только в Node.
 
@@ -176,9 +183,20 @@ try {
 | `list_tenants()` | `listTenants()` | `GET /platform/tenants` |
 | `create_tenant(slug, name="")` | `createTenant(slug, name = "")` | `POST /platform/tenants` |
 | `update_tenant(slug, **fields)` | `updateTenant(slug, fields)` | `PATCH /platform/tenants/{slug}` |
-| `create_token(tenant=None, name="", role="editor", scopes=None, expires_at=None)` | `createToken({ tenant, name, role = "editor", scopes, expiresAt })` | `POST /platform/tokens` |
+| `create_token(tenant=None, name="", role="editor", scopes=None, expires_at=None, profile=None)` | `createToken({ tenant, profile, name, role = "editor", scopes, expiresAt })` | `POST /platform/tokens` |
 | `list_tokens(tenant=None, include_revoked=False)` | `listTokens(tenant, includeRevoked = false)` / `listTokens({ tenant, includeRevoked })` | `GET /platform/tokens` |
 | `revoke_token(token_id)` | `revokeToken(tokenId)` | `DELETE /platform/tokens/{id}` |
+| `list_teams()` | `listTeams()` | `GET /platform/teams` |
+| `create_team(slug, name="")` | `createTeam(slug, name = "")` | `POST /platform/teams` |
+| `get_team(slug)` | `getTeam(slug)` | `GET /platform/teams/{slug}` |
+| `update_team(slug, **fields)` | `updateTeam(slug, fields)` | `PATCH /platform/teams/{slug}` |
+| `list_profiles()` | `listProfiles()` | `GET /platform/profiles` |
+| `create_profile(slug, name="", team=None, role="editor")` | `createProfile(slug, name = "", team = null, role = "editor")` | `POST /platform/profiles` |
+| `update_profile(slug, **fields)` | `updateProfile(slug, fields)` | `PATCH /platform/profiles/{slug}` |
+| `list_team_members(team)` | `listTeamMembers(team)` | `GET /platform/teams/{team}/members` |
+| `add_team_member(team, profile, role="reader")` | `addTeamMember(team, profile, role = "reader")` | `POST /platform/teams/{team}/members` |
+| `update_team_member(team, profile, role)` | `updateTeamMember(team, profile, role)` | `PATCH /platform/teams/{team}/members/{profile}` |
+| `remove_team_member(team, profile)` | `removeTeamMember(team, profile)` | `DELETE /platform/teams/{team}/members/{profile}` |
 | `profile_slot_get(topic, sub_topic)` | `profileSlotGet(topic, subTopic)` | `GET /profile/slot` |
 | `profile_slot_set(topic, sub_topic, value, kind=None, confidence=None, source=None, source_fact_id=None)` | `profileSlotSet(topic, subTopic, value, { kind, confidence, source, sourceFactId })` | `POST /profile/slot` |
 | `profile_slot_delete(topic, sub_topic)` | `profileSlotDelete(topic, subTopic)` | `DELETE /profile/slot` |

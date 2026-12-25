@@ -16,6 +16,7 @@ import sys
 import urllib.request
 
 BASE = os.environ.get("CONTEXTD_URL", "http://127.0.0.1:8090").rstrip("/")
+TEAM = os.environ.get("CONTEXTD_TEAM", "").strip()
 ENV_FILE = os.path.join(os.path.expanduser("~"), ".hermes_srv_ai.env")
 TIMEOUT = 4.0
 MIN_LEN = 8
@@ -67,12 +68,12 @@ def main() -> None:
     if not token:
         return
     body = json.dumps({"q": query[:QUERY_CHARS]}, ensure_ascii=False).encode("utf-8")
+    headers = {"X-Context-Token": token, "Content-Type": "application/json"}
+    if TEAM:
+        # Пусто — личный store профиля; иначе общий store выбранной команды.
+        headers["X-Context-Team"] = TEAM
     req = urllib.request.Request(
-        BASE + "/recall_hook",
-        data=body,
-        headers={"X-Context-Token": token, "Content-Type": "application/json"},
-        method="POST",
-    )
+        BASE + "/recall_hook", data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8"))

@@ -7,6 +7,8 @@ Works on Linux and Windows.
 Environment:
   CONTEXTD_URL    default http://127.0.0.1:8090
   CONTEXTD_TOKEN  token from /etc/contextd/contextd.env
+  CONTEXTD_TEAM   optional team slug: all memory tools work in the shared
+                  team store (X-Context-Team); empty means personal store.
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ import urllib.request
 
 URL = os.environ.get("CONTEXTD_URL", "http://127.0.0.1:8090").rstrip("/")
 TOKEN = os.environ.get("CONTEXTD_TOKEN", "").strip()
+TEAM = os.environ.get("CONTEXTD_TEAM", "").strip()
 PROTOCOL = "2025-06-18"
 
 TOOLS = [
@@ -276,7 +279,7 @@ TOOLS = [
     },
     {
         "name": "platform_whoami",
-        "description": "Show the tenant, role, scopes and auth mode of the configured token.",
+        "description": "Show the tenant, profile, team, role, scopes and auth mode of the configured token (CONTEXTD_TEAM selects the team).",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -290,6 +293,8 @@ def _call(method: str, path: str, body=None, params=None):
     req = urllib.request.Request(url, data=data, method=method)
     if TOKEN:
         req.add_header("X-Context-Token", TOKEN)
+    if TEAM:
+        req.add_header("X-Context-Team", TEAM)
     if data:
         req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req, timeout=30) as resp:
@@ -308,6 +313,8 @@ def _call_raw(method: str, path: str, body=None, params=None,
     req = urllib.request.Request(url, data=data, method=method)
     if TOKEN:
         req.add_header("X-Context-Token", TOKEN)
+    if TEAM:
+        req.add_header("X-Context-Team", TEAM)
     if data is not None:
         req.add_header("Content-Type", content_type or "application/json")
     with urllib.request.urlopen(req, timeout=120) as resp:

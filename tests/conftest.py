@@ -67,6 +67,9 @@ def _wipe() -> None:
         con.execute("DELETE FROM code_symbol")
         con.execute("DELETE FROM code_file")
         con.execute("DELETE FROM code_repo")
+        con.execute("DELETE FROM platform_member")
+        con.execute("DELETE FROM platform_profile")
+        con.execute("DELETE FROM platform_team")
         con.execute("DELETE FROM platform_token")
         if contextd.BACKEND == "postgres":
             tenant_rows = con.execute(

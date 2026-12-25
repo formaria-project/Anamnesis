@@ -7,7 +7,9 @@
 > профиль и таймлайн — [profile-timeline.md](profile-timeline.md);
 > MemFS (markdown как источник истины, git-bare-tar, import/export) —
 > [memfs.md](memfs.md); паритет поиска PostgreSQL (нормализация SQL,
-> `doc_len`, динамический avgdl, замеры) — [postgres.md](postgres.md).
+> `doc_len`, динамический avgdl, замеры) — [postgres.md](postgres.md);
+> командный режим (профили, личные/общие store'ы, роли) —
+> [teamwork.md](teamwork.md).
 > См. также [roadmap.md](roadmap.md). Остальные пункты ниже — исторический
 > снимок состояния на старый коммит; перед планированием проверяйте их по
 > коду/README.
@@ -55,10 +57,11 @@
 | 5 — граф: типизированные рёбра, multi-hop, графовая дистанция, `FactConflict` | ✅ сделано 25.12.2026 | ответы на «через что связано», противоречия как объект; [graph-llm.md](graph-llm.md) | — |
 | 6 — консолидация: ADD/UPDATE/DELETE на входе, фоновый «Dream» | ✅ сделано 25.12.2026 | необязательная LLM-консолидация с очередью, аудитом и Dream; [graph-llm.md](graph-llm.md) | нужен настроенный OpenAI-совместимый провайдер; без него выключено |
 | 7 — код: AST/структурный разбор, camelCase/snake_case, MCP-навигация | ✅ сделано 25.12.2026 | `code_*`, `/code/*`, MCP `code_index`/`code_navigate`, SDK-коннектор; Python AST + zero-dependency сканер других языков (без tree-sitter). Границы: [code.md](code.md) | — |
-| 8 — платформа: мультитенантность, токены/роли/скоупы, SDK Python+JS, коннекторы | ✅ сделано 25.12.2026 | физическая изоляция файлов/схем, control-plane, root-only управление, фоновые воркеры, SDK и коннекторы; [platform.md](platform.md). ACL на пользователя/SSO/UI не входили | — |
+| 8 — платформа: мультитенантность, токены/роли/скоупы, SDK Python+JS, коннекторы | ✅ сделано 25.12.2026 | физическая изоляция файлов/схем, control-plane, root-only управление, фоновые воркеры, SDK и коннекторы; [platform.md](platform.md). ACL на отдельный факт/SSO/UI не входили; профили и команды добавлены в волне 13 | — |
 | 9 — профиль и таймлайн (memobase своими силами) | ✅ сделано 25.12.2026 | слоты `topic`/`sub_topic`, события с интервалами и связями, SQL без эмбеддингов, курсоры; [profile-timeline.md](profile-timeline.md) | — |
 | 10 — MemFS полностью | ✅ сделано 25.12.2026 | формат markdown, `/memfs/*`, ownership-защита, read-only проекции, детерминированные архивы и git-bare-tar, импорт; [memfs.md](memfs.md) | — |
 | 11 — паритет поиска PostgreSQL | ✅ near parity 25.12.2026 | Волна 12: SQL-границы полей (sentinel, схема 3) и `RRF_K=18`; gold-200: SQLite 122/220 (.440; было 116/.442), PostgreSQL 115/220 (.409; было 113/.391; при RRF 60 со схемой 3 — 112/.394), чистый PG FTS 117/220 (.408); остаточные отличия — unaccent-надмножество, HNSW/top-60, веса каналов; [postgres.md](postgres.md) | — |
+| 13 — командный режим: профили, личные/общие store'ы, роли участников | ✅ сделано 25.12.2026 | `platform_team`/`platform_profile`/`platform_member`, store `t_<team>`/`u_<profile>`, `X-Context-Team`, `/platform/teams` и `/platform/profiles`, SDK Python+JS, `CONTEXTD_TEAM` в MCP/hook/CLI; одиночный SQLite не меняется; [teamwork.md](teamwork.md). Без паролей/SSO/UI и ACL на отдельный факт | — |
 
 Итого по волнам 4–12: **все реализованные волны закрыты**; исходная оценка
 44 дня относилась к плану до выполнения. Отдельно остаются только явно

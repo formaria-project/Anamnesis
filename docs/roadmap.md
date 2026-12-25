@@ -193,10 +193,26 @@ SQLite-файл / PostgreSQL-схема `tenant_<slug>`), control-plane `platfor
 платформа), коннекторы `CodeRepoConnector` и `MemoryDirectoryConnector`.
 Подробности и границы — [platform.md](platform.md), [sdk/README.md](../sdk/README.md).
 
-Отличие от исходного плана: вместо ACL на пользователя/команду (`user`/`team`/
-`agent`, `private/team/restricted`) реализованы тенанты и роли токенов;
-отдельного реестра пользователей, SSO/OAuth, аудита входов, квот и UI
-управления нет. Это осознанная граница первой версии платформы.
+Отличие от исходного плана: вместо ACL на отдельный факт
+(`user`/`team`/`agent`, `private/team/restricted`) реализованы тенанты, роли
+токенов, а в волне 13 — профили людей с личными store'ами и команды с общим
+store'ом и ролями участников. Паролей, SSO/OAuth, самостоятельной регистрации,
+аудита входов, квот, UI управления и прав на отдельную запись внутри команды
+нет. Это осознанная граница платформы.
+
+## Волна 13 — командный режим ✅ сделано (25.12.2026)
+
+Профиль человека — личный физически изолированный store `u_<profile>`;
+команда — общий store `t_<team>`; членство и роли `reader`/`editor`/`admin`
+хранятся в `platform_member`. Заголовок `X-Context-Team` (алиас
+`X-Anamnesis-Team`) выбирает общий store на один запрос; без него токен
+работает с личным. Эффективные права — пересечение скоупов токена и роли
+участника; root/team-admin управляют реестром/участниками. Одиночный
+SQLite-режим и старые токены/тенанты сохранены без миграции данных. API
+`/platform/teams`, `/platform/profiles`, `/platform/teams/{team}/members`;
+`whoami` получил `profile/team/space/store/token_role/teams`; SDK Python/JS,
+MCP `CONTEXTD_TEAM`, hook/CLI. Тесты `tests/test_teams.py` (SQLite и PostgreSQL
+CI); модель и границы — [teamwork.md](teamwork.md).
 
 ## Волна 9 — профиль и таймлайн ✅ сделано (25.12.2026)
 

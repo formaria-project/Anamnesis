@@ -170,6 +170,7 @@ function scrub(value, secret) {
 export class AnamnesisClient {
   #baseUrl;
   #token;
+  #team;
   #timeoutMs;
   #fetchImpl;
 
@@ -196,6 +197,7 @@ export class AnamnesisClient {
     const {
       baseUrl,
       token: configToken = "",
+      team: configTeam = "",
       timeoutMs: rawTimeoutMs = DEFAULT_TIMEOUT_MS,
       fetchImpl = globalThis.fetch,
     } = config;
@@ -211,8 +213,14 @@ export class AnamnesisClient {
     if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
       throw new TypeError("AnamnesisClient: timeoutMs must be a non-negative number");
     }
+    if (configTeam !== null && configTeam !== undefined && typeof configTeam !== "string") {
+      throw new TypeError("AnamnesisClient: team must be a string");
+    }
     this.#baseUrl = baseUrl.trim().replace(/\/+$/, "");
     this.#token = configToken === null || configToken === undefined ? "" : String(configToken);
+    this.#team = configTeam === null || configTeam === undefined
+      ? ""
+      : configTeam.trim().toLowerCase();
     this.#timeoutMs = timeoutMs;
     this.#fetchImpl = fetchImpl;
   }
@@ -225,14 +233,21 @@ export class AnamnesisClient {
     return this.#timeoutMs;
   }
 
+  /** Slug выбранной общей команды (X-Context-Team); пусто — личное пространство. */
+  get team() {
+    return this.#team;
+  }
+
   /** Строковое представление без токена. */
   toString() {
-    return `AnamnesisClient(baseUrl=${JSON.stringify(this.#baseUrl)}, token=${this.#token ? "***" : "''"}, timeoutMs=${this.#timeoutMs})`;
+    return `AnamnesisClient(baseUrl=${JSON.stringify(this.#baseUrl)}, token=${this.#token ? "***" : "''"}, timeoutMs=${this.#timeoutMs}, team=${JSON.stringify(this.#team)})`;
   }
 
   /** Для JSON.stringify(client) — только безопасные поля. */
   toJSON() {
-    return { baseUrl: this.#baseUrl, timeoutMs: this.#timeoutMs };
+    const out = { baseUrl: this.#baseUrl, timeoutMs: this.#timeoutMs };
+    if (this.#team) out.team = this.#team;
+    return out;
   }
 
   // --- служебное ---------------------------------------------------------
@@ -247,6 +262,7 @@ export class AnamnesisClient {
       headers.Authorization = `Bearer ${this.#token}`;
       headers["X-Context-Token"] = this.#token;
     }
+    if (this.#team) headers["X-Context-Team"] = this.#team;
     if (hasBody) headers["Content-Type"] = "application/json";
     return headers;
   }
@@ -1110,11 +1126,12 @@ export class AnamnesisClient {
    * В ответе приходит `token` — сервер показывает его один раз; не логируйте
    * и не печатайте результат целиком.
    */
-  async createToken(tenantOrOptions = null, name = "", role = "editor", scopes = null, expiresAt = null) {
+  async createToken(tenantOrOptions = null, name = "", role = "editor", scopes = null, expiresAt = null, profile = null) {
     let options;
     if (tenantOrOptions !== null && typeof tenantOrOptions === "object") {
       options = {
         tenant: null,
+        profile: null,
         name: "",
         role: "editor",
         scopes: null,
@@ -1126,11 +1143,14 @@ export class AnamnesisClient {
       }
     } else {
       options = {
-        tenant: tenantOrOptions, name, role, scopes, expiresAt,
+        tenant: tenantOrOptions, profile, name, role, scopes, expiresAt,
       };
     }
     const body = {};
     if (options.tenant !== null && options.tenant !== undefined) body.tenant = options.tenant;
+    if (options.profile !== null && options.profile !== undefined && options.profile !== "") {
+      body.profile = options.profile;
+    }
     if (options.name) body.name = options.name;
     if (options.role !== null && options.role !== undefined) body.role = options.role;
     if (options.scopes !== null && options.scopes !== undefined) {
@@ -1171,6 +1191,93 @@ export class AnamnesisClient {
   /** DELETE /platform/tokens/{id}. */
   async revokeToken(tokenId) {
     return this.#request("DELETE", `/platform/tokens/${encodeURIComponent(String(tokenId))}`);
+  }
+
+  /** GET /platform/teams. */
+  async listTeams() {
+    return this.#request("GET", "/platform/teams");
+  }
+
+  /** POST /platform/teams { slug, name? }. */
+  async createTeam(slug, name = "") {
+    const body = { slug };
+    if (name !== null && name !== undefined && name !== "") body.name = name;
+    return this.#request("POST", "/platform/teams", { body });
+  }
+
+  /** GET /platform/teams/{slug}. */
+  async getTeam(slug) {
+    return this.#request("GET", `/platform/teams/${encodeURIComponent(String(slug))}`);
+  }
+
+  /** PATCH /platform/teams/{slug} { name?, status? }. */
+  async updateTeam(slug, fields = {}) {
+    const body = {};
+    for (const [key, value] of Object.entries(fields && typeof fields === "object" ? fields : {})) {
+      if (value !== null && value !== undefined) body[key] = value;
+    }
+    return this.#request(
+      "PATCH",
+      `/platform/teams/${encodeURIComponent(String(slug))}`,
+      { body },
+    );
+  }
+
+  /** GET /platform/profiles. */
+  async listProfiles() {
+    return this.#request("GET", "/platform/profiles");
+  }
+
+  /** POST /platform/profiles { slug, name?, team?, role? }. */
+  async createProfile(slug, name = "", team = null, role = "editor") {
+    const body = { slug };
+    if (name !== null && name !== undefined && name !== "") body.name = name;
+    if (team !== null && team !== undefined && team !== "") {
+      body.team = team;
+      body.role = role;
+    }
+    return this.#request("POST", "/platform/profiles", { body });
+  }
+
+  /** PATCH /platform/profiles/{slug} { name?, status? }. */
+  async updateProfile(slug, fields = {}) {
+    const body = {};
+    for (const [key, value] of Object.entries(fields && typeof fields === "object" ? fields : {})) {
+      if (value !== null && value !== undefined) body[key] = value;
+    }
+    return this.#request(
+      "PATCH",
+      `/platform/profiles/${encodeURIComponent(String(slug))}`,
+      { body },
+    );
+  }
+
+  /** GET /platform/teams/{team}/members. */
+  async listTeamMembers(team) {
+    return this.#request(
+      "GET", `/platform/teams/${encodeURIComponent(String(team))}/members`);
+  }
+
+  /** POST /platform/teams/{team}/members { profile, role }. */
+  async addTeamMember(team, profile, role = "reader") {
+    return this.#request(
+      "POST", `/platform/teams/${encodeURIComponent(String(team))}/members`,
+      { body: { profile, role } });
+  }
+
+  /** PATCH /platform/teams/{team}/members/{profile} { role }. */
+  async updateTeamMember(team, profile, role) {
+    return this.#request(
+      "PATCH",
+      `/platform/teams/${encodeURIComponent(String(team))}/members/${encodeURIComponent(String(profile))}`,
+      { body: { role } });
+  }
+
+  /** DELETE /platform/teams/{team}/members/{profile}. */
+  async removeTeamMember(team, profile) {
+    return this.#request(
+      "DELETE",
+      `/platform/teams/${encodeURIComponent(String(team))}/members/${encodeURIComponent(String(profile))}`);
   }
 }
 
@@ -1222,6 +1329,17 @@ const SNAKE_ALIASES = {
   create_token: "createToken",
   list_tokens: "listTokens",
   revoke_token: "revokeToken",
+  list_teams: "listTeams",
+  create_team: "createTeam",
+  get_team: "getTeam",
+  update_team: "updateTeam",
+  list_profiles: "listProfiles",
+  create_profile: "createProfile",
+  update_profile: "updateProfile",
+  list_team_members: "listTeamMembers",
+  add_team_member: "addTeamMember",
+  update_team_member: "updateTeamMember",
+  remove_team_member: "removeTeamMember",
 };
 
 for (const [snake, camel] of Object.entries(SNAKE_ALIASES)) {

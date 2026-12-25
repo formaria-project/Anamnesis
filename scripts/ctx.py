@@ -49,15 +49,23 @@ def _token() -> str:
     return os.environ.get("CTXD_TOKEN") or _env().get("CTXD_TOKEN", "")
 
 
+def _team() -> str:
+    return (os.environ.get("CONTEXTD_TEAM") or _env().get("CONTEXTD_TEAM", "")
+            or "").strip()
+
+
 def call(method: str, path: str, params: dict | None = None,
          body: dict | None = None) -> dict:
     url = _base() + path
     if params:
         url += "?" + urllib.parse.urlencode(params)
     data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
+    headers = {"X-Context-Token": _token(), "Content-Type": "application/json"}
+    team = _team()
+    if team:
+        headers["X-Context-Team"] = team
     req = urllib.request.Request(
-        url, data=data, method=method,
-        headers={"X-Context-Token": _token(), "Content-Type": "application/json"})
+        url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
             return json.load(resp)

@@ -27,8 +27,11 @@ Anamnesis принимает короткие атомарные записи, �
 `/remember` и `/recall` (или хук перед запросом к модели), а не собирает память
 заново из длинного транскрипта.
 
-Проект рассчитан на **личный или небольшой командный контур**: один сервис, один
-владелец данных, токен доступа, без внешнего SaaS.
+Проект работает и как **личная память**, и как **небольшая командная база**:
+один сервис, без внешнего SaaS. В одиночном режиме достаточно SQLite и одного
+токена; в командном у каждого человека свой профиль и **личное физически
+изолированное хранилище**, а общие решения и факты живут в **общих
+пространствах команд** с ролями и ограничениями.
 
 ## Возможности
 
@@ -70,8 +73,16 @@ Anamnesis принимает короткие атомарные записи, �
   хранилищ (файл SQLite / схема PostgreSQL на тенанта), хешированные токены
   `ana_`, роли `reader`/`editor`/`admin` и сужаемые скоупы, root-only
   управление тенантами, фоновые воркеры по всем активным тенантам.
+- **Командная работа.** Профиль человека — личный store `u_<profile>` (его
+  факты, слоты профиля, таймлайн, MemFS и код не видны коллегам). Команда —
+  общий store `t_<team>` с участниками и ролями; заголовок
+  `X-Context-Team: <team>` выбирает общий store на один запрос, без него
+  токен работает с личным. Права — пересечение скоупов токена и роли
+  участника; team-admin управляет участниками, root — реестром. См.
+  [docs/teamwork.md](docs/teamwork.md).
 - **Два хранилища.** Production-путь — **PostgreSQL 16 + pgvector**; SQLite
-  (FTS5 + sqlite-vec) остаётся автономным режимом и путём отката.
+  (FTS5 + sqlite-vec) остаётся полноценным автономным одиночным режимом и
+  путём отката; команды работают и на SQLite (отдельный файл на store).
 - **Интеграции.** HTTP API, MCP-сервер, хук вставки памяти в промпт, CLI,
   очередь `/ingest` с фоновым расчётом эмбеддингов, индексаторы истории и
   SDK на Python/JavaScript без зависимостей (клиенты памяти, графа, кода,
@@ -161,7 +172,7 @@ OpenAI-совместимого `/v1/embeddings` необязателен: бе�
 - Для PostgreSQL-режима: PostgreSQL 16 с расширением `pgvector`.
 - Эмбеддер — опционально. По умолчанию зарезервированы `bge-m3`, размерность 1024.
 
-### Локальный запуск на SQLite
+### Локальный запуск на SQLite (одиночный режим)
 
 ```bash
 python3 -m venv .venv
@@ -191,7 +202,7 @@ curl -s -G http://127.0.0.1:8090/recall \
 Ответ `/recall` содержит `items` и собранный `context`, а также `tokens_est`,
 `budget`, `dropped` и сведения о сработавших каналах.
 
-### PostgreSQL + pgvector
+### PostgreSQL + pgvector (рекомендуется для командного режима)
 
 Боевой контур использует PostgreSQL. Кратко:
 
@@ -208,6 +219,36 @@ export CONTEXTD_TOKEN='…'
 
 Для системной службы есть примеры `deploy/contextd.service` и
 `deploy/contextd.env.example`; пути и переменные можно адаптировать под свой сервер.
+
+### Одиночный и командный режимы
+
+**Одиночный режим** — это всё, что описано в разделе SQLite: один владелец,
+один `CONTEXTD_TOKEN`, данные в `CONTEXTD_DB`. PostgreSQL и какие-либо
+профили не нужны. **Командный режим** включается созданием команд и профилей
+через API; он доступен и на PostgreSQL, и на SQLite, но для нескольких
+активных людей рекомендуется PostgreSQL.
+
+```bash
+# root создаёт команду, профиль Alice и её токен
+curl -s -X POST "$ANAMNESIS_URL/platform/teams" \
+  -H "X-Context-Token: $ROOT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"slug":"acme","name":"Acme"}'
+curl -s -X POST "$ANAMNESIS_URL/platform/profiles" \
+  -H "X-Context-Token: $ROOT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"slug":"alice","name":"Alice","team":"acme","role":"editor"}'
+curl -s -X POST "$ANAMNESIS_URL/platform/tokens" \
+  -H "X-Context-Token: $ROOT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"profile":"alice","name":"alice-laptop","role":"editor"}'
+
+# ALICE_TOKEN: без заголовка — личный store u_alice,
+# с X-Context-Team: acme — общий store команды t_acme
+curl -s "$ANAMNESIS_URL/platform/whoami" \
+  -H "X-Context-Token: $ALICE_TOKEN" -H 'X-Context-Team: acme'
+```
+
+Добавление коллег, роли, ограничения, SDK/MCP и бэкап — в
+[docs/teamwork.md](docs/teamwork.md). В SDK команда задаётся параметром
+`team`, в MCP/hook/CLI — переменной `CONTEXTD_TEAM`.
 
 ## Конфигурация
 
@@ -282,6 +323,11 @@ export CONTEXTD_TOKEN='…'
   схема PostgreSQL на тенанта; авторизация всегда идёт по control-plane
   таблицам default-хранилища. Legacy `CONTEXTD_TOKEN` остаётся root-токеном
   default. Подробности и границы — [docs/platform.md](docs/platform.md).
+- Команды и профили добавляют физически отдельные store'ы `t_<team>` и
+  `u_<profile>`; членство и роли — в control-plane. Личный store человека не
+  виден коллегам, общий store команды доступен только её участникам согласно
+  роли и скоупам токена. Паролей/SSO/UI и ACL на отдельный факт нет. См.
+  [docs/teamwork.md](docs/teamwork.md).
 - `/health` и `/doctor` помогают мониторингу и диагностике; `/stats` — счётчики.
 - LLM-консолидация выключена без `CONTEXTD_LLM_URL` и `CONTEXTD_LLM_MODEL`.
   Ключ передаётся только провайдеру; `GET /llm/status` его не раскрывает.
@@ -306,6 +352,8 @@ export CONTEXTD_TOKEN='…'
   MCP-инструменты и ограничения.
 - [docs/platform.md](docs/platform.md) — тенанты, токены, роли/скоупы и
   физическая изоляция SQLite/PostgreSQL.
+- [docs/teamwork.md](docs/teamwork.md) — командный режим: профили людей,
+  личные и общие store'ы, роли участников, `X-Context-Team`, SDK/MCP и границы.
 - [docs/profile-timeline.md](docs/profile-timeline.md) — профиль (слоты) и
   таймлайн: контракт, гранулярности, курсоры, границы.
 - [docs/memfs.md](docs/memfs.md) — MemFS: markdown-формат, ревизии, факты-индекс,

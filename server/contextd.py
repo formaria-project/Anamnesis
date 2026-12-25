@@ -29,7 +29,7 @@ from typing import NamedTuple
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from llm_consolidator import (
@@ -94,6 +94,9 @@ _metrics: dict[str, int] = {}
 _TENANT_READY: set[str] = set()
 _TENANT_INIT_LOCK = threading.RLock()
 _TENANT_SLUG_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+# Профили/команды получают store-тенанты u_<slug>/t_<slug>; префикс + 30
+# символов укладывается в лимит tenant-slug (32).
+_WORKSPACE_SLUG_RE = re.compile(r"^[a-z][a-z0-9_]{1,29}$")
 
 
 class Identity(NamedTuple):
@@ -103,6 +106,10 @@ class Identity(NamedTuple):
     token_id: int | None = None
     is_root: bool = False
     legacy: bool = False
+    profile: str = ""
+    team: str = ""
+    store_tenant: str = ""
+    token_role: str = ""
 
     def can(self, scope: str) -> bool:
         return scope in self.scopes
@@ -377,6 +384,40 @@ CREATE TABLE IF NOT EXISTS platform_token(
 );
 CREATE INDEX IF NOT EXISTS ix_platform_token_tenant
   ON platform_token(tenant_slug, id);
+-- Командный режим: профиль человека = личное физическое хранилище,
+-- команда = общее хранилище; platform_member задаёт роль участника.
+-- Читаются только из default-хранилища (как platform_tenant/platform_token).
+CREATE TABLE IF NOT EXISTS platform_team(
+  id INTEGER PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL DEFAULT '',
+  tenant_slug TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS platform_profile(
+  id INTEGER PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL DEFAULT '',
+  tenant_slug TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS platform_member(
+  id INTEGER PRIMARY KEY,
+  team_slug TEXT NOT NULL,
+  profile_slug TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'reader',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(team_slug, profile_slug)
+);
+CREATE INDEX IF NOT EXISTS ix_platform_member_team
+  ON platform_member(team_slug, id);
+CREATE INDEX IF NOT EXISTS ix_platform_member_profile
+  ON platform_member(profile_slug, team_slug);
 -- Понимание кода: отдельное пространство имён, не смешивается с facts.
 CREATE TABLE IF NOT EXISTS code_repo(
   id INTEGER PRIMARY KEY,
@@ -732,7 +773,11 @@ def _sync_embed_meta(con: sqlite3.Connection) -> None:
 
 def _current_tenant() -> str:
     ident = _IDENTITY.get()
-    return ident.tenant if ident and ident.tenant else "default"
+    if not ident:
+        return "default"
+    # X-Context-Team переключает data-соединение на общий store команды;
+    # идентичность/токен при этом остаются личными (tenant = u_<profile>).
+    return ident.store_tenant or ident.tenant or "default"
 
 
 def _active_tenant_slugs() -> list[str]:
@@ -2660,6 +2705,7 @@ def _platform_identity_for_token(supplied: str) -> Identity | None:
         ident = Identity(
             tenant=str(row["tenant_slug"]), role=role, scopes=scopes,
             token_id=int(row["id"]), is_root=False, legacy=False,
+            token_role=role,
         )
         now = _now()
         last = row["last_used_at"]
@@ -2684,20 +2730,114 @@ def _platform_identity_for_token(supplied: str) -> Identity | None:
         con.close()
 
 
+def _request_team(request: Request) -> str:
+    """Выбранное общее пространство: X-Context-Team (алиас X-Anamnesis-Team)."""
+    return (request.headers.get("x-context-team")
+            or request.headers.get("x-anamnesis-team") or "").strip().lower()
+
+
+def _identity_with_profile(ident: Identity) -> Identity:
+    """Дополнить личный platform-токен профилем (для whoami и team-header)."""
+    if ident.is_root or not ident.tenant:
+        return ident
+    con = _control_conn()
+    try:
+        row = con.execute(
+            "SELECT slug, status FROM platform_profile WHERE tenant_slug=?",
+            (ident.tenant,)).fetchone()
+    finally:
+        con.close()
+    out = ident._replace(token_role=ident.token_role or ident.role)
+    if row:
+        out = out._replace(profile=str(row["slug"]))
+    return out
+
+
+def _team_identity(ident: Identity, team_slug: str) -> Identity:
+    """Переключить data-tenant на общий store команды, проверив доступ.
+
+    Права в команде — пересечение скоупов личного токена и роли участника:
+    reader/editor/admin из ROLE_SCOPES. Root (legacy) может открыть любую
+    активную команду без membership — это административный доступ.
+    """
+    if not _WORKSPACE_SLUG_RE.fullmatch(team_slug):
+        raise HTTPException(status_code=400, detail="invalid team slug")
+    con = _control_conn()
+    try:
+        team = con.execute(
+            "SELECT t.slug, t.name, t.tenant_slug, t.status, "
+            "p.status AS tenant_status FROM platform_team t "
+            "LEFT JOIN platform_tenant p ON p.slug=t.tenant_slug "
+            "WHERE t.slug=?", (team_slug,)).fetchone()
+    finally:
+        con.close()
+    if not team:
+        raise HTTPException(status_code=404, detail="team not found")
+    if str(team["status"]) != "active" or str(team["tenant_status"] or "") != "active":
+        raise HTTPException(status_code=403, detail="team is disabled")
+    store = str(team["tenant_slug"])
+    if ident.is_root:
+        return ident._replace(
+            role="admin", scopes=tuple(ROLE_SCOPES["admin"]),
+            team=team_slug, store_tenant=store,
+            token_role=ident.token_role or ident.role)
+    # Токен, выпущенный root'ом прямо на общий store, тоже работает как
+    # team-контекст — без membership (он и так ограничен этим store).
+    if ident.tenant == store:
+        allowed = set(ROLE_SCOPES.get(ident.role, ("read",)))
+        scopes = tuple(s for s in ident.scopes if s in allowed)
+        return ident._replace(
+            scopes=scopes, team=team_slug, store_tenant=store,
+            token_role=ident.token_role or ident.role)
+    if not ident.profile:
+        raise HTTPException(status_code=403,
+                            detail="profile token required for team access")
+    con = _control_conn()
+    try:
+        profile = con.execute(
+            "SELECT slug, status FROM platform_profile WHERE slug=?",
+            (ident.profile,)).fetchone()
+        member = con.execute(
+            "SELECT role FROM platform_member WHERE team_slug=? AND profile_slug=?",
+            (team_slug, ident.profile)).fetchone()
+    finally:
+        con.close()
+    if not profile or str(profile["status"]) != "active":
+        raise HTTPException(status_code=403, detail="profile is disabled")
+    if not member:
+        raise HTTPException(status_code=403,
+                            detail="not a member of this team")
+    role = str(member["role"] or "reader")
+    allowed = set(ROLE_SCOPES.get(role, ("read",)))
+    scopes = tuple(s for s in ident.scopes if s in allowed)
+    return ident._replace(
+        role=role, scopes=scopes, team=team_slug, store_tenant=store,
+        token_role=ident.token_role or ident.role)
+
+
 def _resolve_request_identity(request: Request) -> Identity | None:
     supplied = _request_token(request)
     legacy_scopes = ROLE_SCOPES["admin"]
+    ident: Identity | None = None
     if TOKEN and supplied and secrets.compare_digest(supplied, TOKEN):
-        return Identity("default", "admin", legacy_scopes, is_root=True, legacy=True)
-    if supplied and supplied.startswith("ana_"):
+        ident = Identity("default", "admin", legacy_scopes,
+                         is_root=True, legacy=True)
+    elif supplied and supplied.startswith("ana_"):
         ident = _platform_identity_for_token(supplied)
-        return ident
-    if not TOKEN:
+    elif not TOKEN:
         # Исторический режим loopback/тестов: пустой токен = полный доступ
         # к default. Именованный platform-токен при этом всё равно изолирует
         # запрос в своего тенанта.
-        return Identity("default", "admin", legacy_scopes, is_root=True, legacy=True)
-    return None
+        ident = Identity("default", "admin", legacy_scopes,
+                         is_root=True, legacy=True)
+    if ident is None:
+        return None
+    if not ident.is_root:
+        ident = _identity_with_profile(ident)
+    team = _request_team(request)
+    if team:
+        ident = _team_identity(ident, team)
+    return ident
 
 
 def _required_scope(request: Request) -> str:
@@ -2831,10 +2971,42 @@ class PlatformTenantPatch(BaseModel):
 
 class PlatformTokenIn(BaseModel):
     tenant: str = Field("", max_length=32)
+    profile: str = Field("", max_length=30)
     name: str = Field("", max_length=200)
     role: str = Field("editor", max_length=16)
     scopes: list[str] | None = None
     expires_at: str = Field("", max_length=64)
+
+
+class PlatformTeamIn(BaseModel):
+    slug: str = Field(min_length=1, max_length=30)
+    name: str = Field("", max_length=200)
+
+
+class PlatformTeamPatch(BaseModel):
+    name: str | None = Field(None, max_length=200)
+    status: str | None = Field(None, max_length=16)
+
+
+class PlatformProfileIn(BaseModel):
+    slug: str = Field(min_length=1, max_length=30)
+    name: str = Field("", max_length=200)
+    team: str = Field("", max_length=30)
+    role: str = Field("editor", max_length=16)
+
+
+class PlatformProfilePatch(BaseModel):
+    name: str | None = Field(None, max_length=200)
+    status: str | None = Field(None, max_length=16)
+
+
+class PlatformMemberIn(BaseModel):
+    profile: str = Field(..., min_length=1, max_length=30)
+    role: str = Field("reader", max_length=16)
+
+
+class PlatformMemberPatch(BaseModel):
+    role: str = Field(..., max_length=16)
 
 
 class CodeFileIn(BaseModel):
@@ -3107,6 +3279,11 @@ async def _tenant_identity_middleware(request: Request, call_next):
     else:
         try:
             ident = await asyncio.to_thread(_resolve_request_identity, request)
+        except HTTPException as exc:
+            # Команда/участник проверены после токена: важно вернуть 403/404,
+            # а не превращать их в общий 401.
+            return JSONResponse(status_code=exc.status_code,
+                                content={"detail": exc.detail})
         except Exception:
             ident = None
     token = _IDENTITY.set(ident or _ANON)
@@ -9946,15 +10123,105 @@ def _platform_expiry(value: str) -> str:
     return when.isoformat(timespec="seconds")
 
 
+def _workspace_slug(value: str, what: str) -> str:
+    slug = str(value or "").strip().lower()
+    if not _WORKSPACE_SLUG_RE.fullmatch(slug) or slug == "default":
+        raise HTTPException(
+            status_code=400,
+            detail=f"{what} slug: [a-z][a-z0-9_]{{1,29}}; 'default' зарезервирован")
+    return slug
+
+
+def _team_store_tenant(slug: str) -> str:
+    return "t_" + slug
+
+
+def _profile_store_tenant(slug: str) -> str:
+    return "u_" + slug
+
+
+def _platform_team_dict(row) -> dict:
+    return {
+        "slug": row["slug"], "name": row["name"], "status": row["status"],
+        "tenant": row["tenant_slug"], "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _platform_profile_dict(row) -> dict:
+    return {
+        "slug": row["slug"], "name": row["name"], "status": row["status"],
+        "tenant": row["tenant_slug"], "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _platform_member_dict(row) -> dict:
+    return {
+        "team": row["team_slug"], "profile": row["profile_slug"],
+        "role": row["role"], "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _require_team_manager(ident: Identity, team_slug: str, con=None):
+    """Root или участник команды с ролью admin; возвращает строку команды."""
+    own_con = con is None
+    if own_con:
+        con = _control_conn()
+    try:
+        row = con.execute(
+            "SELECT t.slug, t.name, t.tenant_slug, t.status, "
+            "p.status AS tenant_status, m.role AS member_role "
+            "FROM platform_team t "
+            "LEFT JOIN platform_tenant p ON p.slug=t.tenant_slug "
+            "LEFT JOIN platform_member m ON m.team_slug=t.slug "
+            "  AND m.profile_slug=? WHERE t.slug=?",
+            (ident.profile if not ident.is_root else "", team_slug)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="team not found")
+        if ident.is_root:
+            return row
+        if not ident.profile or str(row["member_role"] or "") != "admin":
+            raise HTTPException(status_code=403,
+                                detail="team admin membership required")
+        return row
+    finally:
+        if own_con:
+            con.close()
+
+
 @app.get("/platform/whoami", dependencies=[Depends(require_token)])
 def platform_whoami():
     ident = _require_identity_scope("read")
-    return {
+    out = {
         "tenant": ident.tenant, "role": ident.role,
         "scopes": list(ident.scopes), "is_root": ident.is_root,
         "legacy": ident.legacy, "token_id": ident.token_id,
         "auth": "legacy" if ident.legacy else "token",
+        "profile": ident.profile or None,
+        "team": ident.team or None,
+        "space": "team" if ident.team else "personal",
+        "store": ident.store_tenant or ident.tenant,
+        "token_role": ident.token_role or ident.role,
     }
+    teams: list[dict] = []
+    if ident.profile:
+        con = _control_conn()
+        try:
+            rows = con.execute(
+                "SELECT m.team_slug, m.role, t.name, t.status, t.tenant_slug "
+                "FROM platform_member m JOIN platform_team t ON t.slug=m.team_slug "
+                "WHERE m.profile_slug=? ORDER BY m.team_slug",
+                (ident.profile,)).fetchall()
+            teams = [{
+                "team": r["team_slug"], "name": r["name"], "role": r["role"],
+                "status": r["status"], "tenant": r["tenant_slug"],
+            } for r in rows]
+        finally:
+            con.close()
+    out["teams"] = teams
+    return out
 
 
 @app.get("/platform/tenants", dependencies=[Depends(require_token)])
@@ -10049,9 +10316,11 @@ def platform_update_tenant(slug: str, body: PlatformTenantPatch):
 @app.post("/platform/tokens", dependencies=[Depends(require_token)])
 def platform_create_token(body: PlatformTokenIn):
     ident = _require_identity_scope("admin")
+    profile_slug = body.profile.strip().lower()
+    if profile_slug and body.tenant.strip():
+        raise HTTPException(status_code=400,
+                            detail="specify either tenant or profile, not both")
     target = (body.tenant or ident.tenant).strip()
-    if target != ident.tenant and not ident.is_root:
-        raise HTTPException(status_code=403, detail="cannot create token for another tenant")
     role = body.role.strip().lower()
     if role not in ROLE_SCOPES:
         raise HTTPException(status_code=400, detail="role: reader|editor|admin")
@@ -10068,6 +10337,18 @@ def platform_create_token(body: PlatformTokenIn):
     expires = _platform_expiry(body.expires_at)
     con = _control_conn()
     try:
+        if profile_slug:
+            prow = con.execute(
+                "SELECT tenant_slug, status FROM platform_profile WHERE slug=?",
+                (profile_slug,)).fetchone()
+            if not prow:
+                raise HTTPException(status_code=404, detail="profile not found")
+            if prow["status"] != "active":
+                raise HTTPException(status_code=400, detail="profile is disabled")
+            target = str(prow["tenant_slug"])
+        if target != ident.tenant and not ident.is_root:
+            raise HTTPException(status_code=403,
+                                detail="cannot create token for another tenant")
         trow = con.execute(
             "SELECT status FROM platform_tenant WHERE slug=?", (target,)).fetchone()
         if not trow:
@@ -10091,6 +10372,7 @@ def platform_create_token(body: PlatformTokenIn):
         ).fetchone()
         out = _platform_token_dict(row)
         out["token"] = raw  # единственный раз; в БД хранится только sha256
+        out["profile"] = profile_slug or None
         return {"ok": True, **out}
     finally:
         con.close()
@@ -10143,5 +10425,377 @@ def platform_revoke_token(token_id: int):
         con.commit()
         return {"ok": True, "id": token_id, "tenant": row["tenant_slug"],
                 "revoked_at": revoked}
+    finally:
+        con.close()
+
+
+# --- команды и профили: личное хранилище + общие пространства ---------------
+
+def _valid_member_role(role: str) -> str:
+    value = str(role or "").strip().lower()
+    if value not in ROLE_SCOPES:
+        raise HTTPException(status_code=400, detail="role: reader|editor|admin")
+    return value
+
+
+@app.get("/platform/teams", dependencies=[Depends(require_token)])
+def platform_list_teams():
+    ident = _require_identity_scope("admin")
+    con = _control_conn()
+    try:
+        if ident.is_root:
+            rows = con.execute(
+                "SELECT slug, name, tenant_slug, status, created_at, updated_at "
+                "FROM platform_team ORDER BY slug").fetchall()
+            return {"ok": True, "items": [_platform_team_dict(r) for r in rows]}
+        if not ident.profile:
+            raise HTTPException(status_code=403, detail="profile token required")
+        rows = con.execute(
+            "SELECT t.slug, t.name, t.tenant_slug, t.status, t.created_at, "
+            "t.updated_at, m.role AS member_role FROM platform_team t "
+            "JOIN platform_member m ON m.team_slug=t.slug "
+            "WHERE m.profile_slug=? ORDER BY t.slug", (ident.profile,)).fetchall()
+        return {"ok": True, "items": [
+            {**_platform_team_dict(r), "role": r["member_role"]} for r in rows]}
+    finally:
+        con.close()
+
+
+@app.post("/platform/teams", dependencies=[Depends(require_token)])
+async def platform_create_team(body: PlatformTeamIn):
+    _require_root_identity()
+    slug = _workspace_slug(body.slug, "team")
+    name = body.name.strip() or slug
+    store = _team_store_tenant(slug)
+    now = _now()
+    con = _control_conn()
+    try:
+        if con.execute("SELECT 1 FROM platform_team WHERE slug=?", (slug,)).fetchone():
+            raise HTTPException(status_code=409, detail="team already exists")
+        if con.execute("SELECT 1 FROM platform_tenant WHERE slug=?", (store,)).fetchone():
+            raise HTTPException(status_code=409, detail="tenant store already exists")
+        con.execute(
+            "INSERT INTO platform_tenant(slug, name, status, created_at, updated_at) "
+            "VALUES(?, ?, 'active', ?, ?)", (store, f"team:{name}", now, now))
+        con.execute(
+            "INSERT INTO platform_team(slug, name, tenant_slug, status, "
+            "created_at, updated_at) VALUES(?, ?, ?, 'active', ?, ?)",
+            (slug, name, store, now, now))
+        con.commit()
+    finally:
+        con.close()
+    try:
+        await asyncio.to_thread(_ensure_tenant_store, store)
+    except Exception as exc:
+        con = _control_conn()
+        try:
+            con.execute("DELETE FROM platform_team WHERE slug=?", (slug,))
+            con.execute("DELETE FROM platform_tenant WHERE slug=?", (store,))
+            con.commit()
+        finally:
+            con.close()
+        raise HTTPException(
+            status_code=500,
+            detail=f"failed to initialize team store: {type(exc).__name__}")
+    con = _control_conn()
+    try:
+        row = con.execute(
+            "SELECT slug, name, tenant_slug, status, created_at, updated_at "
+            "FROM platform_team WHERE slug=?", (slug,)).fetchone()
+        return {"ok": True, **_platform_team_dict(row)}
+    finally:
+        con.close()
+
+
+@app.get("/platform/teams/{team_slug}", dependencies=[Depends(require_token)])
+def platform_get_team(team_slug: str):
+    ident = _require_identity_scope("admin")
+    slug = _workspace_slug(team_slug, "team")
+    con = _control_conn()
+    try:
+        row = con.execute(
+            "SELECT t.slug, t.name, t.tenant_slug, t.status, t.created_at, "
+            "t.updated_at, m.role AS member_role FROM platform_team t "
+            "LEFT JOIN platform_member m ON m.team_slug=t.slug "
+            "  AND m.profile_slug=? WHERE t.slug=?",
+            (ident.profile if not ident.is_root else "", slug)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="team not found")
+        out = _platform_team_dict(row)
+        if ident.is_root:
+            out["role"] = "root"
+        elif not ident.profile or not row["member_role"]:
+            raise HTTPException(status_code=403, detail="not a member of this team")
+        else:
+            out["role"] = row["member_role"]
+        return {"ok": True, **out}
+    finally:
+        con.close()
+
+
+@app.patch("/platform/teams/{team_slug}", dependencies=[Depends(require_token)])
+def platform_update_team(team_slug: str, body: PlatformTeamPatch):
+    _require_root_identity()
+    slug = _workspace_slug(team_slug, "team")
+    con = _control_conn()
+    try:
+        row = con.execute(
+            "SELECT slug, name, tenant_slug, status FROM platform_team WHERE slug=?",
+            (slug,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="team not found")
+        name = row["name"]
+        status = row["status"]
+        if body.name is not None:
+            name = body.name.strip() or row["name"]
+        if body.status is not None:
+            status = body.status.strip().lower()
+            if status not in ("active", "disabled"):
+                raise HTTPException(status_code=400, detail="status: active|disabled")
+        now = _now()
+        con.execute(
+            "UPDATE platform_team SET name=?, status=?, updated_at=? WHERE slug=?",
+            (name, status, now, slug))
+        con.execute(
+            "UPDATE platform_tenant SET name=?, status=?, updated_at=? WHERE slug=?",
+            (f"team:{name}", status, now, row["tenant_slug"]))
+        con.commit()
+        row = con.execute(
+            "SELECT slug, name, tenant_slug, status, created_at, updated_at "
+            "FROM platform_team WHERE slug=?", (slug,)).fetchone()
+        return {"ok": True, **_platform_team_dict(row)}
+    finally:
+        con.close()
+
+
+@app.get("/platform/profiles", dependencies=[Depends(require_token)])
+def platform_list_profiles():
+    _require_root_identity()
+    con = _control_conn()
+    try:
+        rows = con.execute(
+            "SELECT slug, name, tenant_slug, status, created_at, updated_at "
+            "FROM platform_profile ORDER BY slug").fetchall()
+        return {"ok": True, "items": [_platform_profile_dict(r) for r in rows]}
+    finally:
+        con.close()
+
+
+@app.post("/platform/profiles", dependencies=[Depends(require_token)])
+async def platform_create_profile(body: PlatformProfileIn):
+    _require_root_identity()
+    slug = _workspace_slug(body.slug, "profile")
+    name = body.name.strip() or slug
+    store = _profile_store_tenant(slug)
+    team_slug = body.team.strip().lower()
+    role = _valid_member_role(body.role)
+    if team_slug and not _WORKSPACE_SLUG_RE.fullmatch(team_slug):
+        raise HTTPException(status_code=400, detail="invalid team slug")
+    now = _now()
+    con = _control_conn()
+    try:
+        if con.execute("SELECT 1 FROM platform_profile WHERE slug=?", (slug,)).fetchone():
+            raise HTTPException(status_code=409, detail="profile already exists")
+        if con.execute("SELECT 1 FROM platform_tenant WHERE slug=?", (store,)).fetchone():
+            raise HTTPException(status_code=409, detail="tenant store already exists")
+        if team_slug:
+            team = con.execute(
+                "SELECT slug, status FROM platform_team WHERE slug=?",
+                (team_slug,)).fetchone()
+            if not team:
+                raise HTTPException(status_code=404, detail="team not found")
+            if team["status"] != "active":
+                raise HTTPException(status_code=400, detail="team is disabled")
+        con.execute(
+            "INSERT INTO platform_tenant(slug, name, status, created_at, updated_at) "
+            "VALUES(?, ?, 'active', ?, ?)", (store, f"profile:{name}", now, now))
+        con.execute(
+            "INSERT INTO platform_profile(slug, name, tenant_slug, status, "
+            "created_at, updated_at) VALUES(?, ?, ?, 'active', ?, ?)",
+            (slug, name, store, now, now))
+        if team_slug:
+            con.execute(
+                "INSERT INTO platform_member(team_slug, profile_slug, role, "
+                "created_at, updated_at) VALUES(?, ?, ?, ?, ?)",
+                (team_slug, slug, role, now, now))
+        con.commit()
+    finally:
+        con.close()
+    try:
+        await asyncio.to_thread(_ensure_tenant_store, store)
+    except Exception as exc:
+        con = _control_conn()
+        try:
+            con.execute("DELETE FROM platform_member WHERE profile_slug=?", (slug,))
+            con.execute("DELETE FROM platform_profile WHERE slug=?", (slug,))
+            con.execute("DELETE FROM platform_tenant WHERE slug=?", (store,))
+            con.commit()
+        finally:
+            con.close()
+        raise HTTPException(
+            status_code=500,
+            detail=f"failed to initialize profile store: {type(exc).__name__}")
+    con = _control_conn()
+    try:
+        row = con.execute(
+            "SELECT slug, name, tenant_slug, status, created_at, updated_at "
+            "FROM platform_profile WHERE slug=?", (slug,)).fetchone()
+        out = {"ok": True, **_platform_profile_dict(row)}
+        out["membership"] = (
+            {"team": team_slug, "role": role} if team_slug else None)
+        return out
+    finally:
+        con.close()
+
+
+@app.patch("/platform/profiles/{profile_slug}", dependencies=[Depends(require_token)])
+def platform_update_profile(profile_slug: str, body: PlatformProfilePatch):
+    _require_root_identity()
+    slug = _workspace_slug(profile_slug, "profile")
+    con = _control_conn()
+    try:
+        row = con.execute(
+            "SELECT slug, name, tenant_slug, status FROM platform_profile WHERE slug=?",
+            (slug,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="profile not found")
+        name = row["name"]
+        status = row["status"]
+        if body.name is not None:
+            name = body.name.strip() or row["name"]
+        if body.status is not None:
+            status = body.status.strip().lower()
+            if status not in ("active", "disabled"):
+                raise HTTPException(status_code=400, detail="status: active|disabled")
+        now = _now()
+        con.execute(
+            "UPDATE platform_profile SET name=?, status=?, updated_at=? WHERE slug=?",
+            (name, status, now, slug))
+        con.execute(
+            "UPDATE platform_tenant SET name=?, status=?, updated_at=? WHERE slug=?",
+            (f"profile:{name}", status, now, row["tenant_slug"]))
+        con.commit()
+        row = con.execute(
+            "SELECT slug, name, tenant_slug, status, created_at, updated_at "
+            "FROM platform_profile WHERE slug=?", (slug,)).fetchone()
+        return {"ok": True, **_platform_profile_dict(row)}
+    finally:
+        con.close()
+
+
+@app.get("/platform/teams/{team_slug}/members",
+         dependencies=[Depends(require_token)])
+def platform_list_team_members(team_slug: str):
+    ident = _require_identity_scope("admin")
+    slug = _workspace_slug(team_slug, "team")
+    con = _control_conn()
+    try:
+        _require_team_manager(ident, slug, con)
+        rows = con.execute(
+            "SELECT m.team_slug, m.profile_slug, m.role, m.created_at, "
+            "m.updated_at, p.name AS profile_name, p.status AS profile_status "
+            "FROM platform_member m LEFT JOIN platform_profile p "
+            "  ON p.slug=m.profile_slug WHERE m.team_slug=? "
+            "ORDER BY m.profile_slug", (slug,)).fetchall()
+        items = []
+        for r in rows:
+            item = _platform_member_dict(r)
+            item["name"] = r["profile_name"] or ""
+            item["profile_status"] = r["profile_status"] or ""
+            items.append(item)
+        return {"ok": True, "team": slug, "items": items}
+    finally:
+        con.close()
+
+
+@app.post("/platform/teams/{team_slug}/members",
+          dependencies=[Depends(require_token)])
+def platform_add_team_member(team_slug: str, body: PlatformMemberIn):
+    ident = _require_identity_scope("admin")
+    slug = _workspace_slug(team_slug, "team")
+    profile_slug = _workspace_slug(body.profile, "profile")
+    role = _valid_member_role(body.role)
+    con = _control_conn()
+    try:
+        team = _require_team_manager(ident, slug, con)
+        if team["status"] != "active":
+            raise HTTPException(status_code=400, detail="team is disabled")
+        prow = con.execute(
+            "SELECT slug, status FROM platform_profile WHERE slug=?",
+            (profile_slug,)).fetchone()
+        if not prow:
+            raise HTTPException(status_code=404, detail="profile not found")
+        if prow["status"] != "active":
+            raise HTTPException(status_code=400, detail="profile is disabled")
+        if con.execute(
+                "SELECT 1 FROM platform_member WHERE team_slug=? AND profile_slug=?",
+                (slug, profile_slug)).fetchone():
+            raise HTTPException(status_code=409, detail="already a team member")
+        now = _now()
+        con.execute(
+            "INSERT INTO platform_member(team_slug, profile_slug, role, "
+            "created_at, updated_at) VALUES(?, ?, ?, ?, ?)",
+            (slug, profile_slug, role, now, now))
+        con.commit()
+        row = con.execute(
+            "SELECT team_slug, profile_slug, role, created_at, updated_at "
+            "FROM platform_member WHERE team_slug=? AND profile_slug=?",
+            (slug, profile_slug)).fetchone()
+        return {"ok": True, **_platform_member_dict(row)}
+    finally:
+        con.close()
+
+
+@app.patch("/platform/teams/{team_slug}/members/{profile_slug}",
+           dependencies=[Depends(require_token)])
+def platform_update_team_member(team_slug: str, profile_slug: str,
+                                body: PlatformMemberPatch):
+    ident = _require_identity_scope("admin")
+    slug = _workspace_slug(team_slug, "team")
+    profile_slug = _workspace_slug(profile_slug, "profile")
+    role = _valid_member_role(body.role)
+    con = _control_conn()
+    try:
+        _require_team_manager(ident, slug, con)
+        row = con.execute(
+            "SELECT team_slug, profile_slug, role, created_at, updated_at "
+            "FROM platform_member WHERE team_slug=? AND profile_slug=?",
+            (slug, profile_slug)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="team member not found")
+        con.execute(
+            "UPDATE platform_member SET role=?, updated_at=? "
+            "WHERE team_slug=? AND profile_slug=?",
+            (role, _now(), slug, profile_slug))
+        con.commit()
+        row = con.execute(
+            "SELECT team_slug, profile_slug, role, created_at, updated_at "
+            "FROM platform_member WHERE team_slug=? AND profile_slug=?",
+            (slug, profile_slug)).fetchone()
+        return {"ok": True, **_platform_member_dict(row)}
+    finally:
+        con.close()
+
+
+@app.delete("/platform/teams/{team_slug}/members/{profile_slug}",
+            dependencies=[Depends(require_token)])
+def platform_remove_team_member(team_slug: str, profile_slug: str):
+    ident = _require_identity_scope("admin")
+    slug = _workspace_slug(team_slug, "team")
+    profile_slug = _workspace_slug(profile_slug, "profile")
+    con = _control_conn()
+    try:
+        _require_team_manager(ident, slug, con)
+        row = con.execute(
+            "SELECT 1 FROM platform_member WHERE team_slug=? AND profile_slug=?",
+            (slug, profile_slug)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="team member not found")
+        con.execute(
+            "DELETE FROM platform_member WHERE team_slug=? AND profile_slug=?",
+            (slug, profile_slug))
+        con.commit()
+        return {"ok": True, "team": slug, "profile": profile_slug,
+                "deleted": True}
     finally:
         con.close()

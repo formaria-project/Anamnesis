@@ -169,16 +169,19 @@ snake_case. Рёбра-вызовы резолвятся по qualified name/и�
 ### 7. Мультитенантность и платформа
 
 ```
-HTTP: X-Context-Token → middleware → Identity(tenant, role, scopes)
+HTTP: X-Context-Token + X-Context-Team → middleware → Identity(tenant, role, scopes, profile, team, store)
        └─ legacy TOKEN → root/default
        └─ ana_… → sha256 → platform_token (control-plane default)
                          └─ revoke/expiry/tenant disabled → 401
+       └─ X-Context-Team → platform_team + platform_member
+                          └─ store t_<team>, scopes ∩ роль участника
        │ contextvar
        ▼
  require_token (read/write/admin) → endpoint → _conn() текущего тенанта
                                    │
              default: CONTEXTD_DB / public
              tenant:  TENANT_DIR/<slug>.db / schema tenant_<slug>
+             profile: u_<profile>; team: t_<team> (отдельные store-тенанты)
 ```
 
 `platform_tenant` и `platform_token` читаются всегда из default-хранилища.
@@ -186,8 +189,11 @@ HTTP: X-Context-Token → middleware → Identity(tenant, role, scopes)
 `ContextVar`, без общего `WHERE tenant_id`. Фоновые воркеры очереди, LLM,
 maintenance и graph backfill итерируют активные тенанты, устанавливая
 контекст на шаг. Управление реестром и чужими токенами — только `is_root`;
-`admin` тенанта ограничен своим хранилищем. SDK/коннекторы живут в `sdk/`.
-Модель, API и границы — [platform.md](platform.md).
+`admin` тенанта ограничен своим хранилищем. Профиль человека — личный store
+`u_<profile>`, команда — общий `t_<team>`; `X-Context-Team` выбирает общий
+store на запрос, а без него токен работает с личным. SDK/коннекторы живут в
+`sdk/`. Модель, API и границы — [platform.md](platform.md) и
+[teamwork.md](teamwork.md).
 
 ### 8. Профиль и таймлайн
 

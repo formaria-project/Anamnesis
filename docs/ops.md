@@ -355,10 +355,36 @@ tenant/role/scopes, а `/recall` — не видеть факты default. Не 
 
 **Бэкап с тенантами.** Для SQLite остановите запись или последовательно
 сделайте `sqlite3 "$db" ".backup '$backup'"` для `CONTEXTD_DB` и каждого
-`$CONTEXTD_TENANT_DIR/*.db`. Для PostgreSQL — `pg_dump` всей базы: схемы
-`tenant_*` входят в дамп; после restore сверьте реестр
-`public.platform_tenant` и наличие схем. Тестовые одноразовые схемы не должны
-оставаться в боевой БД. Проверить список: `\dn` или тот же запрос.
+`$CONTEXTD_TENANT_DIR/*.db` (включая личные `u_*.db` и командные `t_*.db`).
+Для PostgreSQL — `pg_dump` всей базы: схемы `tenant_*`, `u_*` и `t_*` входят в
+дамп; после restore сверьте реестры `public.platform_tenant`,
+`public.platform_team`, `public.platform_profile`, `public.platform_member` и
+наличие схем. Тестовые одноразовые схемы не должны оставаться в боевой БД.
+Проверить список: `\dn` или тот же запрос.
+
+**Команды и профили.** Root создаёт команду (`POST /platform/teams`) и
+профили (`POST /platform/profiles`), затем выпускает личные токены
+`POST /platform/tokens {"profile":"alice",...}`. Команда/профиль сразу получают
+store-тенанты `t_<team>`/`u_<profile>` в `platform_tenant`; не создавайте и не
+переименовывайте эти файлы/схемы вручную. Участников добавляет root или
+team-admin (нужны `admin`-скоуп токена и роль `admin` в команде):
+`POST /platform/teams/{team}/members {"profile":"bob","role":"reader"}`.
+Проверка: `GET /platform/whoami` с `X-Context-Team: <team>` должен показать
+`space:"team"`, `store:"t_<team>"`, эффективные `role/scopes` и `token_role`;
+без заголовка тот же токен показывает личный store `u_<profile>`. Если
+`/recall` с заголовком не видит общий факт — проверьте membership, статус
+команды (`platform_team.status` и `platform_tenant.status` для `t_*`) и
+скоупы токена. Отключение команды (`PATCH /platform/teams/{team} {"status":"disabled"}`)
+не отключает личный store людей; отключение профиля
+блокирует его токены. Удаления команд/профилей через API нет — только
+`disabled`, данные сохраняются.
+
+**Границы командного режима.** Права задаются на уровне команды и токена, а не
+отдельного факта: для разных аудиторий создавайте разные команды. Паролей,
+SSO/OAuth, самостоятельной регистрации и UI нет — аккаунты и токены заводит
+root. Root может выпустить токен любого профиля. Аудита входов и квот нет;
+`last_used_at` токена обновляется не чаще раза в минуту. Модель и примеры —
+[teamwork.md](teamwork.md).
 
 **Диагностика кода.** `GET /code/status` — число репозиториев/файлов/символов/
 рёбер, языки, лимиты; `GET /code/repos` — по репозиториям. Если индексация
@@ -379,6 +405,15 @@ tenant/role/scopes, а `/recall` — не видеть факты default. Не 
 `CONTEXTD_TOKEN` остаётся root-токеном default; старые клиенты не меняются.
 После обновления проверьте `/health`, `/platform/whoami`, `/code/status` и
 сделайте бэкап ДО создания первых тенантов.
+
+Обновление волны 13 (командный режим) добавляет только новые control-plane
+таблицы `platform_team`, `platform_profile`, `platform_member` и
+store-тенанты при явном создании команд/профилей. Существующие тенанты,
+токены, факты и SQLite-одиночная установка не мигрируются и не меняются.
+Проверьте `GET /platform/whoami` (появляются поля `profile`, `team`, `space`,
+`store`, `token_role`, `teams`), затем создайте команду/профиль и убедитесь,
+что без `X-Context-Team` запросы идут в `u_<profile>`, а с ним — в
+`t_<team>`.
 
 ## Обновление до волн 9–12: профиль, таймлайн, MemFS и поиск PostgreSQL
 

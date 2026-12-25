@@ -164,6 +164,9 @@ class AnamnesisClient:
         transport: необязательный вызываемый объект
             ``(method, url, headers, body, timeout) -> (status, headers, body)``.
         user_agent: значение заголовка ``User-Agent``.
+        team: slug общей команды; при непустом значении клиент отправляет
+            ``X-Context-Team`` и все data-запросы работают с общим store
+            команды. Личные запросы — с ``team=None``/пустой строкой.
     """
 
     def __init__(
@@ -173,13 +176,17 @@ class AnamnesisClient:
         timeout: float = DEFAULT_TIMEOUT,
         transport: Optional[Callable[..., tuple[int, Any, Any]]] = None,
         user_agent: str = DEFAULT_USER_AGENT,
+        team: Optional[str] = None,
     ) -> None:
         if not isinstance(base_url, str) or not base_url.strip():
             raise ValueError("base_url must be a non-empty string")
         if transport is not None and not callable(transport):
             raise TypeError("transport must be callable or None")
+        if team is not None and not isinstance(team, str):
+            raise TypeError("team must be a string or None")
         self.base_url = base_url.strip().rstrip("/")
         self.token = token or ""
+        self.team = (team or "").strip().lower()
         self.timeout = timeout
         self.user_agent = user_agent or ""
         self._transport = transport or self._urllib_transport
@@ -189,7 +196,7 @@ class AnamnesisClient:
     def __repr__(self) -> str:
         token = "'***'" if self.token else "''"
         return (f"AnamnesisClient(base_url={self.base_url!r}, token={token}, "
-                f"timeout={self.timeout!r})")
+                f"timeout={self.timeout!r}, team={self.team!r})")
 
     def _scrub(self, value: Any) -> Any:
         return _scrub(value, self.token)
@@ -222,6 +229,8 @@ class AnamnesisClient:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
             headers["X-Context-Token"] = self.token
+        if self.team:
+            headers["X-Context-Team"] = self.team
         if has_body:
             headers["Content-Type"] = "application/json"
         return headers
@@ -753,15 +762,20 @@ class AnamnesisClient:
 
     def create_token(self, tenant: Optional[str] = None, name: str = "",
                      role: Optional[str] = "editor", scopes: Optional[Any] = None,
-                     expires_at: Optional[str] = None) -> Any:
+                     expires_at: Optional[str] = None,
+                     profile: Optional[str] = None) -> Any:
         """POST /platform/tokens.
 
         В ответе есть ``token`` — сервер показывает его один раз; не логируйте
-        и не печатайте результат этого метода целиком.
+        и не печатайте результат этого метода целиком. Вместо ``tenant``
+        можно передать ``profile`` — тогда токен привязывается к личному
+        store профиля.
         """
         body: dict[str, Any] = {}
         if tenant is not None:
             body["tenant"] = tenant
+        if profile is not None and profile != "":
+            body["profile"] = profile
         if name:
             body["name"] = name
         if role is not None:
@@ -783,3 +797,71 @@ class AnamnesisClient:
         """DELETE /platform/tokens/{id}."""
         return self._request(
             "DELETE", f"/platform/tokens/{_quote_segment(token_id)}")
+
+    def list_teams(self) -> Any:
+        """GET /platform/teams: root видит все, профиль — свои команды."""
+        return self._request("GET", "/platform/teams")
+
+    def create_team(self, slug: str, name: str = "") -> Any:
+        """POST /platform/teams {slug, name?} (root)."""
+        body: dict[str, Any] = {"slug": slug}
+        if name:
+            body["name"] = name
+        return self._request("POST", "/platform/teams", body=body)
+
+    def get_team(self, slug: str) -> Any:
+        """GET /platform/teams/{slug}."""
+        return self._request("GET", f"/platform/teams/{_quote_segment(slug)}")
+
+    def update_team(self, slug: str, **fields: Any) -> Any:
+        """PATCH /platform/teams/{slug} {name?, status?} (root)."""
+        body = {key: value for key, value in fields.items() if value is not None}
+        return self._request(
+            "PATCH", f"/platform/teams/{_quote_segment(slug)}", body=body)
+
+    def list_profiles(self) -> Any:
+        """GET /platform/profiles (root)."""
+        return self._request("GET", "/platform/profiles")
+
+    def create_profile(self, slug: str, name: str = "",
+                       team: Optional[str] = None,
+                       role: str = "editor") -> Any:
+        """POST /platform/profiles {slug, name?, team?, role?} (root)."""
+        body: dict[str, Any] = {"slug": slug}
+        if name:
+            body["name"] = name
+        if team:
+            body["team"] = team
+            body["role"] = role
+        return self._request("POST", "/platform/profiles", body=body)
+
+    def update_profile(self, slug: str, **fields: Any) -> Any:
+        """PATCH /platform/profiles/{slug} {name?, status?} (root)."""
+        body = {key: value for key, value in fields.items() if value is not None}
+        return self._request(
+            "PATCH", f"/platform/profiles/{_quote_segment(slug)}", body=body)
+
+    def list_team_members(self, team: str) -> Any:
+        """GET /platform/teams/{team}/members."""
+        return self._request(
+            "GET", f"/platform/teams/{_quote_segment(team)}/members")
+
+    def add_team_member(self, team: str, profile: str,
+                        role: str = "reader") -> Any:
+        """POST /platform/teams/{team}/members {profile, role}."""
+        return self._request(
+            "POST", f"/platform/teams/{_quote_segment(team)}/members",
+            body={"profile": profile, "role": role})
+
+    def update_team_member(self, team: str, profile: str, role: str) -> Any:
+        """PATCH /platform/teams/{team}/members/{profile} {role}."""
+        return self._request(
+            "PATCH",
+            f"/platform/teams/{_quote_segment(team)}/members/{_quote_segment(profile)}",
+            body={"role": role})
+
+    def remove_team_member(self, team: str, profile: str) -> Any:
+        """DELETE /platform/teams/{team}/members/{profile}."""
+        return self._request(
+            "DELETE",
+            f"/platform/teams/{_quote_segment(team)}/members/{_quote_segment(profile)}")

@@ -538,6 +538,67 @@ test("platform methods: whoami, tenants, tokens", async () => {
   assert.equal(calls[14].body, undefined);
 });
 
+test("team header and team/profile platform methods", async () => {
+  const { fetchImpl, calls } = makeFetch(
+    ...Array.from({ length: 14 }, () => ok({ ok: true })),
+  );
+  const client = new AnamnesisClient({
+    baseUrl: `${BASE}///`, token: TOKEN, team: " Acme ", fetchImpl,
+  });
+  assert.equal(client.team, "acme");
+  assert.deepEqual(JSON.parse(JSON.stringify(client)), {
+    baseUrl: BASE, timeoutMs: 30000, team: "acme",
+  });
+  await client.listTeams();
+  await client.createTeam("acme", "Acme");
+  await client.createTeam("plain");
+  await client.getTeam("a/b c");
+  await client.updateTeam("acme", { name: "ACME", status: "disabled" });
+  await client.listProfiles();
+  await client.createProfile("alice", "Alice", "acme", "editor");
+  await client.createProfile("bob");
+  await client.updateProfile("alice", { status: "disabled" });
+  await client.listTeamMembers("acme");
+  await client.addTeamMember("acme", "carol", "reader");
+  await client.updateTeamMember("acme", "carol", "editor");
+  await client.removeTeamMember("acme", "carol");
+  await client.createToken({ profile: "alice", name: "laptop", role: "editor" });
+
+  assert.equal(calls.length, 14);
+  assert.equal(pathOf(calls[0].url), "/platform/teams");
+  assert.deepEqual(calls[1].body, { slug: "acme", name: "Acme" });
+  assert.deepEqual(calls[2].body, { slug: "plain" });
+  assert.equal(pathOf(calls[3].url), "/platform/teams/a%2Fb%20c");
+  assert.equal(calls[4].method, "PATCH");
+  assert.deepEqual(calls[4].body, { name: "ACME", status: "disabled" });
+  assert.equal(pathOf(calls[5].url), "/platform/profiles");
+  assert.deepEqual(calls[6].body, {
+    slug: "alice", name: "Alice", team: "acme", role: "editor",
+  });
+  assert.deepEqual(calls[7].body, { slug: "bob" });
+  assert.equal(calls[8].method, "PATCH");
+  assert.equal(pathOf(calls[8].url), "/platform/profiles/alice");
+  assert.deepEqual(calls[8].body, { status: "disabled" });
+  assert.equal(pathOf(calls[9].url), "/platform/teams/acme/members");
+  assert.equal(calls[10].method, "POST");
+  assert.deepEqual(calls[10].body, { profile: "carol", role: "reader" });
+  assert.equal(calls[11].method, "PATCH");
+  assert.equal(pathOf(calls[11].url), "/platform/teams/acme/members/carol");
+  assert.deepEqual(calls[11].body, { role: "editor" });
+  assert.equal(calls[12].method, "DELETE");
+  assert.equal(pathOf(calls[12].url), "/platform/teams/acme/members/carol");
+  assert.deepEqual(calls[13].body, {
+    profile: "alice", name: "laptop", role: "editor",
+  });
+  assert.ok(calls.every((call) => call.headers["X-Context-Team"] === "acme"));
+
+  const { client: plain, calls: plainCalls } = makeClient(ok({ items: [] }));
+  await plain.recall("x");
+  assert.equal(plainCalls[0].headers["X-Context-Team"], undefined);
+  assert.throws(() => new AnamnesisClient(
+    { baseUrl: BASE, team: 42, fetchImpl }), TypeError);
+});
+
 test("snake_case aliases cover Python SDK method names", async () => {
   const aliases = [
     "remember_bulk", "context_response", "graph_search", "graph_node",
@@ -546,6 +607,9 @@ test("snake_case aliases cover Python SDK method names", async () => {
     "code_definition", "code_references", "code_callgraph", "code_impact",
     "code_context", "code_delete_repo", "list_tenants", "create_tenant",
     "update_tenant", "create_token", "list_tokens", "revoke_token",
+    "list_teams", "create_team", "get_team", "update_team", "list_profiles",
+    "create_profile", "update_profile", "list_team_members",
+    "add_team_member", "update_team_member", "remove_team_member",
   ];
   const { client, calls } = makeClient(
     ...Array.from({ length: 9 }, () => ok({ ok: true })),
