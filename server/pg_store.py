@@ -15,8 +15,62 @@ Search schema:
 from __future__ import annotations
 
 import re
+import time
+import unicodedata
 
 PG_TEXT_CONFIG = "simple"
+# Версия формата лексического индекса PostgreSQL. Меняется вместе с
+# токенизатором/триггером; отсутствие или старое значение в meta запускает
+# идемпотентную пересборку fact_search при старте (включая схемы тенантов).
+PG_SEARCH_SCHEMA_VERSION = "2"
+
+_PG_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_PG_NORM_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
+
+
+def pg_search_tokens(text: str) -> list[str]:
+    """Токены запроса так же, как их видит нормализованный simple-индекс.
+
+    SQLite FTS5 unicode61 режет пунктуацию (включая точку, слэш, дефис и
+    подчёркивание), убирает латинские диакритики и не считает пунктуацию
+    частью слова.  PostgreSQL ``simple`` parser, наоборот, оставляет
+    ``state.json``/``owner/date/link`` одной лексемой и сохраняет диакритику.
+    Поэтому документ перед ``to_tsvector`` проходит
+    ``contextd_search_normalize`` (unaccent + lower + пунктуация → пробел),
+    а запрос режется этим же Python-нормализатором.  Для текста без
+    Latin-диакритики результат совпадает с unicode61; ``unaccent`` также
+    складывает ``ё``/``й``, что является осознанным расширением PG-поиска.
+    """
+    raw = unicodedata.normalize("NFKD", text or "")
+    folded = "".join(ch for ch in raw if not unicodedata.combining(ch))
+    return _PG_TOKEN_RE.findall(folded.lower())
+
+
+def pg_query_tokens(con, text: str) -> list[str]:
+    """Токены запроса ровно той же SQL-функцией, что нормализует документ.
+
+    Python-фолбэк ``pg_search_tokens`` полезен без соединения, но он не
+    повторяет таблицу ``unaccent`` один в один (например, ``й``/``ß``/``ø``).
+    В рабочем PG-поиске поэтому спрашиваем ``contextd_search_normalize`` у
+    самой БД и кешируем результат по (db_key, term): запрос и документ не
+    могут разойтись.  Кеш короткий, как и остальные кеши поиска.
+    """
+    if con is None:
+        return pg_search_tokens(text)
+    raw = str(text or "")
+    key = (str(getattr(con, "db_key", "")), raw)
+    now = time.monotonic()
+    hit = _PG_NORM_CACHE.get(key)
+    if hit and now - hit[0] < 300.0:
+        return list(hit[1])
+    row = con.execute(
+        "SELECT contextd_search_normalize(?) AS n", (raw,)).fetchone()
+    norm = str(row["n"] or "") if row else ""
+    toks = tuple(norm.split())
+    if len(_PG_NORM_CACHE) >= 4096:
+        _PG_NORM_CACHE.clear()
+    _PG_NORM_CACHE[key] = (now, toks)
+    return list(toks)
 
 
 class PgRow(dict):
@@ -213,24 +267,29 @@ def pg_vec_literal(vec) -> str:
     return "[" + ",".join(repr(float(x)) for x in vec) + "]"
 
 
-def pg_tsquery(terms, prefix: bool = False) -> str:
-    """Build a safe OR tsquery, letting PostgreSQL tokenize each term itself.
+def pg_tsquery(terms, prefix: bool = False, con=None) -> str:
+    """Безопасный OR-tsquery по нормализованным токенам, как в FTS5.
 
-    Do NOT split ``gosuslugi.ru`` or ``steps.append`` in Python: the simple
-    parser keeps dotted host/identifier tokens as one lexeme, and splitting
-    them changes a hit into a misses phrase.  Quoting the whole term and
-    letting ``to_tsquery`` parse it reproduces exactly the document lexemes
-    (underscored identifiers still split into the same adjacent phrase).
+    Сырой терм режется ``pg_search_tokens`` (пунктуация — разделитель).
+    Несколько токенов одного терма становятся фразой ``<->``, а ``prefix``
+    добавляет ``:*`` только последнему токену — ровно так FTS5 трактует
+    ``"state.json"*`` (фраза state→json, префикс у последнего).  Это
+    устраняет старое расхождение, когда PG считал ``state.json`` одной
+    лексемой, а SQLite искал state рядом с json.
     """
     parts = []
     for term in terms:
         raw = str(term).strip()
-        if not raw:
+        tokens = pg_query_tokens(con, raw)
+        if not tokens:
             continue
-        piece = "'" + raw.replace("'", "''") + "'"
-        if prefix:
-            piece += ":*"
-        parts.append(piece)
+        pieces = []
+        for pos, token in enumerate(tokens):
+            piece = "'" + token.replace("'", "''") + "'"
+            if prefix and pos == len(tokens) - 1:
+                piece += ":*"
+            pieces.append(piece)
+        parts.append(" <-> ".join(pieces))
     return " | ".join(parts)
 
 
@@ -457,9 +516,85 @@ CREATE TABLE IF NOT EXISTS code_edge(
   confidence DOUBLE PRECISION NOT NULL DEFAULT 1.0,
   UNIQUE(repo_id, src_file_id, src_symbol_id, dst_name, kind, line)
 );
+CREATE TABLE IF NOT EXISTS profile_slot(
+  topic TEXT NOT NULL,
+  sub_topic TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'fact',
+  value TEXT NOT NULL,
+  confidence DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+  source TEXT NOT NULL DEFAULT 'manual',
+  source_fact_id BIGINT,
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(topic, sub_topic)
+);
+CREATE TABLE IF NOT EXISTS timeline_event(
+  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  occurred_at TEXT NOT NULL,
+  occurred_end TEXT NOT NULL,
+  granularity TEXT NOT NULL,
+  title TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'manual',
+  topic TEXT NOT NULL DEFAULT '',
+  dedupe_key TEXT NOT NULL DEFAULT '',
+  search_text TEXT NOT NULL DEFAULT '',
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS timeline_fact(
+  event_id BIGINT NOT NULL,
+  fact_id BIGINT NOT NULL,
+  PRIMARY KEY(event_id, fact_id)
+);
+CREATE TABLE IF NOT EXISTS memfs_doc(
+  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  path TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL DEFAULT 'topic',
+  title TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  content_hash TEXT NOT NULL DEFAULT '',
+  rev INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'live',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memfs_commit(
+  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  parent_id BIGINT,
+  created_at TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'api',
+  message TEXT NOT NULL DEFAULT '',
+  tree_hash TEXT NOT NULL DEFAULT '',
+  changes TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS memfs_revision(
+  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  doc_id BIGINT NOT NULL,
+  path TEXT NOT NULL,
+  rev INTEGER NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  content_hash TEXT NOT NULL DEFAULT '',
+  commit_id BIGINT,
+  created_at TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'api',
+  note TEXT NOT NULL DEFAULT '',
+  UNIQUE(doc_id, rev)
+);
+CREATE TABLE IF NOT EXISTS memfs_block(
+  doc_id BIGINT NOT NULL,
+  block_id TEXT NOT NULL,
+  fact_id BIGINT NOT NULL DEFAULT 0,
+  position INTEGER NOT NULL DEFAULT 0,
+  retired_at TEXT,
+  PRIMARY KEY(doc_id, block_id)
+);
 CREATE TABLE IF NOT EXISTS fact_search(
   fact_id BIGINT PRIMARY KEY,
-  document tsvector NOT NULL
+  document tsvector NOT NULL,
+  doc_len INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS fact_vec(
   fact_id BIGINT PRIMARY KEY,
@@ -511,23 +646,66 @@ CREATE INDEX IF NOT EXISTS ix_code_edge_src
   ON code_edge(repo_id, src_symbol_id, kind);
 CREATE INDEX IF NOT EXISTS ix_code_edge_file
   ON code_edge(repo_id, src_file_id);
+CREATE INDEX IF NOT EXISTS ix_profile_slot_updated
+  ON profile_slot(updated_at DESC, topic, sub_topic);
+CREATE INDEX IF NOT EXISTS ix_profile_slot_kind
+  ON profile_slot(kind, topic, sub_topic);
+CREATE INDEX IF NOT EXISTS ix_profile_slot_source_fact
+  ON profile_slot(source_fact_id) WHERE source_fact_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_timeline_dedupe
+  ON timeline_event(dedupe_key) WHERE dedupe_key <> '';
+CREATE INDEX IF NOT EXISTS ix_timeline_time
+  ON timeline_event(occurred_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS ix_timeline_end ON timeline_event(occurred_end);
+CREATE INDEX IF NOT EXISTS ix_timeline_source
+  ON timeline_event(source, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS ix_timeline_topic
+  ON timeline_event(topic, occurred_at DESC) WHERE topic <> '';
+CREATE INDEX IF NOT EXISTS ix_timeline_fact_fact ON timeline_fact(fact_id);
+CREATE INDEX IF NOT EXISTS ix_memfs_doc_status ON memfs_doc(status, path);
+CREATE INDEX IF NOT EXISTS ix_memfs_commit_parent ON memfs_commit(parent_id);
+CREATE INDEX IF NOT EXISTS ix_memfs_revision_path
+  ON memfs_revision(path, rev);
+CREATE INDEX IF NOT EXISTS ix_memfs_revision_commit
+  ON memfs_revision(commit_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_memfs_block_fact
+  ON memfs_block(fact_id) WHERE fact_id > 0;
+CREATE INDEX IF NOT EXISTS ix_memfs_block_doc
+  ON memfs_block(doc_id, position);
+CREATE INDEX IF NOT EXISTS ix_memfs_block_fact ON memfs_block(fact_id);
 CREATE INDEX IF NOT EXISTS ix_iq_state ON ingest_queue(state, prio DESC, id);
 CREATE INDEX IF NOT EXISTS ix_fact_search_document ON fact_search USING GIN(document);
 CREATE INDEX IF NOT EXISTS ix_fact_vec_embedding ON fact_vec USING hnsw (embedding vector_l2_ops);
 """
 
+_PG_NORMALIZE_FN = """
+CREATE OR REPLACE FUNCTION contextd_search_normalize(raw text) RETURNS text
+LANGUAGE sql STABLE STRICT PARALLEL SAFE AS $$
+  SELECT btrim(regexp_replace(
+      lower(public.unaccent(coalesce(raw, ''))),
+      '[^[:alnum:]]+', ' ', 'g'))
+$$;
+"""
+
 _PG_SEARCH_FN = """
 CREATE OR REPLACE FUNCTION contextd_search_sync() RETURNS trigger
 LANGUAGE plpgsql AS $$
+DECLARE
+  norm text;
 BEGIN
   IF TG_OP = 'DELETE' THEN
     DELETE FROM fact_search WHERE fact_id = OLD.id;
     RETURN OLD;
   END IF;
-  INSERT INTO fact_search(fact_id, document)
-  VALUES (NEW.id, to_tsvector('simple',
-      coalesce(NEW.text, '') || ' ' || coalesce(NEW.topic, '') || ' ' || coalesce(NEW.tags, '')))
-  ON CONFLICT (fact_id) DO UPDATE SET document = excluded.document;
+  norm := contextd_search_normalize(
+      coalesce(NEW.text, '') || ' ' || coalesce(NEW.topic, '') || ' ' ||
+      coalesce(NEW.tags, ''));
+  INSERT INTO fact_search(fact_id, document, doc_len)
+  VALUES (NEW.id, to_tsvector('simple', norm),
+      CASE WHEN norm = '' THEN 0
+           ELSE length(norm) - length(replace(norm, ' ', '')) + 1 END)
+  ON CONFLICT (fact_id) DO UPDATE
+    SET document = excluded.document, doc_len = excluded.doc_len;
   RETURN NEW;
 END
 $$;
@@ -554,12 +732,16 @@ def init_pg(con: PgConnection, dim: int = 1024, with_indexes: bool = True,
     ``CREATE OR REPLACE`` не заменил функцию default/public.
     """
     con.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    # unaccent нужен для паритета с FTS5 unicode61 (латинские диакритики);
+    # EXTENSION database-wide, поэтому в схемах тенантов создаётся один раз.
+    con.execute("CREATE EXTENSION IF NOT EXISTS unaccent")
     tables = _PG_TABLES.replace("{dim}", str(int(dim)))
     if schema:
         if not re.fullmatch(r"[a-z][a-z0-9_]{1,62}", schema):
             raise ValueError("invalid PostgreSQL schema name")
         quoted = '"' + schema + '"'
         con.execute(f"SET search_path TO {quoted}, public")
+        con.executescript(_PG_NORMALIZE_FN)
         tables = re.sub(
             r"CREATE TABLE IF NOT EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)",
             lambda m: f"CREATE TABLE IF NOT EXISTS {quoted}.{m.group(1)}",
@@ -575,17 +757,44 @@ def init_pg(con: PgConnection, dim: int = 1024, with_indexes: bool = True,
             con.executescript(_PG_SEARCH_FN)
             con.execute(f"SET search_path TO {quoted}, public")
     else:
+        con.executescript(_PG_NORMALIZE_FN)
         con.executescript(tables)
         if with_indexes:
             con.executescript(_PG_INDEXES)
             con.executescript(_PG_SEARCH_FN)
+    if with_indexes:
+        # Старые базы уже имеют fact_search без doc_len и с сырым simple-
+        # tsvector. ALTER идемпотентен; версия в meta ниже запускает ровно
+        # одну пересборку под новую нормализацию (и для tenant-схем тоже).
+        con.execute("ALTER TABLE fact_search ADD COLUMN IF NOT EXISTS doc_len INTEGER NOT NULL DEFAULT 0")
+        _ensure_pg_search_norm(con)
+
+
+def _ensure_pg_search_norm(con: PgConnection) -> None:
+    """Один раз пересобрать лексический индекс под текущий токенизатор."""
+    try:
+        row = con.execute(
+            "SELECT value FROM meta WHERE key='pg_search_schema'").fetchone()
+    except Exception:
+        row = None
+    if row and str(row["value"]) == PG_SEARCH_SCHEMA_VERSION:
+        return
+    rebuild_pg_search(con)
 
 
 def rebuild_pg_search(con: PgConnection) -> None:
     """Rebuild tsvector rows from facts (used by migration / repair)."""
     con.execute("TRUNCATE fact_search")
     con.execute(
-        "INSERT INTO fact_search(fact_id, document) "
-        "SELECT id, to_tsvector('simple', coalesce(text,'') || ' ' || coalesce(topic,'') || ' ' || coalesce(tags,'')) "
-        "FROM facts"
+        "INSERT INTO fact_search(fact_id, document, doc_len) "
+        "SELECT id, to_tsvector('simple', n), "
+        "CASE WHEN n = '' THEN 0 ELSE length(n) - length(replace(n, ' ', '')) + 1 END "
+        "FROM (SELECT id, contextd_search_normalize("
+        "coalesce(text,'') || ' ' || coalesce(topic,'') || ' ' || coalesce(tags,'')) AS n "
+        "FROM facts) s"
+    )
+    con.execute(
+        "INSERT INTO meta(key, value) VALUES('pg_search_schema', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (PG_SEARCH_SCHEMA_VERSION,),
     )

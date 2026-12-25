@@ -315,6 +315,35 @@ class AnamnesisClient:
                 None, "invalid JSON response from server",
                 self._scrub(text[:500])) from None
 
+    def _request_raw(self, method: str, path: str,
+                     params: Optional[Mapping[str, Any]] = None,
+                     body: Any = None) -> tuple[bytes, dict[str, str]]:
+        """Как ``_request``, но вернуть сырые байты (для tar/zip/git-экспорта)."""
+        method = method.upper()
+        url = self._build_url(path, params)
+        headers = self._headers(body is not None)
+        payload: Optional[bytes] = None
+        if body is not None:
+            payload = json.dumps(body, ensure_ascii=False,
+                                 separators=(",", ":")).encode("utf-8")
+        try:
+            status, response_headers, raw = self._transport(
+                method, url, headers, payload, self.timeout)
+        except AnamnesisError:
+            raise
+        except Exception as exc:
+            raise self._network_error(exc) from None
+        raw_bytes = bytes(raw or b"")
+        if not (200 <= int(status) < 300):
+            text = raw_bytes.decode("utf-8", errors="replace")
+            parsed_ok, parsed = _try_parse_json(text)
+            message = self._scrub(
+                _error_message(int(status), parsed if parsed_ok else None, text))
+            raise AnamnesisError(int(status), message,
+                                 self._scrub(parsed if parsed_ok else text[:4000]))
+        return raw_bytes, {str(k).lower(): str(v)
+                           for k, v in (response_headers or {}).items()}
+
     # --- память ------------------------------------------------------------
 
     def health(self) -> Any:
@@ -508,6 +537,196 @@ class AnamnesisClient:
     def code_delete_repo(self, name: str) -> Any:
         """DELETE /code/repo?name= — удалить индекс репозитория."""
         return self._request("DELETE", "/code/repo", params={"name": name})
+
+    # --- профиль и таймлайн ------------------------------------------------
+
+    def profile_slot_get(self, topic: str, sub_topic: str) -> Any:
+        """GET /profile/slot?topic=&sub_topic=."""
+        return self._request("GET", "/profile/slot", params={
+            "topic": topic, "sub_topic": sub_topic})
+
+    def profile_slot_set(self, topic: str, sub_topic: str, value: str,
+                         kind: Any = _NOTHING, confidence: Any = _NOTHING,
+                         source: Any = _NOTHING,
+                         source_fact_id: Any = _NOTHING) -> Any:
+        """POST /profile/slot — upsert значения слота профиля.
+
+        Не переданные поля (``_NOTHING``) не отправляются; это важно при
+        обновлении существующего слота, чтобы не сбросить его метаданные.
+        """
+        body: dict[str, Any] = {"topic": topic, "sub_topic": sub_topic,
+                                "value": value}
+        for key, val in (("kind", kind), ("confidence", confidence),
+                         ("source", source), ("source_fact_id", source_fact_id)):
+            if val is not _NOTHING:
+                body[key] = val
+        return self._request("POST", "/profile/slot", body=body)
+
+    def profile_slot_delete(self, topic: str, sub_topic: str) -> Any:
+        """DELETE /profile/slot?topic=&sub_topic=."""
+        return self._request("DELETE", "/profile/slot", params={
+            "topic": topic, "sub_topic": sub_topic})
+
+    def profile_list(self, topic: Optional[str] = None,
+                     topic_prefix: Optional[str] = None,
+                     kind: Optional[str] = None, limit: int = 200,
+                     cursor: Optional[str] = None,
+                     order: str = "asc") -> Any:
+        """GET /profile — слоты с фильтрами и keyset-курсором."""
+        params: dict[str, Any] = {"limit": limit, "order": order}
+        for key, value in (("topic", topic), ("topic_prefix", topic_prefix),
+                           ("kind", kind), ("cursor", cursor)):
+            if value:
+                params[key] = value
+        return self._request("GET", "/profile", params=params)
+
+    profile_get = profile_list
+
+    def profile_clear(self, topic: Optional[str] = None,
+                      all_: bool = False) -> Any:
+        """DELETE /profile?topic= или ?all=true."""
+        params: dict[str, Any] = {}
+        if topic:
+            params["topic"] = topic
+        if all_:
+            params["all"] = "true"
+        return self._request("DELETE", "/profile", params=params)
+
+    def timeline_add(self, occurred_at: str, title: str, detail: str = "",
+                     granularity: Optional[str] = None,
+                     source: Optional[str] = None, topic: Optional[str] = None,
+                     fact_ids: Optional[list[int]] = None,
+                     dedupe_key: Optional[str] = None) -> Any:
+        """POST /timeline — добавить событие хронологии."""
+        body: dict[str, Any] = {"occurred_at": occurred_at, "title": title,
+                                "detail": detail}
+        for key, value in (("granularity", granularity), ("source", source),
+                           ("topic", topic), ("fact_ids", fact_ids),
+                           ("dedupe_key", dedupe_key)):
+            if value is not None:
+                body[key] = value
+        return self._request("POST", "/timeline", body=body)
+
+    def timeline_list(self, from_: Optional[str] = None,
+                      to: Optional[str] = None, q: Optional[str] = None,
+                      source: Optional[str] = None, topic: Optional[str] = None,
+                      topic_prefix: Optional[str] = None,
+                      fact_id: Optional[int] = None, limit: int = 50,
+                      cursor: Optional[str] = None, order: str = "desc") -> Any:
+        """GET /timeline — пересекающие интервал события, поиск и курсор."""
+        params: dict[str, Any] = {"limit": limit, "order": order}
+        for key, value in (("from", from_), ("to", to), ("q", q),
+                           ("source", source), ("topic", topic),
+                           ("topic_prefix", topic_prefix),
+                           ("fact_id", fact_id), ("cursor", cursor)):
+            if value is not None and value != "":
+                params[key] = value
+        return self._request("GET", "/timeline", params=params)
+
+    def timeline_get(self, id: int) -> Any:
+        """GET /timeline/event?id=."""
+        return self._request("GET", "/timeline/event", params={"id": id})
+
+    def timeline_update(self, id: int, **fields: Any) -> Any:
+        """PATCH /timeline/event?id= — меняются только переданные поля."""
+        body = {key: value for key, value in fields.items() if value is not _NOTHING}
+        return self._request("PATCH", "/timeline/event", params={"id": id}, body=body)
+
+    def timeline_delete(self, id: int) -> Any:
+        """DELETE /timeline/event?id=."""
+        return self._request("DELETE", "/timeline/event", params={"id": id})
+
+    # --- MemFS -------------------------------------------------------------
+
+    def memfs_tree(self, prefix: str = "", include: str = "docs,service",
+                   limit: int = 500, offset: int = 0) -> Any:
+        """GET /memfs/tree."""
+        return self._request("GET", "/memfs/tree", params={
+            "prefix": prefix, "include": include, "limit": limit, "offset": offset})
+
+    def memfs_read(self, path: str, rev: Optional[int] = None) -> Any:
+        """GET /memfs/file?path=&rev=."""
+        params: dict[str, Any] = {"path": path}
+        if rev is not None:
+            params["rev"] = rev
+        return self._request("GET", "/memfs/file", params=params)
+
+    def memfs_write(self, path: str, content: str, base_rev: Optional[int] = None,
+                    force: bool = False, message: Optional[str] = None) -> Any:
+        """PUT /memfs/file — канонизировать markdown и обновить факты-индекс."""
+        body: dict[str, Any] = {"content": content, "force": force}
+        if base_rev is not None:
+            body["base_rev"] = base_rev
+        if message is not None:
+            body["message"] = message
+        return self._request("PUT", "/memfs/file", params={"path": path}, body=body)
+
+    def memfs_delete(self, path: str, base_rev: Optional[int] = None,
+                     force: bool = False, message: str = "") -> Any:
+        """DELETE /memfs/file — tombstone с ревизией."""
+        params: dict[str, Any] = {"path": path, "force": force, "message": message}
+        if base_rev is not None:
+            params["base_rev"] = base_rev
+        return self._request("DELETE", "/memfs/file", params=params)
+
+    def memfs_history(self, path: str, limit: int = 50, offset: int = 0) -> Any:
+        """GET /memfs/history."""
+        return self._request("GET", "/memfs/history", params={
+            "path": path, "limit": limit, "offset": offset})
+
+    def memfs_diff(self, path: str, from_rev: int = 0, to_rev: int = 0,
+                   context_lines: int = 3) -> Any:
+        """GET /memfs/diff — unified diff ревизий."""
+        return self._request("GET", "/memfs/diff", params={
+            "path": path, "from_rev": from_rev, "to_rev": to_rev,
+            "context_lines": context_lines})
+
+    def memfs_rollback(self, path: str, to_rev: int,
+                       base_rev: Optional[int] = None, force: bool = False,
+                       message: Optional[str] = None) -> Any:
+        """POST /memfs/rollback — новая ревизия с содержимым старой."""
+        body: dict[str, Any] = {"to_rev": to_rev, "force": force}
+        if base_rev is not None:
+            body["base_rev"] = base_rev
+        if message is not None:
+            body["message"] = message
+        return self._request("POST", "/memfs/rollback", params={"path": path},
+                             body=body)
+
+    def memfs_search(self, q: str, path: str = "", limit: int = 20) -> Any:
+        """GET /memfs/search — casefold-AND по блокам без эмбеддингов."""
+        return self._request("GET", "/memfs/search", params={
+            "q": q, "path": path, "limit": limit})
+
+    def memfs_export(self, format: str = "json", scope: str = "docs") -> Any:
+        """GET /memfs/export.
+
+        ``format="json"`` возвращает JSON-ответ сервера. Бинарные форматы
+        возвращают словарь ``{data, content_type, filename, commit, tree_hash}``.
+        """
+        params = {"format": format, "scope": scope}
+        if format == "json":
+            return self._request("GET", "/memfs/export", params=params)
+        raw, headers = self._request_raw("GET", "/memfs/export", params=params)
+        disposition = headers.get("content-disposition", "")
+        filename = ""
+        if "filename=" in disposition:
+            filename = disposition.split("filename=", 1)[1].strip().strip('"')
+        return {"data": raw, "content_type": headers.get("content-type", ""),
+                "filename": filename, "commit": headers.get("x-memfs-commit"),
+                "tree_hash": headers.get("x-memfs-tree-hash")}
+
+    def memfs_import(self, files: Any, mode: str = "merge",
+                     base_commit: Optional[int] = None, force: bool = False,
+                     dry_run: bool = False, message: Optional[str] = None) -> Any:
+        """POST /memfs/import — атомарный импорт набора markdown-файлов."""
+        body: dict[str, Any] = {"files": list(files), "mode": mode,
+                                "force": force, "dry_run": dry_run}
+        if base_commit is not None:
+            body["base_commit"] = base_commit
+        if message is not None:
+            body["message"] = message
+        return self._request("POST", "/memfs/import", body=body)
 
     # --- платформа ---------------------------------------------------------
 

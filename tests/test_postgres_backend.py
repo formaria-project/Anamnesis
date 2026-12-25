@@ -23,6 +23,8 @@ import contextd  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 TABLES = (
+    "timeline_fact", "timeline_event", "profile_slot",
+    "memfs_block", "memfs_revision", "memfs_commit", "memfs_doc",
     "code_edge", "code_symbol", "code_file", "code_repo",
     "platform_token", "platform_tenant",
     "fact_vec", "fact_search", "fact_link", "consolidation_log",
@@ -336,3 +338,92 @@ def test_code_understanding_and_tenant_schema_on_postgres(api):
         con.close()
     # повторный запрос с тем же tenant token видит те же данные
     assert api.get("/stats", headers=h).json()["facts"] == 1
+
+
+def _parity_recall(api, q):
+    """Только FTS-канал: векторы/сущности/редкие/граф не должны влиять."""
+    r = api.get("/recall", params={
+        "q": q, "limit": 5, "vec_w": 0, "ent_w": 0, "rare_w": 0,
+        "graph_w": 0, "temporal_w": 0, "recency_w": 0, "prio_w": 0,
+        "chat_w": 0, "layers": "false", "track_hits": "false"})
+    assert r.status_code == 200, r.text
+    return [x["id"] for x in r.json()["items"]]
+
+
+def test_pg_search_normalization_matches_unaccent_and_punctuation(api):
+    """Запрос и документ нормализуются одной SQL-функцией.
+
+    Пунктуация и диакритика — как у FTS5 unicode61: ``state.json`` ищется
+    как фраза state→json, ``café`` эквивалентно ``cafe``, ``Straße`` —
+    ``strasse``. При этом ``й`` и ``ё`` не должны расходиться, как это было
+    бы при Python NFKD только на одной стороне.
+    """
+    import pg_store
+
+    text = ("zzpgparity state.json NUT_DEPTH owner/date/link café co-op "
+            "v1.2.3 2026-12-25 ёлка Ёлка крайний жёсткий Straße Søren "
+            "Łódź e-mail steps.append")
+    r = api.post("/remember", json={
+        "text": text, "topic": "test/parity", "kind": "fact",
+        "embed": False, "ttl_days": 0})
+    assert r.status_code == 200, r.text
+    fid = r.json()["id"]
+
+    con = contextd._conn()
+    try:
+        row = con.execute(
+            "SELECT document::text AS d, doc_len FROM fact_search "
+            "WHERE fact_id=?", (fid,)).fetchone()
+        assert row is not None
+        doc, doc_len = row["d"], row["doc_len"]
+        for lex in ("'state'", "'json'", "'nut'", "'depth'", "'owner'",
+                    "'date'", "'link'", "'cafe'", "'co'", "'op'",
+                    "'strasse'", "'soren'", "'lodz'", "'елка'",
+                    "'крайний'", "'жесткий'", "'steps'", "'append'"):
+            assert lex in doc, (lex, doc)
+        assert "'state.json'" not in doc and "'nut_depth'" not in doc
+        assert "'strasse'" in doc and "'straße'" not in doc
+        norm = con.execute(
+            "SELECT contextd_search_normalize(?) AS n",
+            (text + " test/parity",)).fetchone()["n"]
+        assert doc_len == len(norm.split()) and doc_len > 0
+        # Query-side токенизация обязана совпадать с SQL-нормализацией.
+        assert pg_store.pg_query_tokens(con, "жёсткий Straße") == [
+            "жесткий", "strasse"]
+        assert pg_store.pg_query_tokens(con, "state.json") == [
+            "state", "json"]
+        contextd._PG_AVGDL_CACHE.clear()
+        assert contextd._pg_avgdl(con) == pytest.approx(float(doc_len))
+        contextd._PG_BM25_INFO.clear()
+        parts, idf = contextd._pg_bm25_form_info(con, "state.json", 1, prefix=True)
+        assert parts == ["state", "json"] and idf >= 0
+    finally:
+        con.close()
+
+    for q in ("state.json", "NUT_DEPTH", "owner/date/link", "café", "cafe",
+              "co-op", "v1.2.3", "2026-12-25", "ёлка", "елка", "крайний",
+              "жёсткий", "Straße", "strasse", "Søren", "soren", "Łódź",
+              "lodz", "e-mail", "steps.append"):
+        assert fid in _parity_recall(api, q), q
+
+    # UPDATE facts должен пересчитать и document, и doc_len тем же триггером.
+    con = contextd._conn()
+    try:
+        con.execute("UPDATE facts SET text=? WHERE id=?",
+                    ("zzpgparity updated fresh-token", fid))
+        con.commit()
+        row = con.execute(
+            "SELECT document::text AS d, doc_len FROM fact_search "
+            "WHERE fact_id=?", (fid,)).fetchone()
+        assert "'fresh'" in row["d"] and "'state'" not in row["d"]
+        norm = con.execute(
+            "SELECT contextd_search_normalize(?) AS n",
+            ("zzpgparity updated fresh-token test/parity",)).fetchone()["n"]
+        assert row["doc_len"] == len(norm.split())
+        contextd._PG_AVGDL_CACHE.clear()
+        assert contextd._pg_avgdl(con) == pytest.approx(float(row["doc_len"]))
+        contextd._PG_BM25_INFO.clear()
+        assert fid not in _parity_recall(api, "state.json")
+        assert fid in _parity_recall(api, "fresh-token")
+    finally:
+        con.close()

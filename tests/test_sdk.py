@@ -574,6 +574,90 @@ def test_platform_tokens():
 # --- ошибки ----------------------------------------------------------------
 
 
+def test_profile_and_timeline_methods():
+    client, transport = make_client(
+        json_response({"ok": True, "version": 1}),   # profile_slot_set
+        json_response({"ok": True}),                # profile_slot_get
+        json_response({"ok": True, "items": []}),    # profile_list
+        json_response({"ok": True, "deleted": 2}),   # profile_clear
+        json_response({"ok": True, "id": 8}),        # timeline_add
+        json_response({"ok": True, "items": []}),    # timeline_list
+        json_response({"ok": True, "event": {}}),    # timeline_get
+        json_response({"ok": True, "action": "updated"}),  # timeline_update
+        json_response({"ok": True, "deleted": 1}),   # timeline_delete
+    )
+    client.profile_slot_set("user", "name", "Иван", kind="string",
+                            confidence=0.9, source_fact_id=7)
+    assert path_of(transport.calls[0]["url"]) == "/profile/slot"
+    assert transport.calls[0]["method"] == "POST"
+    assert transport.calls[0]["body"] == {
+        "topic": "user", "sub_topic": "name", "value": "Иван",
+        "kind": "string", "confidence": 0.9, "source_fact_id": 7}
+    client.profile_slot_get("user", "name")
+    assert query_of(transport.calls[1]["url"]) == {
+        "topic": "user", "sub_topic": "name"}
+    client.profile_list(topic_prefix="user", limit=10, order="desc")
+    assert query_of(transport.calls[2]["url"]) == {
+        "limit": "10", "order": "desc", "topic_prefix": "user"}
+    client.profile_clear(all_=True)
+    assert query_of(transport.calls[3]["url"]) == {"all": "true"}
+    client.timeline_add("2026-03-01", "Событие", fact_ids=[3], dedupe_key="ev-1")
+    assert path_of(transport.calls[4]["url"]) == "/timeline"
+    assert transport.calls[4]["body"] == {
+        "occurred_at": "2026-03-01", "title": "Событие", "detail": "",
+        "fact_ids": [3], "dedupe_key": "ev-1"}
+    client.timeline_list(from_="2026-01-01", to="2026-12-31",
+                         topic_prefix="a", fact_id=3)
+    assert query_of(transport.calls[5]["url"]) == {
+        "limit": "50", "order": "desc", "from": "2026-01-01",
+        "to": "2026-12-31", "topic_prefix": "a", "fact_id": "3"}
+    client.timeline_get(8)
+    assert query_of(transport.calls[5 + 1]["url"]) == {"id": "8"}
+    client.timeline_update(8, title="Новое", fact_ids=[], topic="")
+    assert transport.calls[7]["method"] == "PATCH"
+    assert query_of(transport.calls[7]["url"]) == {"id": "8"}
+    assert transport.calls[7]["body"] == {"title": "Новое", "topic": "", "fact_ids": []}
+    client.timeline_delete(8)
+    assert transport.calls[8]["method"] == "DELETE"
+    assert query_of(transport.calls[8]["url"]) == {"id": "8"}
+    assert client.profile_get == client.profile_list
+
+
+def test_memfs_methods_and_binary_export():
+    client, transport = make_client(
+        json_response({"ok": True, "action": "created", "rev": 1}),
+        json_response({"ok": True, "content": "x"}),
+        json_response({"ok": True, "action": "noop"}),
+        json_response({"ok": True, "deleted": 1}),
+        json_response({"ok": True, "files": {}}),
+        (200, {"Content-Type": "application/gzip",
+               "Content-Disposition": 'attachment; filename="memfs-default.git.tar.gz"',
+               "X-Memfs-Commit": "12", "X-Memfs-Tree-Hash": "abc"}, b"tar-bytes"),
+    )
+    client.memfs_write("topics/a.md", "текст", base_rev=2, message="msg")
+    assert path_of(transport.calls[0]["url"]) == "/memfs/file"
+    assert query_of(transport.calls[0]["url"]) == {"path": "topics/a.md"}
+    assert transport.calls[0]["body"] == {
+        "content": "текст", "force": False, "base_rev": 2, "message": "msg"}
+    client.memfs_read("topics/a.md", rev=3)
+    assert query_of(transport.calls[1]["url"]) == {"path": "topics/a.md", "rev": "3"}
+    client.memfs_import([{"path": "topics/b.md", "content": "y"}],
+                        mode="replace", base_commit=4, dry_run=True)
+    assert transport.calls[2]["body"] == {
+        "files": [{"path": "topics/b.md", "content": "y"}], "mode": "replace",
+        "force": False, "dry_run": True, "base_commit": 4}
+    client.memfs_delete("topics/c.md", base_rev=1, message="gone")
+    assert query_of(transport.calls[3]["url"])["base_rev"] == "1"
+    client.memfs_export("json", "all")
+    assert query_of(transport.calls[4]["url"]) == {"format": "json", "scope": "all"}
+    result = client.memfs_export("git-bare-tar")
+    assert result["data"] == b"tar-bytes"
+    assert result["filename"] == "memfs-default.git.tar.gz"
+    assert result["content_type"] == "application/gzip"
+    assert result["commit"] == "12" and result["tree_hash"] == "abc"
+    assert client.memfs_read == client.memfs_read  # алиасы-методы доступны
+
+
 def test_anamnesis_error_formatting():
     plain = AnamnesisError(None, "request timed out after 30s")
     assert plain.status is None

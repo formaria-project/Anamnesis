@@ -8,6 +8,7 @@ with FTS5 + sqlite-vec remains the self-contained fallback mode.
 from __future__ import annotations
 
 import asyncio
+import base64
 import difflib
 import hashlib
 import json
@@ -28,6 +29,7 @@ from typing import NamedTuple
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from llm_consolidator import (
@@ -44,6 +46,7 @@ from code_understanding import (
     is_secret_path,
     parse_file,
 )
+import memfs as memfs_fmt
 
 DB_PATH = os.environ.get("CONTEXTD_DB", "/srv/contextd/context.db")
 BASE_DB_DIR = os.path.dirname(os.path.abspath(DB_PATH))
@@ -56,7 +59,8 @@ if BACKEND not in ("sqlite", "postgres"):
 if BACKEND == "postgres":
     import psycopg
     from pg_store import (PgConnection, init_pg, rebuild_pg_search,  # noqa: F401
-                          pg_vec_literal, pg_tsquery, PG_TEXT_CONFIG)
+                          pg_vec_literal, pg_tsquery, pg_query_tokens,
+                          PG_TEXT_CONFIG)
     DB_ERRORS = (sqlite3.Error, psycopg.Error)
 else:
     DB_ERRORS = sqlite3.Error
@@ -435,11 +439,252 @@ CREATE INDEX IF NOT EXISTS ix_code_edge_src
   ON code_edge(repo_id, src_symbol_id, kind);
 CREATE INDEX IF NOT EXISTS ix_code_edge_file
   ON code_edge(repo_id, src_file_id);
+-- Профиль: один текущий слот на (topic, sub_topic). Это отдельное от facts
+-- пространство имён: слоты не попадают в FTS/векторы/recall и не протухают.
+CREATE TABLE IF NOT EXISTS profile_slot(
+  topic TEXT NOT NULL,
+  sub_topic TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'fact',
+  value TEXT NOT NULL,
+  confidence REAL NOT NULL DEFAULT 1.0,
+  source TEXT NOT NULL DEFAULT 'manual',
+  source_fact_id INTEGER,
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(topic, sub_topic)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ix_profile_slot_updated
+  ON profile_slot(updated_at DESC, topic, sub_topic);
+CREATE INDEX IF NOT EXISTS ix_profile_slot_kind
+  ON profile_slot(kind, topic, sub_topic);
+CREATE INDEX IF NOT EXISTS ix_profile_slot_source_fact
+  ON profile_slot(source_fact_id) WHERE source_fact_id IS NOT NULL;
+-- Таймлайн: occurred_at — когда произошло, created_at — когда записали.
+-- occurred_end — эксклюзивный конец интервала события (для overlap-запросов).
+CREATE TABLE IF NOT EXISTS timeline_event(
+  id INTEGER PRIMARY KEY,
+  occurred_at TEXT NOT NULL,
+  occurred_end TEXT NOT NULL,
+  granularity TEXT NOT NULL,
+  title TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'manual',
+  topic TEXT NOT NULL DEFAULT '',
+  dedupe_key TEXT NOT NULL DEFAULT '',
+  search_text TEXT NOT NULL DEFAULT '',
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_timeline_dedupe
+  ON timeline_event(dedupe_key) WHERE dedupe_key <> '';
+CREATE INDEX IF NOT EXISTS ix_timeline_time
+  ON timeline_event(occurred_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS ix_timeline_end
+  ON timeline_event(occurred_end);
+CREATE INDEX IF NOT EXISTS ix_timeline_source
+  ON timeline_event(source, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS ix_timeline_topic
+  ON timeline_event(topic, occurred_at DESC) WHERE topic <> '';
+CREATE TABLE IF NOT EXISTS timeline_fact(
+  event_id INTEGER NOT NULL,
+  fact_id INTEGER NOT NULL,
+  PRIMARY KEY(event_id, fact_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ix_timeline_fact_fact
+  ON timeline_fact(fact_id);
+-- MemFS: канонический markdown в memfs_doc, история — memfs_revision и
+-- линейные коммиты memfs_commit. facts с source='memfs' — производный индекс.
+CREATE TABLE IF NOT EXISTS memfs_doc(
+  id INTEGER PRIMARY KEY,
+  path TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL DEFAULT 'topic',
+  title TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  content_hash TEXT NOT NULL DEFAULT '',
+  rev INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'live',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_memfs_doc_status ON memfs_doc(status, path);
+CREATE TABLE IF NOT EXISTS memfs_commit(
+  id INTEGER PRIMARY KEY,
+  parent_id INTEGER,
+  created_at TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'api',
+  message TEXT NOT NULL DEFAULT '',
+  tree_hash TEXT NOT NULL DEFAULT '',
+  changes TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS ix_memfs_commit_parent ON memfs_commit(parent_id);
+CREATE TABLE IF NOT EXISTS memfs_revision(
+  id INTEGER PRIMARY KEY,
+  doc_id INTEGER NOT NULL,
+  path TEXT NOT NULL,
+  rev INTEGER NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  content_hash TEXT NOT NULL DEFAULT '',
+  commit_id INTEGER,
+  created_at TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'api',
+  note TEXT NOT NULL DEFAULT '',
+  UNIQUE(doc_id, rev)
+);
+CREATE INDEX IF NOT EXISTS ix_memfs_revision_path ON memfs_revision(path, rev);
+CREATE INDEX IF NOT EXISTS ix_memfs_revision_commit ON memfs_revision(commit_id);
+CREATE TABLE IF NOT EXISTS memfs_block(
+  doc_id INTEGER NOT NULL,
+  block_id TEXT NOT NULL,
+  fact_id INTEGER NOT NULL DEFAULT 0,
+  position INTEGER NOT NULL DEFAULT 0,
+  retired_at TEXT,
+  PRIMARY KEY(doc_id, block_id)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_memfs_block_fact
+  ON memfs_block(fact_id) WHERE fact_id > 0;
+CREATE INDEX IF NOT EXISTS ix_memfs_block_doc ON memfs_block(doc_id, position);
+CREATE INDEX IF NOT EXISTS ix_memfs_block_fact ON memfs_block(fact_id);
 """
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# --- профиль и таймлайн: время, курсоры, представление -------------------------
+
+_GRAN_ORDER = {"year": 0, "month": 1, "day": 2, "hour": 3, "minute": 4, "second": 5}
+_OCCURRED_RE = re.compile(
+    r"^(\d{4})(?:-(\d{2})(?:-(\d{2})"
+    r"(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?)?)?"
+    r"(Z|[+-]\d{2}:?\d{2})?$"
+)
+
+
+def _parse_occurred(value: str, granularity: str | None = None) -> tuple[str, str, str]:
+    """Разобрать дату события в канонический UTC-интервал [start, end).
+
+    Точность входа задаёт гранулярность по умолчанию (YYYY → year, …).
+    Явная гранулярность может быть только грубее или равна точности входа и
+    округляет вниз в часовом поясе, указанном во входе (наивное время — UTC).
+    Возвращает (occurred_at, occurred_end, granularity).
+    """
+    raw = str(value or "").strip()
+    m = _OCCURRED_RE.match(raw)
+    if not m:
+        raise HTTPException(400, "invalid occurred_at")
+    year, month, day, hh, mm, ss, frac, tz = m.groups()
+    if month is None:
+        precision = "year"
+    elif day is None:
+        precision = "month"
+    elif hh is None:
+        precision = "day"
+    elif ss is None:
+        precision = "minute"
+    else:
+        precision = "second"
+    if granularity is None or granularity == "":
+        gran = precision
+    else:
+        gran = str(granularity)
+        if gran not in _GRAN_ORDER:
+            raise HTTPException(400, "invalid granularity")
+        if _GRAN_ORDER[gran] > _GRAN_ORDER[precision]:
+            raise HTTPException(400, "granularity is finer than occurred_at")
+    try:
+        local = datetime(
+            int(year), int(month or 1), int(day or 1),
+            int(hh or 0), int(mm or 0), int(ss or 0), tzinfo=timezone.utc)
+    except ValueError:
+        raise HTTPException(400, "invalid occurred_at")
+    # округляем вниз в локальном поясе входа
+    if gran == "year":
+        local = local.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    elif gran == "month":
+        local = local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    elif gran == "day":
+        local = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    elif gran == "hour":
+        local = local.replace(minute=0, second=0, microsecond=0)
+    elif gran == "minute":
+        local = local.replace(second=0, microsecond=0)
+    else:
+        local = local.replace(microsecond=0)
+    if gran == "year":
+        end_local = local.replace(year=local.year + 1)
+    elif gran == "month":
+        end_local = (local.replace(day=28) + timedelta(days=4)).replace(day=1)
+    elif gran == "day":
+        end_local = local + timedelta(days=1)
+    elif gran == "hour":
+        end_local = local + timedelta(hours=1)
+    elif gran == "minute":
+        end_local = local + timedelta(minutes=1)
+    else:
+        end_local = local + timedelta(seconds=1)
+    offset = timedelta(0)
+    if tz and tz != "Z":
+        sign = 1 if tz[0] == "+" else -1
+        digits = tz[1:].replace(":", "")
+        oh, om = int(digits[:2]), int(digits[2:])
+        if oh > 23 or om > 59:
+            raise HTTPException(400, "invalid timezone offset")
+        offset = timedelta(hours=oh, minutes=om) * sign
+    start_utc = (local - offset).astimezone(timezone.utc)
+    end_utc = (end_local - offset).astimezone(timezone.utc)
+    return (start_utc.isoformat(timespec="seconds"),
+            end_utc.isoformat(timespec="seconds"), gran)
+
+
+def _encode_cursor(obj: dict) -> str:
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(value: str) -> dict:
+    try:
+        raw = str(value).encode("ascii")
+        raw += b"=" * (-len(raw) % 4)
+        obj = json.loads(base64.urlsafe_b64decode(raw).decode("utf-8"))
+        if not isinstance(obj, dict) or obj.get("v") != 1:
+            raise ValueError
+        return obj
+    except Exception:
+        raise HTTPException(400, "invalid cursor")
+
+
+def _like_escape(text: str) -> str:
+    return str(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _slot_out(row) -> dict:
+    return {k: row[k] for k in (
+        "topic", "sub_topic", "kind", "value", "confidence", "source",
+        "source_fact_id", "version", "created_at", "updated_at")}
+
+
+def _event_out(row, fact_ids: list[int]) -> dict:
+    out = {k: row[k] for k in (
+        "id", "occurred_at", "occurred_end", "granularity", "title", "detail",
+        "source", "topic", "dedupe_key", "version", "created_at", "updated_at")}
+    out["fact_ids"] = sorted(int(x) for x in fact_ids)
+    return out
+
+
+def _cleanup_profile_timeline(con) -> None:
+    """Убрать ссылки на несуществующие события/факты; сами слоты и события целы."""
+    try:
+        con.execute(
+            "DELETE FROM timeline_fact WHERE event_id NOT IN (SELECT id FROM timeline_event) "
+            "OR fact_id NOT IN (SELECT id FROM facts)")
+        con.execute(
+            "UPDATE profile_slot SET source_fact_id=NULL WHERE source_fact_id IS NOT NULL "
+            "AND source_fact_id NOT IN (SELECT id FROM facts)")
+    except DB_ERRORS:
+        pass
 
 
 def _meta_get(con: sqlite3.Connection, key: str) -> str:
@@ -585,6 +830,7 @@ def _ensure_tenant_store(slug: str) -> None:
             try:
                 init_pg(con, EMBED_DIM, with_indexes=True,
                         schema=_tenant_schema(slug))
+                _cleanup_profile_timeline(con)
                 _ensure_store_embed_meta(con)
                 con.commit()
             finally:
@@ -911,15 +1157,19 @@ PG_RANK_DF = int(os.environ.get("CONTEXTD_PG_RANK_DF", "2000"))
 # позициям tsvector; проверено на gold-200, отключается CONTEXTD_PG_BM25_RERANK=0.
 PG_BM25_RERANK = os.environ.get("CONTEXTD_PG_BM25_RERANK", "1") not in ("0", "false", "no", "")
 PG_BM25_CANDIDATES = int(os.environ.get("CONTEXTD_PG_BM25_CANDIDATES", "200"))
-PG_BM25_AVGDL = float(os.environ.get("CONTEXTD_PG_BM25_AVGDL", "93.29330631964467"))
+# 0 = брать среднюю длину из fact_search.doc_len (с кешем); положительное
+# число — ручной override для фиксированного снимка/эксперимента.
+PG_BM25_AVGDL = float(os.environ.get("CONTEXTD_PG_BM25_AVGDL", "0"))
 PG_BM25_K1 = float(os.environ.get("CONTEXTD_PG_BM25_K1", "1.2"))
 PG_BM25_B = float(os.environ.get("CONTEXTD_PG_BM25_B", "0.75"))
 # Доля старого IDF-скора в нормализованной смеси с BM25 (0 — чистый BM25).
-# Смесь включается только в лексическом режиме (vec_w=0): на gold-200 она
-# улучшает pure FTS и FTS+rare/entity, но в полном гибриде с вектором
-# снижает hits@5; там остаётся чистый BM25.
+# В лексическом режиме (vec_w=0) это PG_BM25_BLEND; в гибриде с вектором
+# смесь задаёт PG_BM25_HYBRID_BLEND (после SQL-нормализации она уже не
+# ухудшает гибрид, а немного поднимает hits@5 относительно чистого BM25).
 PG_BM25_BLEND = float(os.environ.get("CONTEXTD_PG_BM25_BLEND", "0.1"))
+PG_BM25_HYBRID_BLEND = float(os.environ.get("CONTEXTD_PG_BM25_HYBRID_BLEND", "0.5"))
 _PG_BM25_INFO: dict[tuple[str, str, bool], tuple[float, list[str], float]] = {}
+_PG_AVGDL_CACHE: dict[str, tuple[float, float]] = {}
 RECENCY_DAYS = float(os.environ.get("CONTEXTD_RECENCY_DAYS", "14"))
 CHAT_W = float(os.environ.get("CONTEXTD_CHAT_W", "1.0"))
 # Лимит обрезки для чанков истории чата. Замер 09.12.2026 на 50 реальных
@@ -1559,6 +1809,7 @@ def _backfill_versions(con: sqlite3.Connection) -> None:
         _conflicts_backfill(con)
     except DB_ERRORS:
         pass
+    _cleanup_profile_timeline(con)
 
 
 def _seed_platform(con) -> None:
@@ -1581,6 +1832,7 @@ def init_db() -> None:
                 _conflicts_backfill(con)
             except DB_ERRORS:
                 pass
+            _cleanup_profile_timeline(con)
             _sync_embed_meta(con)
             _seed_platform(con)
             con.commit()
@@ -1672,7 +1924,7 @@ def _vocab(con: sqlite3.Connection) -> None:
 
 def _pg_term_count(con, term: str, prefix: bool = False) -> int:
     """Число документов с термом (или префиксом) в PostgreSQL FTS."""
-    tq = pg_tsquery([term], prefix=prefix)
+    tq = pg_tsquery([term], prefix=prefix, con=con)
     if not tq:
         return 0
     row = con.execute(
@@ -1909,7 +2161,7 @@ def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
                 kept_groups = groups
     kept = [form for _base, forms in kept_groups for form in forms]
     if BACKEND == "postgres":
-        return pg_tsquery(kept, prefix=FTS_PREFIX)
+        return pg_tsquery(kept, prefix=FTS_PREFIX, con=con)
     star = "*" if FTS_PREFIX else ""
     return " OR ".join(f'"{t.replace(chr(34), chr(34) * 2)}"{star}' for t in kept)
 
@@ -1963,7 +2215,7 @@ def _pg_fts_rank_plan(con, q: str, max_df: int = 2000) -> tuple[str, list]:
         idf = math.log(1.0 + (total - df + 0.5) / (df + 0.5))
         if idf <= 0:
             continue
-        tq = pg_tsquery([base], prefix=False)
+        tq = pg_tsquery([base], prefix=False, con=con)
         if not tq:
             continue
         parts.append("ts_rank_cd(fs.document, to_tsquery('simple', ?), 4) * ?")
@@ -1974,22 +2226,17 @@ def _pg_fts_rank_plan(con, q: str, max_df: int = 2000) -> tuple[str, list]:
 def _pg_bm25_form_info(con, form: str, total: int, prefix: bool = True) -> tuple[list[str], float]:
     """Лексемы pref-формы запроса и её IDF по FTS5-формуле.
 
-    Форма ``state.json`` в PostgreSQL — один lexeme, а ``NUT_DEPTH`` — фраза
-    из двух.  Поэтому не угадываем разбиение, а просим PostgreSQL разобрать
-    ту же самую pref-форму и сохраняем порядок лексем для фразового tf.
+    Документ и запрос теперь нормализованы одинаково: ``state.json`` —
+    фраза state→json, ``NUT_DEPTH`` — nut→depth.  Части и IDF считаем по
+    тому же Python-токенизатору, что и ``pg_tsquery``; IDF — число
+    документов, где фраза (или префикс последнего токена) встречается.
     """
     key = (_db_key(con), form, bool(prefix))
     now = time.monotonic()
     hit = _PG_BM25_INFO.get(key)
     if hit and now - hit[0] < _DF_TTL:
         return hit[1], hit[2]
-    expr = pg_tsquery([form], prefix=prefix)
-    row = con.execute(
-        "SELECT to_tsquery('simple', ?)::text AS q", (expr,)).fetchone()
-    qtext = str(row["q"] if row else "")
-    parts = [m.replace("''", "'").lower()
-             for m in re.findall(r"'((?:[^']|'')*)'", qtext)]
-    parts = [p for p in parts if p]
+    parts = pg_query_tokens(con, form)
     nhit = _pg_term_count(con, form, prefix=prefix) if parts else 0
     if nhit:
         idf = math.log((total - nhit + 0.5) / (nhit + 0.5))
@@ -2001,6 +2248,35 @@ def _pg_bm25_form_info(con, form: str, total: int, prefix: bool = True) -> tuple
         _PG_BM25_INFO.clear()
     _PG_BM25_INFO[key] = (now, parts, idf)
     return parts, idf
+
+
+def _pg_avgdl(con) -> float:
+    """Средняя длина документа PostgreSQL FTS (токенов) с кешем на _DF_TTL.
+
+    Берётся из fact_search.doc_len, который заполняет триггер (и пересборка).
+    На 128k фактов полный avg — около 0.1 с, поэтому результат кешируется;
+    при заметных вставках/удалениях он обновится через _DF_TTL (300 с).
+    """
+    if PG_BM25_AVGDL > 0:
+        return PG_BM25_AVGDL
+    key = _db_key(con)
+    now = time.monotonic()
+    hit = _PG_AVGDL_CACHE.get(key)
+    if hit and now - hit[0] < _DF_TTL:
+        return hit[1]
+    try:
+        row = con.execute(
+            "SELECT avg(doc_len) AS a FROM fact_search").fetchone()
+        val = float(row["a"] or 0.0) if row else 0.0
+    except DB_ERRORS:
+        val = 0.0
+    if val <= 0:
+        # Пустая/очень маленькая база: формула BM25 всё равно должна работать.
+        val = 1.0
+    if len(_PG_AVGDL_CACHE) >= _DF_CACHE_MAX:
+        _PG_AVGDL_CACHE.clear()
+    _PG_AVGDL_CACHE[key] = (now, val)
+    return val
 
 
 def _pg_bm25_rerank(con, q: str, rows: list, avgdl: float | None = None,
@@ -2044,7 +2320,7 @@ def _pg_bm25_rerank(con, q: str, rows: list, avgdl: float | None = None,
     docs: dict[int, dict[str, list[int]]] = {}
     for tr in tok_rows:
         docs.setdefault(int(tr["fact_id"]), {})[tr["lexeme"]] = list(tr["positions"] or [])
-    av = PG_BM25_AVGDL if avgdl is None else float(avgdl)
+    av = _pg_avgdl(con) if avgdl is None else float(avgdl)
     k1, b = PG_BM25_K1, PG_BM25_B
     scored: list[tuple[float, int, dict]] = []
     for old, row in enumerate(rows):
@@ -2071,8 +2347,10 @@ def _pg_bm25_rerank(con, q: str, rows: list, avgdl: float | None = None,
                     ok = True
                     for j, part in enumerate(parts):
                         at = posmap.get(st + j)
+                        # FTS5: в фразе "a b"* префикс только у последнего токена.
+                        want_prefix = prefix_forms and j == n - 1
                         if not at or not any(
-                                lex.startswith(part) if prefix_forms else lex == part
+                                lex.startswith(part) if want_prefix else lex == part
                                 for lex in at):
                             ok = False
                             break
@@ -2315,6 +2593,7 @@ PUBLIC_PATHS = {"/health", "/docs", "/redoc", "/openapi.json", "/favicon.ico"}
 ADMIN_PATHS = {
     "/reindex", "/maintenance/run", "/dedupe", "/doctor",
     "/llm/consolidate", "/llm/dream", "/source/forget",
+    "/memfs/import",
 }
 READ_POST_PATHS = {"/recall_hook"}
 
@@ -2561,10 +2840,71 @@ class VerifyIn(BaseModel):
     note: str = Field("", max_length=300)
 
 
+class ProfileSlotIn(BaseModel):
+    topic: str = Field(max_length=200)
+    sub_topic: str = Field(max_length=200)
+    value: str = Field(max_length=4000)
+    kind: str | None = Field(default=None, max_length=32)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    source: str | None = Field(default=None, max_length=64)
+    source_fact_id: int | None = Field(default=None, ge=1)
+
+
+class TimelineEventIn(BaseModel):
+    occurred_at: str = Field(max_length=40)
+    granularity: str | None = None
+    title: str = Field(max_length=300)
+    detail: str = Field(default="", max_length=4000)
+    source: str | None = Field(default=None, max_length=64)
+    topic: str | None = Field(default=None, max_length=200)
+    fact_ids: list[int] | None = None
+    dedupe_key: str | None = Field(default=None, max_length=200)
+
+
+class TimelineEventPatch(BaseModel):
+    occurred_at: str | None = Field(default=None, max_length=40)
+    granularity: str | None = None
+    title: str | None = Field(default=None, max_length=300)
+    detail: str | None = Field(default=None, max_length=4000)
+    source: str | None = Field(default=None, max_length=64)
+    topic: str | None = Field(default=None, max_length=200)
+    fact_ids: list[int] | None = None
+    dedupe_key: str | None = Field(default=None, max_length=200)
+
+
+class MemfsPutIn(BaseModel):
+    content: str
+    base_rev: int | None = Field(default=None, ge=0)
+    force: bool = False
+    message: str | None = Field(default=None, max_length=500)
+
+
+class MemfsRollbackIn(BaseModel):
+    to_rev: int = Field(ge=1)
+    base_rev: int | None = Field(default=None, ge=0)
+    force: bool = False
+    message: str | None = Field(default=None, max_length=500)
+
+
+class MemfsFileIn(BaseModel):
+    path: str = Field(max_length=240)
+    content: str
+
+
+class MemfsImportIn(BaseModel):
+    files: list[MemfsFileIn] = Field(default_factory=list)
+    mode: str = "merge"
+    base_commit: int | None = Field(default=None, ge=0)
+    force: bool = False
+    dry_run: bool = False
+    message: str | None = Field(default=None, max_length=500)
+
+
 def _expire_overdue(con: sqlite3.Connection, now_iso: str, limit: int = 2000) -> int:
     """Погасить записи, у которых срок жизни истёк (не удаляя их из базы)."""
     rows = con.execute(
         "SELECT id FROM facts WHERE invalid_at IS NULL AND pinned=0 "
+        "AND source<>'memfs' "
         "AND coalesce(expires_at,'')<>'' AND expires_at<=? LIMIT ?",
         (now_iso, int(limit))).fetchall()
     ids = [int(r["id"]) for r in rows]
@@ -2579,9 +2919,11 @@ def _merge_duplicate_pair(con: sqlite3.Connection, keep_id: int, drop_id: int,
                           now_iso: str) -> None:
     """Слить пару дублей: оставить одну живую запись, вторую погасить."""
     rows = {int(r["id"]): dict(r) for r in con.execute(
-        "SELECT id, text, tags, hits, pinned, duplicate_count FROM facts "
+        "SELECT id, text, tags, hits, pinned, duplicate_count, source FROM facts "
         "WHERE id IN (?,?)", (int(keep_id), int(drop_id)))}
     if len(rows) != 2:
+        return
+    if any((r.get("source") or "") == "memfs" for r in rows.values()):
         return
     keep, drop = rows[int(keep_id)], rows[int(drop_id)]
     text = keep["text"] if len(keep["text"] or "") >= len(drop["text"] or "") \
@@ -2612,7 +2954,8 @@ def _maintenance_run(dry_run: bool = False) -> dict:
         marks = ",".join("?" * len(CONSOLIDATE_KINDS))
         rows = con.execute(
             f"SELECT id, text, topic, kind FROM facts WHERE invalid_at IS NULL "
-            f"AND pinned=0 AND kind IN ({marks}) ORDER BY id DESC LIMIT ?",
+            f"AND source<>'memfs' AND pinned=0 AND kind IN ({marks}) "
+            f"ORDER BY id DESC LIMIT ?",
             (*sorted(CONSOLIDATE_KINDS), CONTEXTD_MAINT_PAIRS)).fetchall()
         for row in rows:
             fid = int(row["id"])
@@ -2826,7 +3169,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             # пути ещё нет (заливка до провенанса — дозаполняем).
             hit = con.execute(
                 "SELECT h.fact_id, x.source_path FROM fact_hash h "
-                "JOIN facts x ON x.id=h.fact_id WHERE h.sha=? AND (x.source_path='' OR x.source_path=?)",
+                "JOIN facts x ON x.id=h.fact_id WHERE h.sha=? AND x.source<>'memfs' "
+                "AND (x.source_path='' OR x.source_path=?)",
                 (sha, src),
             ).fetchone()
             if hit:
@@ -2857,7 +3201,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             # запись без пути (дозаполним); иначе это другой источник, новый факт.
             cands = con.execute(
                 "SELECT k.fact_id, x.source_path FROM fact_keys k "
-                "JOIN facts x ON x.id=k.fact_id WHERE k.nkey=? ORDER BY x.id", (nk,)
+                "JOIN facts x ON x.id=k.fact_id WHERE k.nkey=? AND x.source<>'memfs' "
+                "ORDER BY x.id", (nk,)
             ).fetchall()
             hit = None
             if cands:
@@ -3109,12 +3454,12 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str,
         return None
     try:
         if BACKEND == "postgres":
-            tq = pg_tsquery(sorted(stems)[:12], prefix=True)
+            tq = pg_tsquery(sorted(stems)[:12], prefix=True, con=con)
             rows = con.execute(
                 "SELECT f.id, f.text, f.tags, f.topic FROM fact_search fs "
                 "JOIN facts f ON f.id = fs.fact_id "
                 "WHERE fs.document @@ to_tsquery('simple', ?) AND f.kind = ? "
-                "AND f.text <> ? AND f.invalid_at IS NULL "
+                "AND f.text <> ? AND f.invalid_at IS NULL AND f.source<>'memfs' "
                 "ORDER BY ts_rank_cd(fs.document, to_tsquery('simple', ?)) DESC LIMIT 8",
                 (tq, kind, text, tq),
             ).fetchall()
@@ -3124,6 +3469,7 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str,
                 "SELECT f.id, f.text, f.tags, f.topic FROM facts_fts "
                 "JOIN facts f ON f.id = facts_fts.rowid "
                 "WHERE facts_fts MATCH ? AND f.kind = ? AND f.text <> ? AND f.invalid_at IS NULL "
+                "AND f.source<>'memfs' "
                 "ORDER BY rank LIMIT 8",
                 (query, kind, text),
             ).fetchall()
@@ -3173,9 +3519,10 @@ def _vec_neighbors(con: sqlite3.Connection, vec: list[float], kind: str,
         if fid == int(exclude_id):
             continue
         fact = con.execute(
-            "SELECT id, text, topic, kind, invalid_at FROM facts WHERE id=?",
+            "SELECT id, text, topic, kind, invalid_at, source FROM facts WHERE id=?",
             (fid,)).fetchone()
-        if fact is None or fact["invalid_at"] or fact["kind"] != kind:
+        if (fact is None or fact["invalid_at"] or fact["kind"] != kind
+                or (fact["source"] or "") == "memfs"):
             continue
         # vec0 без метрики — это L2; векторы эмбеддера единичные, поэтому
         # cos = 1 - d²/2. Формула `1 - d` давала заниженную близость и глушила
@@ -3717,7 +4064,7 @@ def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
     topic = fact.get("topic") or ""
     for r in con.execute(
             f"SELECT id, topic, kind, text FROM facts WHERE invalid_at IS NULL "
-            f"AND kind IN ({marks}) AND id<>? AND topic=? "
+            f"AND source<>'memfs' AND kind IN ({marks}) AND id<>? AND topic=? "
             f"ORDER BY updated_at DESC, id DESC LIMIT ?",
             (*kinds, int(fact_id), topic, int(limit))):
         add(r, "topic")
@@ -3728,7 +4075,8 @@ def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
                 "SELECT f.id, f.topic, f.kind, f.text, count(*) shared "
                 "FROM fact_entity a JOIN fact_entity b ON b.entity=a.entity "
                 "AND b.fact_id<>a.fact_id JOIN facts f ON f.id=b.fact_id "
-                f"WHERE a.fact_id=? AND f.invalid_at IS NULL AND f.kind IN ({marks}) "
+                f"WHERE a.fact_id=? AND f.invalid_at IS NULL AND f.source<>'memfs' "
+                f"AND f.kind IN ({marks}) "
                 "GROUP BY f.id, f.topic, f.kind, f.text "
                 "ORDER BY shared DESC, f.id DESC LIMIT ?",
                 (int(fact_id), *kinds, int(limit))):
@@ -3739,7 +4087,7 @@ def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
             "SELECT f.id, f.topic, f.kind, f.text FROM fact_link l "
             "JOIN facts f ON f.id=CASE WHEN l.src_id=? THEN l.dst_id ELSE l.src_id END "
             f"WHERE (l.src_id=? OR l.dst_id=?) AND l.invalid_at IS NULL "
-            f"AND f.invalid_at IS NULL AND f.kind IN ({marks}) "
+            f"AND f.invalid_at IS NULL AND f.source<>'memfs' AND f.kind IN ({marks}) "
             f"ORDER BY l.confidence DESC, l.id DESC LIMIT ?",
             (int(fact_id), int(fact_id), int(fact_id), *kinds, int(limit))):
         add(r, "link")
@@ -3752,7 +4100,8 @@ def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
                     con, vec, fact.get("kind") or "fact",
                     limit=max(4, int(limit) // 2), exclude_id=int(fact_id)):
                 r = con.execute("SELECT id, topic, kind, text FROM facts WHERE id=? "
-                                "AND invalid_at IS NULL", (int(cand["id"]),)).fetchone()
+                                "AND invalid_at IS NULL AND source<>'memfs'",
+                                (int(cand["id"]),)).fetchone()
                 if r is not None and (r["kind"] or "") in CONSOLIDATE_KINDS:
                     add(r, "vector")
     except (DB_ERRORS, ValueError, TypeError):
@@ -3800,6 +4149,10 @@ async def _llm_consolidate_fact(fact_id: int, dry_run: bool = False) -> dict:
             return {"status": "skipped", "reason": "факт уже погашен", "applied": False}
         if (fact.get("kind") or "") not in CONSOLIDATE_KINDS:
             return {"status": "skipped", "reason": "kind не консолидируется LLM",
+                    "applied": False}
+        if (fact.get("source") or "") == "memfs":
+            return {"status": "skipped",
+                    "reason": "факт MemFS меняется только через /memfs/*",
                     "applied": False}
         candidates = _llm_candidates(con, int(fact_id), fact)
     finally:
@@ -4008,9 +4361,10 @@ def _llm_enqueue_fact(fact_id: int) -> int:
         return 0
     con = _conn()
     try:
-        row = con.execute("SELECT id, kind, invalid_at FROM facts WHERE id=?",
+        row = con.execute("SELECT id, kind, source, invalid_at FROM facts WHERE id=?",
                           (int(fact_id),)).fetchone()
-        if row is None or row["invalid_at"] or (row["kind"] or "") not in CONSOLIDATE_KINDS:
+        if (row is None or row["invalid_at"] or (row["source"] or "") == "memfs"
+                or (row["kind"] or "") not in CONSOLIDATE_KINDS):
             return 0
         if con.execute("SELECT 1 FROM llm_job WHERE kind='consolidate' AND fact_id=? LIMIT 1",
                        (int(fact_id),)).fetchone() is not None:
@@ -4047,7 +4401,8 @@ def _llm_dream_pick(con: sqlite3.Connection) -> dict | None:
     topics = []
     for r in con.execute(
             f"SELECT topic, count(*) c FROM facts WHERE invalid_at IS NULL "
-            f"AND kind IN ({marks}) GROUP BY topic HAVING count(*)>=2 ORDER BY topic",
+            f"AND source<>'memfs' AND kind IN ({marks}) "
+            f"GROUP BY topic HAVING count(*)>=2 ORDER BY topic",
             kinds):
         topics.append((str(r["topic"] or "general"), int(r["c"])))
     if not topics:
@@ -4065,14 +4420,16 @@ def _llm_dream_pick(con: sqlite3.Connection) -> dict | None:
         offset = 0
     rows = [dict(r) for r in con.execute(
         f"SELECT id, topic, kind, text FROM facts WHERE invalid_at IS NULL "
-        f"AND kind IN ({marks}) AND topic=? ORDER BY id LIMIT ? OFFSET ?",
+        f"AND source<>'memfs' AND kind IN ({marks}) AND topic=? "
+        f"ORDER BY id LIMIT ? OFFSET ?",
         (*kinds, chosen, LLM_DREAM_BATCH, offset))]
     if len(rows) < 2:
         # Хвост меньше двух фактов — начинаем тему с начала.
         offset = 0
         rows = [dict(r) for r in con.execute(
             f"SELECT id, topic, kind, text FROM facts WHERE invalid_at IS NULL "
-            f"AND kind IN ({marks}) AND topic=? ORDER BY id LIMIT ? OFFSET 0",
+            f"AND source<>'memfs' AND kind IN ({marks}) AND topic=? "
+            f"ORDER BY id LIMIT ? OFFSET 0",
             (*kinds, chosen, LLM_DREAM_BATCH))]
     if len(rows) < 2:
         return None
@@ -5217,7 +5574,10 @@ async def _recall_run(
                 try:
                     cur = _pg_bm25_rerank(
                         con, q, rows,
-                        blend=PG_BM25_BLEND if vec_w <= 0 else 0.0,
+                        # После SQL-нормализации blend полезен и в гибриде:
+                        # он подмешивает старый IDF-скор к BM25, не меняя
+                        # состав кандидатов и вес FTS-канала в RRF.
+                        blend=PG_BM25_BLEND if vec_w <= 0 else PG_BM25_HYBRID_BLEND,
                     )[:fts_pool]
                 except Exception as exc:
                     cur = rows
@@ -5278,7 +5638,7 @@ async def _recall_run(
             rare = _rare_terms(q, con, rare_df)
             if rare:
                 if BACKEND == "postgres":
-                    rmatch = pg_tsquery(rare, prefix=False)
+                    rmatch = pg_tsquery(rare, prefix=False, con=con)
                     cur = con.execute(
                         "SELECT f.*, ts_rank_cd(fs.document, to_tsquery('simple', ?)) AS score "
                         "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
@@ -5293,7 +5653,7 @@ async def _recall_run(
                         try:
                             cur = _pg_bm25_rerank(
                                 con, " ".join(rare), rows, prefix_forms=False,
-                                blend=PG_BM25_BLEND if vec_w <= 0 else 0.0,
+                                blend=PG_BM25_BLEND if vec_w <= 0 else PG_BM25_HYBRID_BLEND,
                             )
                         except Exception as exc:
                             cur = rows
@@ -5968,6 +6328,7 @@ def _purge_facts(ids: list[int]) -> int:
                 _graph_purge(con, ids)
             except Exception:
                 pass
+            _cleanup_profile_timeline(con)
             con.commit()
     finally:
         con.close()
@@ -6025,6 +6386,9 @@ async def source_version(path: str = Query(..., min_length=3, max_length=512),
     `hits`/`pinned` от старой записи с той же строки начала. Идемпотентно:
     повтор той же версии не создаёт новых записей и ничего не гасит.
     """
+    if path.startswith("memfs://"):
+        raise HTTPException(400, {"code": "memfs_owned",
+                                  "message": "memfs source is owned by markdown"})
     if body is None:
         raise HTTPException(status_code=400, detail="нужен body {items, hash}")
     path = path.strip()
@@ -6157,10 +6521,13 @@ def verify(body: VerifyIn):
     try:
         with _lock:
             for fid in body.ids:
-                row = con.execute("SELECT kind, invalid_at FROM facts WHERE id=?",
+                row = con.execute("SELECT kind, invalid_at, source FROM facts WHERE id=?",
                                   (int(fid),)).fetchone()
                 if not row:
                     continue
+                if (row["source"] or "") == "memfs":
+                    raise HTTPException(409, {"code": "memfs_owned",
+                                              "message": "memfs fact is owned by markdown"})
                 if action == "confirm":
                     con.execute(
                         "UPDATE facts SET verified_at=?, "
@@ -6393,6 +6760,1398 @@ def rollback(path: str = Query(..., min_length=3, max_length=512),
             "hash": target["hash"], "as_of": as_of or "",
             "note": "восстановлено в памяти; файл на диске не менялся, индексатор "
                     "не перезапишет откат, пока содержимое файла не изменится"}
+
+
+# --- MemFS: канонический markdown, факты-индекс, история и экспорт ------------
+
+def _mf_err(status: int, code: str, message: str, **extra) -> HTTPException:
+    return HTTPException(status, {"code": code, "message": message, **extra})
+
+
+def _mf_path(path: str, editable: bool = False) -> str:
+    try:
+        return (memfs_fmt.validate_editable_path(path) if editable
+                else memfs_fmt.validate_path(path))
+    except memfs_fmt.MemfsFormatError as exc:
+        raise _mf_err(400, "invalid_path", str(exc))
+
+
+def _mf_parse(content: str, path: str) -> tuple[dict, list[dict], str, str]:
+    """Разобрать, назначить id новым блокам и вернуть канонический markdown."""
+    kind = memfs_fmt.kind_for_path(path)
+    try:
+        fm, blocks = memfs_fmt.parse_markdown(content, default_kind=kind)
+    except memfs_fmt.MemfsFormatError as exc:
+        raise _mf_err(400, "invalid_markdown", str(exc))
+    if fm.get("kind") != kind:
+        raise _mf_err(400, "invalid_markdown",
+                      f"frontmatter kind must be {kind!r} for {path}")
+    seen: set[str] = set()
+    for b in blocks:
+        bid = b.get("id")
+        if bid is None:
+            bid = "b" + secrets.token_hex(4)
+            while bid in seen:
+                bid = "b" + secrets.token_hex(4)
+            b["id"] = bid
+        elif bid in seen:
+            raise _mf_err(400, "invalid_markdown", f"duplicate block id {bid}")
+        seen.add(bid)
+    try:
+        canonical = memfs_fmt.render_markdown(fm, blocks)
+    except memfs_fmt.MemfsFormatError as exc:
+        raise _mf_err(400, "invalid_markdown", str(exc))
+    return fm, blocks, canonical, memfs_fmt.content_hash(canonical)
+
+
+def _mf_commit(con) -> dict | None:
+    row = con.execute(
+        "SELECT * FROM memfs_commit ORDER BY id DESC LIMIT 1").fetchone()
+    return dict(row) if row else None
+
+
+def _mf_live_docs(con) -> dict[str, str]:
+    return {r["path"]: r["content"] for r in con.execute(
+        "SELECT path, content FROM memfs_doc WHERE status='live' ORDER BY path").fetchall()}
+
+
+def _mf_service_files(con, docs: dict[str, str] | None = None) -> dict[str, str]:
+    """README/index/timeline/.anamnesis — детерминированные служебные файлы."""
+    docs = _mf_live_docs(con) if docs is None else docs
+    tree_hash = memfs_fmt.tree_hash_for(docs)
+    lines = ["# Anamnesis MemFS", "", f"Формат: `{memfs_fmt.SCHEMA}`.", "",
+             f"Документов: {len(docs)}. Tree hash: `{tree_hash}`.", ""]
+    files: dict[str, str] = {}
+    files["README.md"] = "\n".join(lines)
+    idx = ["# Index", "", "Канонические документы памяти Anamnesis.", ""]
+    items = []
+    for path in sorted(docs):
+        items.append({"path": path, "kind": memfs_fmt.kind_for_path(path),
+                      "size_bytes": len(docs[path].encode("utf-8")),
+                      "sha256": memfs_fmt.content_hash(docs[path])})
+        idx.append(f"- `{path}` — {items[-1]['kind']} ({items[-1]['size_bytes']} байт)")
+    files["index.md"] = "\n".join(idx) + "\n"
+    fmt_info = {"schema": memfs_fmt.SCHEMA,
+                "limits": {"max_file_bytes": memfs_fmt.MAX_FILE_BYTES,
+                           "max_blocks": memfs_fmt.MAX_BLOCKS,
+                           "max_block_chars": memfs_fmt.MAX_BLOCK_CHARS,
+                           "max_frontmatter_bytes": memfs_fmt.MAX_FRONTMATTER_BYTES}}
+    files[".anamnesis/format.json"] = json.dumps(
+        fmt_info, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    manifest = {"schema": memfs_fmt.SCHEMA, "tree_hash": tree_hash,
+                "documents": items}
+    files[".anamnesis/manifest.json"] = json.dumps(
+        manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    files[".anamnesis/index.json"] = json.dumps(
+        {"schema": memfs_fmt.SCHEMA, "index": items}, ensure_ascii=False,
+        indent=2, sort_keys=True) + "\n"
+    tl = ["# Timeline", ""]
+    try:
+        for ev in con.execute(
+                "SELECT * FROM timeline_event ORDER BY occurred_at DESC, id DESC LIMIT 500").fetchall():
+            when = ev["occurred_at"][:10]
+            tl.append(f"- {when} — {ev['title']}")
+    except DB_ERRORS:
+        pass
+    files["timeline.md"] = "\n".join(tl) + "\n"
+    return files
+
+
+def _mf_readonly_files(con, docs: dict[str, str] | None = None) -> dict[str, str]:
+    """Проекции read-only: служебные файлы, inbox, sources, streams."""
+    docs = _mf_live_docs(con) if docs is None else docs
+    files = _mf_service_files(con, docs)
+    try:
+        rows = con.execute(
+            "SELECT id, topic, text, kind, source_path, created_at FROM facts "
+            "WHERE source<>'memfs' AND invalid_at IS NULL ORDER BY topic, id").fetchall()
+    except DB_ERRORS:
+        rows = []
+    inbox: dict[str, list[str]] = {}
+    sources: dict[str, list[str]] = {}
+    streams: dict[str, list[str]] = {}
+    for r in rows:
+        topic = (r["topic"] or "general").strip() or "general"
+        inbox.setdefault(topic, []).append(f"- [{r['id']}] {r['text']}")
+        sp = r["source_path"] or ""
+        if sp and not sp.startswith("memfs://"):
+            sources.setdefault(sp, []).append(f"- [{r['id']}] {r['text']}")
+        streams.setdefault(f"{r['kind'] or 'fact'}/{str(r['created_at'] or '')[:7] or 'unknown'}",
+                           []).append(f"- [{r['id']}] {r['text']}")
+    for topic, lines in inbox.items():
+        try:
+            path = "inbox/" + memfs_fmt.encode_topic(topic) + ".md"
+            files[path] = f"# Inbox: {topic}\n\n" + "\n".join(lines) + "\n"
+        except memfs_fmt.MemfsFormatError:
+            continue
+    for sp, lines in sources.items():
+        h = hashlib.sha1(sp.encode("utf-8")).hexdigest()[:16]
+        files[f"sources/{h}.md"] = f"# Source: {sp}\n\n" + "\n".join(lines) + "\n"
+    for key, lines in streams.items():
+        kind, month = key.split("/", 1)
+        try:
+            path = f"streams/{memfs_fmt.encode_segment(kind)}/{memfs_fmt.encode_segment(month)}.md"
+            files[path] = f"# Stream: {kind} / {month}\n\n" + "\n".join(lines) + "\n"
+        except memfs_fmt.MemfsFormatError:
+            continue
+    return files
+
+
+def _mf_reconcile(con, doc_id: int, path: str, blocks: list[dict], now: str) -> list[tuple[int, str]]:
+    """Привести facts/source='memfs' к блокам документа (в текущей транзакции)."""
+    topic = memfs_fmt.topic_for_doc(path)
+    existing = {r["block_id"]: dict(r) for r in con.execute(
+        "SELECT * FROM memfs_block WHERE doc_id=?", (doc_id,)).fetchall()}
+    keep: set[str] = set()
+    touched: list[tuple[int, str]] = []
+    for pos, b in enumerate(blocks):
+        bid = str(b["id"])
+        keep.add(bid)
+        old = existing.get(bid)
+        old_fid = int(old["fact_id"]) if old and old["fact_id"] else 0
+        text = b.get("text") or ""
+        kind = (b.get("kind") or "fact").strip() or "fact"
+        tags = " ".join(str(x).strip() for x in (b.get("tags") or []) if str(x).strip())
+        sf = f"memfs://{path}#{bid}"
+        fr = None
+        if old_fid:
+            r = con.execute("SELECT * FROM facts WHERE id=?", (old_fid,)).fetchone()
+            if r and (r["text"] or "") == text and (r["kind"] or "") == kind:
+                fr = r
+        if fr is None:
+            fr = con.execute(
+                "SELECT * FROM facts WHERE source_path=? AND topic=? AND kind=? AND text=? "
+                "ORDER BY id LIMIT 1", (sf, topic, kind, text)).fetchone()
+        pinned = 1 if b.get("pinned") else 0
+        raw_prio = b.get("priority")
+        if raw_prio is None or int(raw_prio or 0) == 0:
+            prio = _priority_for(kind, bool(pinned))
+        else:
+            prio = max(PRIORITY_MIN, min(PRIORITY_MAX, int(raw_prio)))
+        expires = b.get("expires_at") or None
+        review = b.get("review_after") or None
+        valid_from = b.get("valid_from") or now
+        old_hits = old_rev = 0
+        if old_fid:
+            o = con.execute("SELECT hits, revision_count FROM facts WHERE id=?",
+                            (old_fid,)).fetchone()
+            if o:
+                old_hits, old_rev = int(o["hits"] or 0), int(o["revision_count"] or 0)
+        if fr is None:
+            cur = con.execute(
+                "INSERT INTO facts(topic,kind,text,tags,source,pinned,priority,"
+                "created_at,updated_at,valid_from,expires_at,review_after,verified_at,"
+                "source_path,source_line,episode_id,source_hash,duplicate_count,revision_count) "
+                "VALUES(?,?,?,?,'memfs',?,?,?,?,?,?,?,?,?,0,'','',0,?) RETURNING id",
+                (topic, kind, text, tags, pinned, prio, now, now, valid_from,
+                 expires, review, now, sf, old_rev + 1 if old_fid else 0))
+            fid = int(cur.fetchone()["id"])
+            if old_fid:
+                con.execute("UPDATE facts SET hits=? WHERE id=?", (old_hits, fid))
+            changed = True
+        else:
+            fid = int(fr["id"])
+            changed = bool(old_fid and old_fid != fid)
+            rev = old_rev + 1 if changed else int(fr["revision_count"] or 0)
+            if changed:
+                con.execute(
+                    "UPDATE facts SET tags=?, pinned=?, priority=?, expires_at=?, "
+                    "review_after=?, valid_from=?, updated_at=?, invalid_at=NULL, "
+                    "superseded_by=NULL, source='memfs', source_hash='', "
+                    "revision_count=?, hits=? WHERE id=?",
+                    (tags, pinned, prio, expires, review, valid_from, now,
+                     rev, old_hits, fid))
+            else:
+                con.execute(
+                    "UPDATE facts SET tags=?, pinned=?, priority=?, expires_at=?, "
+                    "review_after=?, valid_from=?, updated_at=?, invalid_at=NULL, "
+                    "superseded_by=NULL, source='memfs', source_hash='' WHERE id=?",
+                    (tags, pinned, prio, expires, review, valid_from, now, fid))
+        if old_fid and old_fid != fid:
+            con.execute(
+                "UPDATE facts SET invalid_at=?, superseded_by=? "
+                "WHERE id=? AND invalid_at IS NULL", (now, fid, old_fid))
+        con.execute(
+            "INSERT INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?) "
+            "ON CONFLICT(fact_id) DO UPDATE SET nkey=excluded.nkey, kind=excluded.kind",
+            (fid, _nkey(text), kind))
+        _index_entities(con, fid, text)
+        _graph_index_fact(con, fid, text)
+        con.execute(
+            "INSERT INTO memfs_block(doc_id,block_id,fact_id,position,retired_at) "
+            "VALUES(?,?,?,?,NULL) ON CONFLICT(doc_id,block_id) DO UPDATE SET "
+            "fact_id=excluded.fact_id, position=excluded.position, retired_at=NULL",
+            (doc_id, bid, fid, pos))
+        touched.append((fid, text))
+    for bid, row in existing.items():
+        if bid not in keep and not row["retired_at"]:
+            con.execute(
+                "UPDATE memfs_block SET retired_at=? WHERE doc_id=? AND block_id=?",
+                (now, doc_id, bid))
+            if row["fact_id"]:
+                con.execute(
+                    "UPDATE facts SET invalid_at=? WHERE id=? AND invalid_at IS NULL",
+                    (now, int(row["fact_id"])))
+    return touched
+
+
+def _mf_commit_updates(con, updates: list[dict], source: str,
+                       message: str) -> tuple[int, str, list[dict], list[tuple[int, str]]]:
+    """Один commit и все ревизии/реконсиляции пачки изменений."""
+    parent = con.execute("SELECT max(id) AS m FROM memfs_commit").fetchone()["m"]
+    now = _now()
+    cur = con.execute(
+        "INSERT INTO memfs_commit(parent_id,created_at,source,message,tree_hash,changes) "
+        "VALUES(?,?,?,?,?,?) RETURNING id",
+        (parent, now, source, message or "memfs: update", "", "[]"))
+    commit_id = int(cur.fetchone()["id"])
+    changes: list[dict] = []
+    touched: list[tuple[int, str]] = []
+    for u in updates:
+        path = u["path"]
+        old = con.execute("SELECT * FROM memfs_doc WHERE path=?", (path,)).fetchone()
+        fm = u.get("fm") or {}
+        title = str(fm.get("title") or "")
+        if old is None:
+            cur = con.execute(
+                "INSERT INTO memfs_doc(path,kind,title,content,content_hash,rev,status,"
+                "created_at,updated_at) VALUES(?,?,?,?,?,1,?,?,?) RETURNING id",
+                (path, memfs_fmt.kind_for_path(path), title, u["content"], u["hash"],
+                 u["status"], now, now))
+            doc_id = int(cur.fetchone()["id"])
+            rev = 1
+            action = "created" if u["status"] == "live" else "deleted"
+        else:
+            doc_id = int(old["id"])
+            rev = int(old["rev"]) + 1
+            con.execute(
+                "UPDATE memfs_doc SET kind=?, title=?, content=?, content_hash=?, "
+                "rev=?, status=?, updated_at=? WHERE id=?",
+                (memfs_fmt.kind_for_path(path), title, u["content"], u["hash"],
+                 rev, u["status"], now, doc_id))
+            action = "updated" if u["status"] == "live" else "deleted"
+        con.execute(
+            "INSERT INTO memfs_revision(doc_id,path,rev,content,content_hash,commit_id,"
+            "created_at,source,note) VALUES(?,?,?,?,?,?,?,?,?)",
+            (doc_id, path, rev, u["content"], u["hash"], commit_id, now, source,
+             u.get("note") or ""))
+        touched += _mf_reconcile(con, doc_id, path, u.get("blocks") or [], now)
+        changes.append({"path": path, "action": action, "rev": rev,
+                        "content_hash": u["hash"],
+                        "blocks": len(u.get("blocks") or [])})
+    docs = _mf_live_docs(con)
+    tree_hash = memfs_fmt.tree_hash_for(docs)
+    con.execute(
+        "UPDATE memfs_commit SET tree_hash=?, changes=? WHERE id=?",
+        (tree_hash, json.dumps(changes, ensure_ascii=False), commit_id))
+    return commit_id, tree_hash, changes, touched
+
+
+async def _mf_embed_touched(touched: list[tuple[int, str]]) -> None:
+    if not touched or not _vec_ready or not EMBED_URL:
+        return
+    try:
+        vecs = await _embed_many([t for _fid, t in touched])
+        for (fid, _text), vec in zip(touched, vecs or []):
+            if vec is not None:
+                _store_vector(fid, vec)
+    except Exception:
+        # Эмбеддинг — best-effort после коммита: markdown уже истина и без него.
+        pass
+
+
+def _mf_history_row(row) -> dict:
+    return {"rev": int(row["rev"]), "content_hash": row["content_hash"],
+            "commit_id": row["commit_id"], "created_at": row["created_at"],
+            "source": row["source"], "note": row["note"],
+            "size_bytes": len((row["content"] or "").encode("utf-8"))}
+
+
+@app.get("/memfs/tree", dependencies=[Depends(require_token)])
+def memfs_tree(prefix: str = Query("", max_length=240),
+               include: str = Query("docs,service", max_length=80),
+               limit: int = Query(500, ge=1, le=5000),
+               offset: int = Query(0, ge=0)):
+    inc = {x.strip() for x in include.split(",") if x.strip()}
+    if "all" in inc:
+        inc = {"docs", "service", "inbox", "sources", "streams"}
+    if not inc:
+        inc = {"docs", "service"}
+    prefix = prefix.strip()
+    con = _conn()
+    try:
+        docs = _mf_live_docs(con)
+        items: list[dict] = []
+        if "docs" in inc:
+            for row in con.execute(
+                    "SELECT * FROM memfs_doc WHERE status='live' ORDER BY path").fetchall():
+                if prefix and not row["path"].startswith(prefix):
+                    continue
+                items.append({"path": row["path"], "zone": "editable",
+                              "readonly": False, "kind": row["kind"],
+                              "title": row["title"], "rev": int(row["rev"]),
+                              "size_bytes": len((row["content"] or "").encode("utf-8")),
+                              "content_hash": row["content_hash"],
+                              "updated_at": row["updated_at"]})
+        if inc & {"service", "inbox", "sources", "streams"}:
+            ro = _mf_readonly_files(con, docs)
+            for p, content in sorted(ro.items()):
+                if prefix and not p.startswith(prefix):
+                    continue
+                if p.startswith("inbox/"):
+                    zone = "inbox"
+                elif p.startswith("sources/"):
+                    zone = "sources"
+                elif p.startswith("streams/"):
+                    zone = "streams"
+                else:
+                    zone = "service"
+                if zone not in inc:
+                    continue
+                items.append({"path": p, "zone": zone, "readonly": True,
+                              "kind": "readonly", "title": "",
+                              "rev": None, "size_bytes": len(content.encode("utf-8")),
+                              "content_hash": memfs_fmt.content_hash(content),
+                              "updated_at": ""})
+        items.sort(key=lambda x: x["path"])
+        c = _mf_commit(con)
+    finally:
+        con.close()
+    total = len(items)
+    return {"ok": True, "count": len(items[offset:offset + limit]),
+            "total": total, "limit": limit, "offset": offset,
+            "commit": int(c["id"]) if c else 0,
+            "tree_hash": c["tree_hash"] if c else memfs_fmt.tree_hash_for({}),
+            "items": items[offset:offset + limit]}
+
+
+@app.get("/memfs/file", dependencies=[Depends(require_token)])
+def memfs_file(path: str = Query(..., max_length=240),
+               rev: int | None = Query(None, ge=1)):
+    path = _mf_path(path)
+    con = _conn()
+    try:
+        if memfs_fmt.is_readonly_path(path):
+            if rev is not None:
+                raise _mf_err(404, "not_found", "read-only file has no revisions")
+            ro = _mf_readonly_files(con)
+            if path not in ro:
+                raise _mf_err(404, "not_found", "file not found")
+            content = ro[path]
+            c = _mf_commit(con)
+            return {"ok": True, "path": path, "readonly": True, "rev": None,
+                    "content": content, "content_hash": memfs_fmt.content_hash(content),
+                    "commit": int(c["id"]) if c else 0}
+        path = _mf_path(path, editable=True)
+        doc = con.execute("SELECT * FROM memfs_doc WHERE path=?", (path,)).fetchone()
+        if doc is None:
+            raise _mf_err(404, "not_found", "document not found")
+        if rev is not None:
+            r = con.execute(
+                "SELECT * FROM memfs_revision WHERE doc_id=? AND rev=?",
+                (int(doc["id"]), rev)).fetchone()
+            if r is None:
+                raise _mf_err(404, "not_found", "revision not found")
+            return {"ok": True, "path": path, "readonly": False, "rev": rev,
+                    "content": r["content"], "content_hash": r["content_hash"],
+                    "commit_id": r["commit_id"], "created_at": r["created_at"],
+                    "source": r["source"], "note": r["note"],
+                    "status": "deleted" if r["content"] == "" else "live"}
+        if doc["status"] != "live":
+            raise _mf_err(404, "not_found", "document is deleted")
+        return {"ok": True, "path": path, "readonly": False,
+                "rev": int(doc["rev"]), "content": doc["content"],
+                "content_hash": doc["content_hash"], "status": doc["status"],
+                "kind": doc["kind"], "title": doc["title"],
+                "updated_at": doc["updated_at"]}
+    finally:
+        con.close()
+
+
+@app.put("/memfs/file", dependencies=[Depends(require_token)])
+async def memfs_put(path: str = Query(..., max_length=240),
+                    body: MemfsPutIn = ...):
+    path = _mf_path(path, editable=True)
+    fm, blocks, canonical, chash = _mf_parse(body.content, path)
+    with _lock:
+        con = _conn()
+        try:
+            old = con.execute("SELECT * FROM memfs_doc WHERE path=?", (path,)).fetchone()
+            if old is not None:
+                if not body.force:
+                    if body.base_rev is None:
+                        raise _mf_err(400, "base_rev_required",
+                                      "base_rev is required for an existing file")
+                    if int(body.base_rev) != int(old["rev"]):
+                        raise _mf_err(409, "rev_conflict", "revision changed",
+                                      current_rev=int(old["rev"]),
+                                      current_hash=old["content_hash"])
+                if old["status"] == "live" and old["content"] == canonical:
+                    return {"ok": True, "action": "unchanged", "path": path,
+                            "rev": int(old["rev"]), "content_hash": chash,
+                            "content": canonical, "blocks": len(blocks)}
+            elif body.base_rev not in (None, 0) and not body.force:
+                raise _mf_err(409, "rev_conflict", "file does not exist",
+                              current_rev=0, current_hash="")
+            cid, th, changes, touched = _mf_commit_updates(
+                con, [{"path": path, "fm": fm, "blocks": blocks,
+                       "content": canonical, "hash": chash, "status": "live",
+                       "note": body.message or ""}],
+                "api", body.message or f"memfs: write {path}")
+            con.commit()
+        except HTTPException:
+            con.rollback(); raise
+        except DB_ERRORS:
+            con.rollback(); raise
+        finally:
+            con.close()
+    await _mf_embed_touched(touched)
+    return {"ok": True, "action": changes[0]["action"], "path": path,
+            "rev": changes[0]["rev"], "content_hash": chash, "content": canonical,
+            "blocks": len(blocks), "commit_id": cid, "tree_hash": th}
+
+
+@app.delete("/memfs/file", dependencies=[Depends(require_token)])
+def memfs_delete(path: str = Query(..., max_length=240),
+                 base_rev: int | None = Query(None, ge=0),
+                 force: bool = Query(False),
+                 message: str = Query("", max_length=500)):
+    path = _mf_path(path, editable=True)
+    with _lock:
+        con = _conn()
+        try:
+            old = con.execute("SELECT * FROM memfs_doc WHERE path=?", (path,)).fetchone()
+            if old is None or old["status"] != "live":
+                return {"ok": True, "action": "unchanged", "deleted": 0,
+                        "path": path, "rev": int(old["rev"]) if old else 0}
+            if not force:
+                if base_rev is None:
+                    raise _mf_err(400, "base_rev_required",
+                                  "base_rev is required for an existing file")
+                if int(base_rev) != int(old["rev"]):
+                    raise _mf_err(409, "rev_conflict", "revision changed",
+                                  current_rev=int(old["rev"]),
+                                  current_hash=old["content_hash"])
+            try:
+                fm, _blocks = memfs_fmt.parse_markdown(
+                    old["content"], default_kind=old["kind"])
+            except memfs_fmt.MemfsFormatError:
+                fm = {"kind": old["kind"], "title": old["title"]}
+            cid, th, changes, touched = _mf_commit_updates(
+                con, [{"path": path, "fm": fm, "blocks": [], "content": "",
+                       "hash": memfs_fmt.content_hash(""), "status": "deleted",
+                       "note": message}],
+                "api", message or f"memfs: delete {path}")
+            con.commit()
+        except HTTPException:
+            con.rollback(); raise
+        except DB_ERRORS:
+            con.rollback(); raise
+        finally:
+            con.close()
+    return {"ok": True, "action": "deleted", "deleted": 1, "path": path,
+            "rev": changes[0]["rev"], "commit_id": cid, "tree_hash": th}
+
+
+@app.get("/memfs/history", dependencies=[Depends(require_token)])
+def memfs_history(path: str = Query(..., max_length=240),
+                  limit: int = Query(50, ge=1, le=500),
+                  offset: int = Query(0, ge=0)):
+    path = _mf_path(path, editable=True)
+    con = _conn()
+    try:
+        doc = con.execute("SELECT * FROM memfs_doc WHERE path=?", (path,)).fetchone()
+        if doc is None:
+            raise _mf_err(404, "not_found", "document not found")
+        total = int(con.execute(
+            "SELECT count(*) c FROM memfs_revision WHERE doc_id=?",
+            (int(doc["id"]),)).fetchone()["c"])
+        rows = con.execute(
+            "SELECT * FROM memfs_revision WHERE doc_id=? ORDER BY rev DESC LIMIT ? OFFSET ?",
+            (int(doc["id"]), limit, offset)).fetchall()
+    finally:
+        con.close()
+    return {"ok": True, "path": path, "current_rev": int(doc["rev"]),
+            "status": doc["status"], "total": total, "count": len(rows),
+            "items": [_mf_history_row(r) for r in rows]}
+
+
+@app.get("/memfs/diff", dependencies=[Depends(require_token)])
+def memfs_diff(path: str = Query(..., max_length=240),
+               from_rev: int = Query(0, ge=0),
+               to_rev: int = Query(0, ge=0),
+               context_lines: int = Query(3, ge=0, le=50)):
+    path = _mf_path(path, editable=True)
+    con = _conn()
+    try:
+        doc = con.execute("SELECT * FROM memfs_doc WHERE path=?", (path,)).fetchone()
+        if doc is None:
+            raise _mf_err(404, "not_found", "document not found")
+        to = to_rev or int(doc["rev"])
+        if to > int(doc["rev"]):
+            raise _mf_err(404, "not_found", "revision not found")
+        if not from_rev:
+            prev = con.execute(
+                "SELECT max(rev) m FROM memfs_revision WHERE doc_id=? AND rev<?",
+                (int(doc["id"]), to)).fetchone()["m"]
+            fr = int(prev or 0)
+        else:
+            fr = from_rev
+        def _content(revno: int) -> str:
+            if revno == 0:
+                return ""
+            r = con.execute(
+                "SELECT content FROM memfs_revision WHERE doc_id=? AND rev=?",
+                (int(doc["id"]), revno)).fetchone()
+            if r is None:
+                raise _mf_err(404, "not_found", "revision not found")
+            return r["content"] or ""
+        a, b = _content(fr), _content(to)
+    finally:
+        con.close()
+    diff_lines = list(difflib.unified_diff(
+        a.splitlines(), b.splitlines(), fromfile=f"{path}@r{fr}",
+        tofile=f"{path}@r{to}", n=context_lines, lineterm=""))
+    added = sum(1 for x in diff_lines if x.startswith("+") and not x.startswith("+++"))
+    removed = sum(1 for x in diff_lines if x.startswith("-") and not x.startswith("---"))
+    return {"ok": True, "path": path, "from_rev": fr, "to_rev": to,
+            "changed": a != b, "diff": "\n".join(diff_lines),
+            "added": added, "removed": removed}
+
+
+@app.post("/memfs/rollback", dependencies=[Depends(require_token)])
+async def memfs_rollback(path: str = Query(..., max_length=240),
+                         body: MemfsRollbackIn = ...):
+    path = _mf_path(path, editable=True)
+    with _lock:
+        con = _conn()
+        try:
+            doc = con.execute("SELECT * FROM memfs_doc WHERE path=?", (path,)).fetchone()
+            if doc is None:
+                raise _mf_err(404, "not_found", "document not found")
+            if not body.force:
+                if body.base_rev is None:
+                    raise _mf_err(400, "base_rev_required",
+                                  "base_rev is required for rollback")
+                if int(body.base_rev) != int(doc["rev"]):
+                    raise _mf_err(409, "rev_conflict", "revision changed",
+                                  current_rev=int(doc["rev"]),
+                                  current_hash=doc["content_hash"])
+            target = con.execute(
+                "SELECT * FROM memfs_revision WHERE doc_id=? AND rev=?",
+                (int(doc["id"]), int(body.to_rev))).fetchone()
+            if target is None:
+                raise _mf_err(404, "not_found", "target revision not found")
+            content = target["content"] or ""
+            if doc["status"] == "live" and doc["content"] == content:
+                return {"ok": True, "action": "unchanged", "changed": False,
+                        "path": path, "rev": int(doc["rev"]),
+                        "content_hash": doc["content_hash"]}
+            if content == "":
+                try:
+                    fm, _b = memfs_fmt.parse_markdown(doc["content"], default_kind=doc["kind"])
+                except memfs_fmt.MemfsFormatError:
+                    fm = {"kind": doc["kind"], "title": doc["title"]}
+                blocks, status = [], "deleted"
+                hash_ = memfs_fmt.content_hash("")
+            else:
+                fm, blocks, content, hash_ = _mf_parse(content, path)
+                status = "live"
+            cid, th, changes, touched = _mf_commit_updates(
+                con, [{"path": path, "fm": fm, "blocks": blocks,
+                       "content": content, "hash": hash_, "status": status,
+                       "note": body.message or f"rollback to rev {body.to_rev}"}],
+                "rollback", body.message or f"memfs: rollback {path} to r{body.to_rev}")
+            con.commit()
+        except HTTPException:
+            con.rollback(); raise
+        except DB_ERRORS:
+            con.rollback(); raise
+        finally:
+            con.close()
+    await _mf_embed_touched(touched)
+    return {"ok": True, "action": "updated", "changed": True, "path": path,
+            "rev": changes[0]["rev"], "to_rev": int(body.to_rev),
+            "content_hash": hash_, "commit_id": cid, "tree_hash": th}
+
+
+@app.get("/memfs/search", dependencies=[Depends(require_token)])
+def memfs_search(q: str = Query("", max_length=200),
+                 path: str = Query("", max_length=240),
+                 limit: int = Query(20, ge=1, le=100)):
+    qs = q.strip()
+    if not qs:
+        return {"ok": True, "query": qs, "count": 0, "items": []}
+    tokens = [w for w in qs.casefold().split() if w]
+    prefix = path.strip()
+    con = _conn()
+    try:
+        rows = con.execute(
+            "SELECT path,kind,title,content FROM memfs_doc WHERE status='live' "
+            "ORDER BY path").fetchall()
+        docs = [(r, r["content"] or "") for r in rows
+                if not prefix or r["path"].startswith(prefix)]
+        fact_map: dict[tuple[str, str], int] = {}
+        if docs:
+            for r in con.execute(
+                    "SELECT d.path, b.block_id, b.fact_id FROM memfs_block b "
+                    "JOIN memfs_doc d ON d.id=b.doc_id WHERE b.retired_at IS NULL").fetchall():
+                fact_map[(r["path"], r["block_id"])] = int(r["fact_id"])
+    finally:
+        con.close()
+    items: list[dict] = []
+    for row, content in docs:
+        try:
+            _fm, blocks = memfs_fmt.parse_markdown(
+                content, default_kind=memfs_fmt.kind_for_path(row["path"]))
+        except memfs_fmt.MemfsFormatError:
+            continue
+        for b in blocks:
+            hay = (b.get("text") or "") + "\n" + " ".join(b.get("tags") or [])
+            low = hay.casefold()
+            if not all(t in low for t in tokens):
+                continue
+            bid = b.get("id") or ""
+            items.append({"path": row["path"], "block_id": bid,
+                          "fact_id": fact_map.get((row["path"], bid)),
+                          "kind": b.get("kind"), "tags": b.get("tags") or [],
+                          "text": b.get("text") or "",
+                          "snippet": _shorten(b.get("text") or "", 240)})
+            if len(items) >= limit:
+                break
+        if len(items) >= limit:
+            break
+    return {"ok": True, "query": qs, "count": len(items), "items": items}
+
+
+@app.get("/memfs/export", dependencies=[Depends(require_token)])
+def memfs_export(format: str = Query("json", max_length=20),
+                 scope: str = Query("docs", max_length=10)):
+    if format not in ("json", "tar", "tar.gz", "zip", "git-bare-tar"):
+        raise HTTPException(422, "format must be json, tar, tar.gz, zip or git-bare-tar")
+    if scope not in ("docs", "all"):
+        raise HTTPException(422, "scope must be docs or all")
+    tenant = _current_tenant() or "default"
+    con = _conn()
+    try:
+        docs = _mf_live_docs(con)
+        c = _mf_commit(con)
+        cid = int(c["id"]) if c else 0
+        th = c["tree_hash"] if c else memfs_fmt.tree_hash_for(docs)
+        if format == "json":
+            files = ({**docs, **_mf_readonly_files(con, docs)} if scope == "all"
+                     else {**docs, **_mf_service_files(con, docs)})
+            return {"ok": True, "format": "json", "scope": scope, "tenant": tenant,
+                    "commit": cid, "tree_hash": th, "files": files}
+        if format == "git-bare-tar":
+            commits = con.execute(
+                "SELECT * FROM memfs_commit ORDER BY id").fetchall()
+            snaps = []
+            for cm in commits:
+                rows = con.execute(
+                    "SELECT r.path, r.content FROM memfs_revision r WHERE r.id = ("
+                    "SELECT r2.id FROM memfs_revision r2 WHERE r2.path=r.path "
+                    "AND r2.commit_id IS NOT NULL AND r2.commit_id<=? "
+                    "ORDER BY r2.id DESC LIMIT 1)", (int(cm["id"]),)).fetchall()
+                snap_docs = {r["path"]: r["content"] for r in rows if r["content"]}
+                snap_docs.update(_mf_service_files(con, snap_docs))
+                snaps.append({"message": cm["message"] or "update",
+                              "created_at": cm["created_at"],
+                              "source": cm["source"], "docs": snap_docs})
+            if scope == "all" and snaps:
+                snaps[-1]["docs"].update(_mf_readonly_files(con, docs))
+            data = memfs_fmt.build_git_bare_tar(tenant, snaps)
+            return Response(content=data, media_type="application/gzip", headers={
+                "Content-Disposition": f'attachment; filename="memfs-{tenant}.git.tar.gz"',
+                "X-Memfs-Commit": str(cid), "X-Memfs-Tree-Hash": th})
+        files = ({**docs, **_mf_readonly_files(con, docs)} if scope == "all"
+                 else {**docs, **_mf_service_files(con, docs)})
+        data = memfs_fmt.build_snapshot(files, format)
+        ext = format
+        mt = {"tar": "application/x-tar", "tar.gz": "application/gzip",
+              "zip": "application/zip"}[format]
+        return Response(content=data, media_type=mt, headers={
+            "Content-Disposition": f'attachment; filename="memfs-{tenant}.{ext}"',
+            "X-Memfs-Commit": str(cid), "X-Memfs-Tree-Hash": th})
+    finally:
+        con.close()
+
+
+def _mf_extract_archive(data: bytes, ctype: str) -> tuple[list[dict], list[str]]:
+    import io
+    import stat
+    import tarfile
+    import zipfile
+    if len(data) > 32 * 1024 * 1024:
+        raise _mf_err(413, "archive_too_large", "archive exceeds 32 MiB")
+    raw: list[tuple[str, str]] = []
+    try:
+        if ctype == "application/zip" or zipfile.is_zipfile(io.BytesIO(data)):
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                for zi in zf.infolist():
+                    if zi.is_dir():
+                        continue
+                    mode = (zi.external_attr >> 16) & 0xFFFF
+                    if stat.S_ISLNK(mode):
+                        raise _mf_err(400, "invalid_archive", "symlinks are not allowed")
+                    if zi.file_size > memfs_fmt.MAX_FILE_BYTES:
+                        raise _mf_err(413, "file_too_large", zi.filename)
+                    raw.append((zi.filename, zf.read(zi).decode("utf-8")))
+        else:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tf:
+                for m in tf.getmembers():
+                    if m.isdir():
+                        continue
+                    if m.issym() or m.islnk():
+                        raise _mf_err(400, "invalid_archive", "links are not allowed")
+                    if not m.isfile():
+                        raise _mf_err(400, "invalid_archive", "not a regular file")
+                    if m.size > memfs_fmt.MAX_FILE_BYTES:
+                        raise _mf_err(413, "file_too_large", m.name)
+                    f = tf.extractfile(m)
+                    raw.append((m.name, f.read().decode("utf-8") if f else ""))
+    except UnicodeDecodeError:
+        raise _mf_err(400, "invalid_archive", "file is not valid UTF-8")
+    except (zipfile.BadZipFile, tarfile.TarError, OSError) as exc:
+        raise _mf_err(400, "invalid_archive", f"broken archive: {exc}")
+    files: list[dict] = []
+    ignored: list[str] = []
+    for name, content in raw:
+        p = name.replace("\\", "/")
+        while p.startswith("./"):
+            p = p[2:]
+        if p.startswith("/") or any(x in ("", ".", "..") for x in p.split("/")):
+            raise _mf_err(400, "invalid_path", f"unsafe archive path {name!r}")
+        try:
+            memfs_fmt.validate_path(p)
+        except memfs_fmt.MemfsFormatError as exc:
+            raise _mf_err(400, "invalid_path", str(exc))
+        if memfs_fmt.is_readonly_path(p):
+            ignored.append(p)
+            continue
+        files.append({"path": p, "content": content})
+    return files, ignored
+
+
+@app.post("/memfs/import", dependencies=[Depends(require_token)])
+async def memfs_import(request: Request,
+                       mode: str = Query("merge", max_length=10),
+                       base_commit: int | None = Query(None, ge=0),
+                       force: bool = Query(False), dry_run: bool = Query(False),
+                       message: str = Query("", max_length=500)):
+    ct = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    ignored: list[str] = []
+    raw_files: list = []
+    if ct == "application/json":
+        try:
+            data = await request.json()
+        except Exception:
+            raise _mf_err(400, "invalid_json", "body is not valid JSON")
+        if not isinstance(data, dict):
+            raise _mf_err(400, "invalid_json", "body must be an object")
+        mode = str(data.get("mode", mode))
+        if data.get("base_commit") is not None:
+            base_commit = data["base_commit"]
+        force = bool(data.get("force", force))
+        dry_run = bool(data.get("dry_run", dry_run))
+        message = str(data.get("message", message) or "")
+        raw_files = data.get("files") or []
+        if not isinstance(raw_files, list):
+            raise _mf_err(400, "invalid_json", "files must be a list")
+        archive = False
+    elif ct in ("application/zip", "application/x-tar", "application/tar"):
+        body = await request.body()
+        raw_files, ignored = _mf_extract_archive(body, ct)
+        archive = True
+    else:
+        raise HTTPException(415, "use application/json, application/zip or application/x-tar")
+    if mode not in ("merge", "replace"):
+        raise _mf_err(400, "invalid_mode", "mode must be merge or replace")
+    if base_commit is not None:
+        try:
+            base_commit = int(base_commit)
+        except (TypeError, ValueError):
+            raise _mf_err(400, "invalid_base_commit", "base_commit must be an integer")
+    prepared: dict[str, dict] = {}
+    seen_cf: set[str] = set()
+    total_bytes = 0
+    for item in raw_files:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str) \
+                or not isinstance(item.get("content"), str):
+            raise _mf_err(400, "invalid_json", "each file needs path and content strings")
+        p = item["path"]
+        try:
+            memfs_fmt.validate_path(p)
+        except memfs_fmt.MemfsFormatError as exc:
+            raise _mf_err(400, "invalid_path", str(exc))
+        if memfs_fmt.is_readonly_path(p):
+            if archive:
+                ignored.append(p)
+                continue
+            raise _mf_err(400, "invalid_path", f"read-only path in JSON files: {p}")
+        p = _mf_path(p, editable=True)
+        if p.casefold() in seen_cf:
+            raise _mf_err(400, "duplicate_path", p)
+        seen_cf.add(p.casefold())
+        total_bytes += len(item["content"].encode("utf-8"))
+        if total_bytes > 32 * 1024 * 1024:
+            raise _mf_err(413, "import_too_large", "import exceeds 32 MiB")
+        fm, blocks, canonical, chash = _mf_parse(item["content"], p)
+        prepared[p] = {"path": p, "fm": fm, "blocks": blocks,
+                       "content": canonical, "hash": chash, "status": "live"}
+    if len(prepared) + len(ignored) > 2000:
+        raise _mf_err(413, "too_many_files", "at most 2000 files per import")
+    with _lock:
+        con = _conn()
+        try:
+            cur_commit = _mf_commit(con)
+            current = int(cur_commit["id"]) if cur_commit else 0
+            if base_commit is not None and not force and int(base_commit) != current:
+                raise _mf_err(409, "base_commit_conflict", "commit changed",
+                              current_commit=current,
+                              current_tree_hash=cur_commit["tree_hash"] if cur_commit else "")
+            old_rows = {r["path"]: r for r in con.execute(
+                "SELECT * FROM memfs_doc WHERE status='live' ORDER BY path").fetchall()}
+            updates: list[dict] = []
+            changes: list[dict] = []
+            for p, u in prepared.items():
+                old = old_rows.get(p)
+                if old is not None and old["content"] == u["content"]:
+                    continue
+                updates.append({**u, "note": message})
+                changes.append({"path": p, "action": "updated" if old else "created"})
+            if mode == "replace":
+                for p in sorted(old_rows):
+                    if p in prepared:
+                        continue
+                    try:
+                        fm, _b = memfs_fmt.parse_markdown(
+                            old_rows[p]["content"], default_kind=old_rows[p]["kind"])
+                    except memfs_fmt.MemfsFormatError:
+                        fm = {"kind": old_rows[p]["kind"], "title": old_rows[p]["title"]}
+                    updates.append({"path": p, "fm": fm, "blocks": [], "content": "",
+                                    "hash": memfs_fmt.content_hash(""),
+                                    "status": "deleted", "note": message})
+                    changes.append({"path": p, "action": "deleted"})
+            changes.sort(key=lambda x: x["path"])
+            result = {"ok": True, "mode": mode, "dry_run": bool(dry_run),
+                      "base_commit": base_commit, "current_commit": current,
+                      "changes": changes, "changed": len(changes),
+                      "unchanged": len(prepared) - sum(
+                          1 for c in changes if c["action"] == "updated"),
+                      "ignored": ignored}
+            if dry_run:
+                return result
+            if not updates:
+                result.update({"action": "noop", "commit": current})
+                return result
+            cid, th, real_changes, touched = _mf_commit_updates(
+                con, updates, "import", message or f"memfs: import ({mode})")
+            con.commit()
+            result.update({"action": "imported", "commit_id": cid,
+                           "tree_hash": th, "changes": real_changes,
+                           "changed": len(real_changes)})
+        except HTTPException:
+            con.rollback(); raise
+        except DB_ERRORS:
+            con.rollback(); raise
+        finally:
+            con.close()
+    await _mf_embed_touched(touched)
+    return result
+
+
+# --- профиль -----------------------------------------------------------------
+
+@app.post("/profile/slot", dependencies=[Depends(require_token)])
+def profile_slot_set(body: ProfileSlotIn):
+    """Upsert текущего значения слота (topic, sub_topic).
+
+    Слоты — отдельное от facts пространство: они не попадают в recall, не
+    протухают по TTL и не переписываются консолидацией. ``unchanged`` не
+    двигает version и updated_at.
+    """
+    topic = body.topic.strip()
+    sub_topic = body.sub_topic.strip()
+    value = body.value.strip()
+    if not topic or not sub_topic or not value:
+        raise HTTPException(400, "topic, sub_topic and value must be non-empty")
+    fields = body.model_fields_set
+    with _lock:
+        con = _conn()
+        try:
+            cur = con.execute(
+                "SELECT * FROM profile_slot WHERE topic=? AND sub_topic=?",
+                (topic, sub_topic)).fetchone()
+            now = _now()
+            if cur is None:
+                kind = (body.kind.strip() if body.kind is not None else "fact") or "fact"
+                source = (body.source.strip() if body.source is not None else "manual") or "manual"
+                confidence = 1.0 if body.confidence is None else float(body.confidence)
+                sf = body.source_fact_id if "source_fact_id" in fields else None
+                if sf is not None:
+                    ok = con.execute("SELECT 1 FROM facts WHERE id=?", (sf,)).fetchone()
+                    if not ok:
+                        raise HTTPException(404, "fact not found")
+                con.execute(
+                    "INSERT INTO profile_slot(topic,sub_topic,kind,value,confidence,"
+                    "source,source_fact_id,version,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,1,?,?)",
+                    (topic, sub_topic, kind, value, confidence, source, sf, now, now))
+                con.commit()
+                row = con.execute(
+                    "SELECT * FROM profile_slot WHERE topic=? AND sub_topic=?",
+                    (topic, sub_topic)).fetchone()
+                return {"ok": True, "action": "inserted", "slot": _slot_out(row)}
+            new_kind = cur["kind"]
+            new_confidence = float(cur["confidence"])
+            new_source = cur["source"]
+            new_sf = cur["source_fact_id"]
+            if "kind" in fields and body.kind is not None:
+                new_kind = body.kind.strip() or "fact"
+            if "confidence" in fields and body.confidence is not None:
+                new_confidence = float(body.confidence)
+            if "source" in fields and body.source is not None:
+                new_source = body.source.strip() or "manual"
+            if "source_fact_id" in fields:
+                new_sf = body.source_fact_id
+                if new_sf is not None:
+                    ok = con.execute("SELECT 1 FROM facts WHERE id=?", (new_sf,)).fetchone()
+                    if not ok:
+                        raise HTTPException(404, "fact not found")
+            same = (cur["value"] == value and cur["kind"] == new_kind
+                    and float(cur["confidence"]) == new_confidence
+                    and cur["source"] == new_source
+                    and cur["source_fact_id"] == new_sf)
+            if same:
+                return {"ok": True, "action": "unchanged", "slot": _slot_out(cur)}
+            con.execute(
+                "UPDATE profile_slot SET value=?, kind=?, confidence=?, source=?, "
+                "source_fact_id=?, version=version+1, updated_at=? "
+                "WHERE topic=? AND sub_topic=?",
+                (value, new_kind, new_confidence, new_source, new_sf, now,
+                 topic, sub_topic))
+            con.commit()
+            row = con.execute(
+                "SELECT * FROM profile_slot WHERE topic=? AND sub_topic=?",
+                (topic, sub_topic)).fetchone()
+            return {"ok": True, "action": "updated", "slot": _slot_out(row)}
+        except HTTPException:
+            con.rollback()
+            raise
+        except DB_ERRORS:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+
+@app.get("/profile/slot", dependencies=[Depends(require_token)])
+def profile_slot_get(topic: str = Query(..., max_length=200),
+                     sub_topic: str = Query(..., max_length=200)):
+    topic, sub_topic = topic.strip(), sub_topic.strip()
+    if not topic or not sub_topic:
+        raise HTTPException(400, "topic and sub_topic must be non-empty")
+    con = _conn()
+    try:
+        row = con.execute(
+            "SELECT * FROM profile_slot WHERE topic=? AND sub_topic=?",
+            (topic, sub_topic)).fetchone()
+    finally:
+        con.close()
+    if not row:
+        raise HTTPException(404, "slot not found")
+    return {"ok": True, "slot": _slot_out(row)}
+
+
+@app.get("/profile", dependencies=[Depends(require_token)])
+def profile_list(topic: str = Query("", max_length=200),
+                 topic_prefix: str = Query("", max_length=200),
+                 kind: str = Query("", max_length=32),
+                 limit: int = Query(200, ge=1, le=500),
+                 cursor: str = Query("", max_length=512),
+                 order: str = Query("asc", pattern="^(asc|desc)$")):
+    topic, topic_prefix, kind = topic.strip(), topic_prefix.strip(), kind.strip()
+    if topic and topic_prefix:
+        raise HTTPException(400, "topic and topic_prefix are mutually exclusive")
+    where: list[str] = []
+    params: list = []
+    if topic:
+        where.append("topic=?"); params.append(topic)
+    if topic_prefix:
+        where.append("topic LIKE ? ESCAPE '\\'")
+        params.append(_like_escape(topic_prefix) + "%")
+    if kind:
+        where.append("kind=?"); params.append(kind)
+    if cursor:
+        c = _decode_cursor(cursor)
+        if c.get("o") != order or not isinstance(c.get("t"), str) or not isinstance(c.get("s"), str):
+            raise HTTPException(400, "cursor does not match order")
+        if order == "asc":
+            where.append("(topic>? OR (topic=? AND sub_topic>?))")
+        else:
+            where.append("(topic<? OR (topic=? AND sub_topic<?))")
+        params.extend([c["t"], c["t"], c["s"]])
+    sql = "SELECT * FROM profile_slot"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    d = "ASC" if order == "asc" else "DESC"
+    sql += f" ORDER BY topic {d}, sub_topic {d} LIMIT ?"
+    params.append(limit + 1)
+    con = _conn()
+    try:
+        rows = con.execute(sql, tuple(params)).fetchall()
+    finally:
+        con.close()
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    nxt = None
+    if has_more and page:
+        last = page[-1]
+        nxt = _encode_cursor({"v": 1, "o": order, "t": last["topic"], "s": last["sub_topic"]})
+    return {"ok": True, "count": len(page), "order": order, "has_more": has_more,
+            "next_cursor": nxt, "items": [_slot_out(r) for r in page]}
+
+
+@app.delete("/profile/slot", dependencies=[Depends(require_token)])
+def profile_slot_delete(topic: str = Query(..., max_length=200),
+                        sub_topic: str = Query(..., max_length=200)):
+    topic, sub_topic = topic.strip(), sub_topic.strip()
+    if not topic or not sub_topic:
+        raise HTTPException(400, "topic and sub_topic must be non-empty")
+    with _lock:
+        con = _conn()
+        try:
+            cur = con.execute(
+                "DELETE FROM profile_slot WHERE topic=? AND sub_topic=?",
+                (topic, sub_topic))
+            deleted = int(cur.rowcount or 0)
+            con.commit()
+        finally:
+            con.close()
+    return {"ok": True, "deleted": deleted, "topic": topic, "sub_topic": sub_topic}
+
+
+@app.delete("/profile", dependencies=[Depends(require_token)])
+def profile_clear(topic: str = Query("", max_length=200),
+                  all_: bool = Query(False, alias="all")):
+    topic = topic.strip()
+    if topic and all_:
+        raise HTTPException(400, "topic and all are mutually exclusive")
+    if not topic and not all_:
+        raise HTTPException(400, "topic or all=true is required")
+    with _lock:
+        con = _conn()
+        try:
+            if topic:
+                cur = con.execute("DELETE FROM profile_slot WHERE topic=?", (topic,))
+            else:
+                cur = con.execute("DELETE FROM profile_slot")
+            deleted = int(cur.rowcount or 0)
+            con.commit()
+        finally:
+            con.close()
+    return {"ok": True, "deleted": deleted, "topic": topic or None, "all": bool(all_)}
+
+
+# --- таймлайн ----------------------------------------------------------------
+
+def _timeline_ids(raw) -> list[int] | None:
+    if raw is None:
+        return None
+    ids = sorted(set(int(x) for x in raw))
+    if any(x < 1 for x in ids):
+        raise HTTPException(400, "fact_ids must be positive")
+    if len(ids) > 50:
+        raise HTTPException(422, "too many fact_ids")
+    return ids
+
+
+def _check_timeline_facts(con, ids: list[int]) -> None:
+    if not ids:
+        return
+    marks = ",".join("?" * len(ids))
+    got = {int(r["id"]) for r in con.execute(
+        f"SELECT id FROM facts WHERE id IN ({marks})", tuple(ids)).fetchall()}
+    missing = [x for x in ids if x not in got]
+    if missing:
+        raise HTTPException(404, f"fact not found: {missing[0]}")
+
+
+def _timeline_fact_ids(con, event_id: int) -> list[int]:
+    return [int(r["fact_id"]) for r in con.execute(
+        "SELECT fact_id FROM timeline_fact WHERE event_id=? ORDER BY fact_id",
+        (event_id,)).fetchall()]
+
+
+def _timeline_fact_map(con, event_ids: list[int]) -> dict[int, list[int]]:
+    out: dict[int, list[int]] = {i: [] for i in event_ids}
+    if not event_ids:
+        return out
+    marks = ",".join("?" * len(event_ids))
+    for r in con.execute(
+            f"SELECT event_id, fact_id FROM timeline_fact WHERE event_id IN ({marks}) "
+            "ORDER BY event_id, fact_id", tuple(event_ids)).fetchall():
+        out.setdefault(int(r["event_id"]), []).append(int(r["fact_id"]))
+    return out
+
+
+def _timeline_event_out(con, row) -> dict:
+    return _event_out(row, _timeline_fact_ids(con, int(row["id"])))
+
+
+@app.post("/timeline", dependencies=[Depends(require_token)])
+def timeline_create(body: TimelineEventIn):
+    """Добавить событие в хронологию. Это не факт: TTL и recall его не трогают."""
+    start, end, gran = _parse_occurred(body.occurred_at, body.granularity)
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(400, "title must be non-empty")
+    detail = body.detail.strip()
+    source = (body.source.strip() if body.source is not None else "manual") or "manual"
+    topic = body.topic.strip() if body.topic is not None else ""
+    dedupe = body.dedupe_key.strip() if body.dedupe_key is not None else ""
+    ids = _timeline_ids(body.fact_ids) or []
+    with _lock:
+        con = _conn()
+        try:
+            if dedupe:
+                old = con.execute(
+                    "SELECT * FROM timeline_event WHERE dedupe_key=?", (dedupe,)).fetchone()
+                if old:
+                    return {"ok": True, "action": "duplicate", "id": int(old["id"]),
+                            "event": _timeline_event_out(con, old)}
+            _check_timeline_facts(con, ids)
+            now = _now()
+            search_text = (title + "\n" + detail).casefold()
+            cur = con.execute(
+                "INSERT INTO timeline_event(occurred_at,occurred_end,granularity,title,"
+                "detail,source,topic,dedupe_key,search_text,version,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,1,?,?) RETURNING id",
+                (start, end, gran, title, detail, source, topic, dedupe,
+                 search_text, now, now))
+            eid = int(cur.fetchone()["id"])
+            for fid in ids:
+                con.execute(
+                    "INSERT INTO timeline_fact(event_id,fact_id) VALUES(?,?)", (eid, fid))
+            con.commit()
+            row = con.execute("SELECT * FROM timeline_event WHERE id=?", (eid,)).fetchone()
+            return {"ok": True, "action": "inserted", "id": eid,
+                    "event": _timeline_event_out(con, row)}
+        except HTTPException:
+            con.rollback(); raise
+        except DB_ERRORS as exc:
+            con.rollback()
+            # гонка по dedupe_key: второй писатель получает существующее событие
+            if dedupe:
+                old = con.execute(
+                    "SELECT * FROM timeline_event WHERE dedupe_key=?", (dedupe,)).fetchone()
+                if old:
+                    return {"ok": True, "action": "duplicate", "id": int(old["id"]),
+                            "event": _timeline_event_out(con, old)}
+            raise HTTPException(409, f"timeline conflict: {exc}")
+        finally:
+            con.close()
+
+
+@app.get("/timeline", dependencies=[Depends(require_token)])
+def timeline_list(from_: str = Query("", alias="from", max_length=40),
+                  to: str = Query("", max_length=40),
+                  q: str = Query("", max_length=200),
+                  source: str = Query("", max_length=64),
+                  topic: str = Query("", max_length=200),
+                  topic_prefix: str = Query("", max_length=200),
+                  fact_id: int | None = Query(None, ge=1),
+                  limit: int = Query(50, ge=1, le=200),
+                  cursor: str = Query("", max_length=512),
+                  order: str = Query("desc", pattern="^(asc|desc)$")):
+    topic, topic_prefix, q, source = topic.strip(), topic_prefix.strip(), q.strip(), source.strip()
+    if topic and topic_prefix:
+        raise HTTPException(400, "topic and topic_prefix are mutually exclusive")
+    where: list[str] = []
+    params: list = []
+    if from_:
+        start = _parse_occurred(from_)[0]
+        where.append("occurred_end > ?"); params.append(start)
+    if to:
+        end = _parse_occurred(to)[1]
+        where.append("occurred_at < ?"); params.append(end)
+        if from_ and _parse_occurred(from_)[0] >= end:
+            raise HTTPException(400, "from must be before to")
+    if source:
+        where.append("source=?"); params.append(source)
+    if topic:
+        where.append("topic=?"); params.append(topic)
+    if topic_prefix:
+        where.append("topic LIKE ? ESCAPE '\\'")
+        params.append(_like_escape(topic_prefix) + "%")
+    if q:
+        where.append("search_text LIKE ? ESCAPE '\\'")
+        params.append("%" + _like_escape(q.casefold()) + "%")
+    if fact_id is not None:
+        where.append("EXISTS (SELECT 1 FROM timeline_fact tf WHERE tf.event_id=timeline_event.id "
+                     "AND tf.fact_id=?)")
+        params.append(int(fact_id))
+    if cursor:
+        c = _decode_cursor(cursor)
+        if (c.get("o") != order or not isinstance(c.get("t"), str)
+                or not isinstance(c.get("i"), int)):
+            raise HTTPException(400, "cursor does not match order")
+        if order == "desc":
+            where.append("(occurred_at<? OR (occurred_at=? AND id<?))")
+        else:
+            where.append("(occurred_at>? OR (occurred_at=? AND id>?))")
+        params.extend([c["t"], c["t"], c["i"]])
+    sql = "SELECT * FROM timeline_event"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    d = "DESC" if order == "desc" else "ASC"
+    sql += f" ORDER BY occurred_at {d}, id {d} LIMIT ?"
+    params.append(limit + 1)
+    con = _conn()
+    try:
+        rows = con.execute(sql, tuple(params)).fetchall()
+        has_more = len(rows) > limit
+        page = rows[:limit]
+        fmap = _timeline_fact_map(con, [int(r["id"]) for r in page])
+    finally:
+        con.close()
+    nxt = None
+    if has_more and page:
+        last = page[-1]
+        nxt = _encode_cursor({"v": 1, "o": order, "t": last["occurred_at"],
+                              "i": int(last["id"])})
+    items = [_event_out(r, fmap.get(int(r["id"]), [])) for r in page]
+    return {"ok": True, "count": len(items), "order": order, "has_more": has_more,
+            "next_cursor": nxt, "items": items}
+
+
+@app.get("/timeline/event", dependencies=[Depends(require_token)])
+def timeline_get(id: int = Query(..., ge=1)):
+    con = _conn()
+    try:
+        row = con.execute("SELECT * FROM timeline_event WHERE id=?", (id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "event not found")
+        ids = _timeline_fact_ids(con, id)
+        event = _event_out(row, ids)
+        facts = []
+        if ids:
+            marks = ",".join("?" * len(ids))
+            frows = con.execute(
+                f"SELECT id,topic,kind,text,invalid_at,expires_at FROM facts "
+                f"WHERE id IN ({marks}) ORDER BY id", tuple(ids)).fetchall()
+            now = _now()
+            for fr in frows:
+                exp = fr["expires_at"] or ""
+                facts.append({
+                    "id": int(fr["id"]), "topic": fr["topic"], "kind": fr["kind"],
+                    "text": _shorten(fr["text"], 240),
+                    "live": (not fr["invalid_at"]) and (not exp or exp > now),
+                    "invalid_at": fr["invalid_at"], "expires_at": fr["expires_at"]})
+    finally:
+        con.close()
+    return {"ok": True, "event": event, "facts": facts}
+
+
+@app.patch("/timeline/event", dependencies=[Depends(require_token)])
+def timeline_update(id: int = Query(..., ge=1), body: TimelineEventPatch = ...):
+    fields = body.model_fields_set
+    with _lock:
+        con = _conn()
+        try:
+            row = con.execute("SELECT * FROM timeline_event WHERE id=?", (id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "event not found")
+            updates: dict = {}
+            if "occurred_at" in fields and body.occurred_at is not None:
+                g = body.granularity if ("granularity" in fields and body.granularity) else None
+                start, end, gran = _parse_occurred(body.occurred_at, g)
+                updates.update({"occurred_at": start, "occurred_end": end, "granularity": gran})
+            elif "granularity" in fields and body.granularity is not None:
+                raise HTTPException(400, "granularity requires occurred_at")
+            if "title" in fields and body.title is not None:
+                title = body.title.strip()
+                if not title:
+                    raise HTTPException(400, "title must be non-empty")
+                updates["title"] = title
+            if "detail" in fields and body.detail is not None:
+                updates["detail"] = body.detail.strip()
+            if "source" in fields and body.source is not None:
+                updates["source"] = body.source.strip() or "manual"
+            if "topic" in fields and body.topic is not None:
+                updates["topic"] = body.topic.strip()
+            if "dedupe_key" in fields and body.dedupe_key is not None:
+                dedupe = body.dedupe_key.strip()
+                if dedupe:
+                    clash = con.execute(
+                        "SELECT id FROM timeline_event WHERE dedupe_key=? AND id<>?",
+                        (dedupe, id)).fetchone()
+                    if clash:
+                        raise HTTPException(409, "dedupe_key already used")
+                updates["dedupe_key"] = dedupe
+            new_ids = None
+            if "fact_ids" in fields and body.fact_ids is not None:
+                new_ids = _timeline_ids(body.fact_ids) or []
+            changed_cols = [k for k, v in updates.items() if row[k] != v]
+            old_ids = _timeline_fact_ids(con, id)
+            links_changed = new_ids is not None and sorted(old_ids) != sorted(new_ids)
+            if "title" in updates or "detail" in updates:
+                wanted_title = updates.get("title", row["title"])
+                wanted_detail = updates.get("detail", row["detail"])
+                wanted_search = (wanted_title + "\n" + wanted_detail).casefold()
+                if wanted_search != row["search_text"]:
+                    updates["search_text"] = wanted_search
+                    if "search_text" not in changed_cols:
+                        changed_cols.append("search_text")
+            if not changed_cols and not links_changed:
+                return {"ok": True, "changed": False, "action": "unchanged",
+                        "event": _timeline_event_out(con, row)}
+            _check_timeline_facts(con, new_ids or [])
+            now = _now()
+            sets = ["version=version+1", "updated_at=?"]
+            vals: list = [now]
+            # обновляем только изменившиеся колонки + search_text при смене title/detail
+            for k in ("occurred_at", "occurred_end", "granularity", "title", "detail",
+                      "source", "topic", "dedupe_key", "search_text"):
+                if k in updates and row[k] != updates[k]:
+                    sets.append(f"{k}=?")
+                    vals.append(updates[k])
+            vals.append(id)
+            con.execute(f"UPDATE timeline_event SET {', '.join(sets)} WHERE id=?", tuple(vals))
+            if new_ids is not None and links_changed:
+                con.execute("DELETE FROM timeline_fact WHERE event_id=?", (id,))
+                for fid in new_ids:
+                    con.execute("INSERT INTO timeline_fact(event_id,fact_id) VALUES(?,?)",
+                                (id, fid))
+            con.commit()
+            row2 = con.execute("SELECT * FROM timeline_event WHERE id=?", (id,)).fetchone()
+            return {"ok": True, "changed": True, "action": "updated", "id": id,
+                    "event": _timeline_event_out(con, row2)}
+        except HTTPException:
+            con.rollback(); raise
+        except DB_ERRORS as exc:
+            con.rollback()
+            msg = str(exc).lower()
+            if "dedupe" in msg or "unique" in msg:
+                raise HTTPException(409, "dedupe_key already used")
+            raise
+        finally:
+            con.close()
+
+
+@app.delete("/timeline/event", dependencies=[Depends(require_token)])
+def timeline_delete(id: int = Query(..., ge=1)):
+    with _lock:
+        con = _conn()
+        try:
+            con.execute("DELETE FROM timeline_fact WHERE event_id=?", (id,))
+            cur = con.execute("DELETE FROM timeline_event WHERE id=?", (id,))
+            deleted = int(cur.rowcount or 0)
+            con.commit()
+        finally:
+            con.close()
+    return {"ok": True, "deleted": deleted, "id": id}
 
 
 @app.get("/doctor", dependencies=[Depends(require_token)])
@@ -7224,6 +8983,9 @@ async def source_forget(path: str = Query(..., min_length=3, max_length=512),
     Без `dry_run` удаляет физически, как `/forget`: держать в памяти текст файла,
     которого больше нет, значит отвечать про удалённый код как про живой.
     """
+    if path.startswith("memfs://"):
+        raise HTTPException(400, {"code": "memfs_owned",
+                                  "message": "memfs source is owned by markdown"})
     con = _conn()
     try:
         ids = [int(r["id"]) for r in con.execute(
@@ -7260,6 +9022,7 @@ async def expire(
     con = _conn()
     try:
         where = (f"kind IN ({marks}) AND pinned=0 "
+                 f"AND source<>'memfs' "
                  f"AND (expires_at IS NULL OR expires_at='') AND created_at < ?")
         args = [*kl, cutoff]
         victims = con.execute(
@@ -7289,6 +9052,12 @@ async def pin(id: int, pinned: bool = True):
     con = _conn()
     try:
         with _lock:
+            row = con.execute("SELECT source FROM facts WHERE id=?", (id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="no such fact")
+            if (row["source"] or "") == "memfs":
+                raise HTTPException(409, {"code": "memfs_owned",
+                                          "message": "memfs fact is owned by markdown"})
             cur = con.execute("UPDATE facts SET pinned=?, updated_at=? WHERE id=?",
                               (1 if pinned else 0, _now(), id))
             con.commit()
@@ -7313,12 +9082,18 @@ async def forget(id: int | None = None, topic: str | None = None):
     try:
         with _lock:
             if id is not None:
-                rows = con.execute("SELECT id FROM facts WHERE id=?", (id,)).fetchall()
+                rows = con.execute("SELECT id, source FROM facts WHERE id=?", (id,)).fetchall()
                 ids = [int(r["id"]) for r in rows]
+                if any((r["source"] or "") == "memfs" for r in rows):
+                    raise HTTPException(409, {"code": "memfs_owned",
+                                              "message": "memfs fact is owned by markdown"})
                 cur = con.execute("DELETE FROM facts WHERE id=?", (id,))
             else:
-                rows = con.execute("SELECT id FROM facts WHERE topic=?", (topic,)).fetchall()
+                rows = con.execute("SELECT id, source FROM facts WHERE topic=?", (topic,)).fetchall()
                 ids = [int(r["id"]) for r in rows]
+                if any((r["source"] or "") == "memfs" for r in rows):
+                    raise HTTPException(409, {"code": "memfs_owned",
+                                              "message": "memfs fact is owned by markdown"})
                 cur = con.execute("DELETE FROM facts WHERE topic=?", (topic,))
             deleted = cur.rowcount
             con.commit()
@@ -7352,6 +9127,7 @@ async def forget(id: int | None = None, topic: str | None = None):
                 _graph_purge(con, ids)
             except Exception:
                 pass
+            _cleanup_profile_timeline(con)
             con.commit()
     finally:
         con.close()
@@ -7374,13 +9150,16 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
         ids_sql = ("string_agg(CAST(fact_id AS TEXT), ',' ORDER BY fact_id)"
                    if BACKEND == "postgres" else "group_concat(fact_id)")
         groups = con.execute(
-            f"SELECT nkey, count(*) c, {ids_sql} ids FROM fact_keys "
-            "GROUP BY nkey HAVING count(*) > 1 ORDER BY count(*) DESC LIMIT ?", (limit,)
+            f"SELECT k.nkey, count(*) c, {ids_sql.replace('fact_id', 'k.fact_id')} ids "
+            "FROM fact_keys k JOIN facts f ON f.id=k.fact_id "
+            "WHERE f.source<>'memfs' "
+            "GROUP BY k.nkey HAVING count(*) > 1 ORDER BY count(*) DESC LIMIT ?", (limit,)
         ).fetchall()
         for g in groups:
             ids = [int(x) for x in str(g["ids"]).split(",") if x]
             rows = con.execute(
-                f"SELECT id, length(text) l, pinned FROM facts WHERE id IN ({','.join('?'*len(ids))})",
+                f"SELECT id, length(text) l, pinned FROM facts "
+                f"WHERE source<>'memfs' AND id IN ({','.join('?'*len(ids))})",
                 ids,
             ).fetchall()
             if len(rows) < 2:
@@ -7389,7 +9168,7 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
             keep = rows[0]["id"]
             victims += [r["id"] for r in rows[1:]]
         if garbage:
-            for r in con.execute("SELECT id, text, kind FROM facts"):
+            for r in con.execute("SELECT id, text, kind FROM facts WHERE source<>'memfs'"):
                 if r["id"] in victims:
                     continue
                 if _garbage(r["text"], r["kind"]):
@@ -7422,6 +9201,8 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
                 except Exception:
                     pass
                 con.commit()
+            _cleanup_profile_timeline(con)
+            con.commit()
             if BACKEND != "postgres":
                 con.execute("INSERT INTO facts_fts(facts_fts) VALUES('optimize')")
                 con.commit()

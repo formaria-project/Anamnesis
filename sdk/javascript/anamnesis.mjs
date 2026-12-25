@@ -381,6 +381,88 @@ export class AnamnesisClient {
     return parsed.value;
   }
 
+  /**
+   * Сырой ответ (tar/zip/git-экспорт). Возвращает Uint8Array и lower-case
+   * заголовки; ошибки разбираются так же, как в #request.
+   */
+  async #requestRaw(method, path, { params = null, body } = {}) {
+    const url = this.#buildUrl(path, params);
+    const hasBody = body !== undefined && body !== null;
+    const headers = this.#headers(hasBody);
+    const payloadText = hasBody ? JSON.stringify(body) : undefined;
+    const timeoutMessage = `request timed out after ${this.#timeoutMs}ms`;
+    const controller = new AbortController();
+    let timer = null;
+    let timedOut = false;
+    const operation = (async () => {
+      const result = await this.#fetchImpl(url, {
+        method, headers, body: payloadText, signal: controller.signal,
+      });
+      if (!result || typeof result !== "object") {
+        throw new TypeError("fetch returned no response");
+      }
+      let bytes;
+      if (typeof result.arrayBuffer === "function") {
+        bytes = new Uint8Array(await result.arrayBuffer());
+      } else if (typeof result.text === "function") {
+        bytes = new TextEncoder().encode(await result.text());
+      } else if (typeof result.json === "function") {
+        bytes = new TextEncoder().encode(JSON.stringify(await result.json()));
+      } else {
+        bytes = new Uint8Array();
+      }
+      const responseHeaders = {};
+      if (result.headers && typeof result.headers.forEach === "function") {
+        result.headers.forEach((value, key) => {
+          responseHeaders[String(key).toLowerCase()] = String(value);
+        });
+      } else if (result.headers && typeof result.headers === "object") {
+        for (const [key, value] of Object.entries(result.headers)) {
+          responseHeaders[key.toLowerCase()] = String(value);
+        }
+      }
+      return { result, bytes, responseHeaders };
+    })();
+    let outcome;
+    try {
+      if (this.#timeoutMs > 0) {
+        const timeout = new Promise((_resolve, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+            reject(new AnamnesisError(null, this.#scrub(timeoutMessage)));
+          }, this.#timeoutMs);
+        });
+        outcome = await Promise.race([operation, timeout]);
+      } else {
+        outcome = await operation;
+      }
+    } catch (error) {
+      if (timedOut) throw new AnamnesisError(null, this.#scrub(timeoutMessage));
+      if (error instanceof AnamnesisError) throw error;
+      throw this.#networkError(error);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    const { result, bytes, responseHeaders } = outcome;
+    const status = Number(result.status);
+    if (!Number.isInteger(status) || status < 100 || status > 599) {
+      throw new AnamnesisError(null, "invalid HTTP status in response");
+    }
+    if (status < 200 || status >= 300) {
+      const text = new TextDecoder().decode(bytes);
+      const parsed = parseJsonMaybe(text);
+      const message = extractErrorMessage(
+        status, parsed.ok ? parsed.value : null, text, result.statusText);
+      throw new AnamnesisError(
+        status,
+        this.#scrub(message) || STATUS_TEXT[status] || "request failed",
+        this.#scrub(parsed.ok ? parsed.value : (text.trim().slice(0, 4000) || null)),
+      );
+    }
+    return { data: bytes, headers: responseHeaders, status };
+  }
+
   // --- память ------------------------------------------------------------
 
   /** GET /health — публичная проверка состояния. */
@@ -710,6 +792,284 @@ export class AnamnesisClient {
     return this.#request("DELETE", "/code/repo", { params: { name } });
   }
 
+  // --- профиль и таймлайн ------------------------------------------------
+
+  /** GET /profile/slot?topic=&sub_topic=. */
+  async profileSlotGet(topic, subTopic) {
+    return this.#request("GET", "/profile/slot", {
+      params: { topic, sub_topic: subTopic },
+    });
+  }
+
+  /**
+   * POST /profile/slot — upsert значения слота.
+   * options: { kind?, confidence?, source?, sourceFactId? / source_fact_id? }.
+   */
+  async profileSlotSet(topic, subTopic, value, options = {}) {
+    const body = { topic, sub_topic: subTopic, value };
+    const opts = options && typeof options === "object" ? options : {};
+    if (opts.kind !== undefined) body.kind = opts.kind;
+    if (opts.confidence !== undefined) body.confidence = opts.confidence;
+    if (opts.source !== undefined) body.source = opts.source;
+    const sourceFactId = opts.sourceFactId !== undefined ? opts.sourceFactId : opts.source_fact_id;
+    if (sourceFactId !== undefined) body.source_fact_id = sourceFactId;
+    return this.#request("POST", "/profile/slot", { body });
+  }
+
+  /** DELETE /profile/slot?topic=&sub_topic=. */
+  async profileSlotDelete(topic, subTopic) {
+    return this.#request("DELETE", "/profile/slot", {
+      params: { topic, sub_topic: subTopic },
+    });
+  }
+
+  /**
+   * GET /profile — список слотов.
+   * options: { topic?, topicPrefix? / topic_prefix?, kind?, limit?, cursor?, order? }.
+   */
+  async profileList(options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const params = {
+      limit: opts.limit === undefined ? 200 : opts.limit,
+      order: opts.order || "asc",
+    };
+    if (opts.topic) params.topic = opts.topic;
+    const prefix = opts.topicPrefix !== undefined ? opts.topicPrefix : opts.topic_prefix;
+    if (prefix) params.topic_prefix = prefix;
+    if (opts.kind) params.kind = opts.kind;
+    if (opts.cursor) params.cursor = opts.cursor;
+    return this.#request("GET", "/profile", { params });
+  }
+
+  async profileGet(options = {}) {
+    return this.profileList(options);
+  }
+
+  /** DELETE /profile?topic= или ?all=true. */
+  async profileClear(topic = "", all = false) {
+    const params = {};
+    if (topic) params.topic = topic;
+    if (all) params.all = "true";
+    return this.#request("DELETE", "/profile", { params });
+  }
+
+  /**
+   * POST /timeline. Принимает объект события в camelCase или snake_case:
+   * { occurredAt/occurred_at, title, detail?, granularity?, source?, topic?,
+   *   factIds/fact_ids?, dedupeKey/dedupe_key? }.
+   */
+  async timelineAdd(event = {}) {
+    const e = event && typeof event === "object" ? event : {};
+    const occurred = e.occurredAt !== undefined ? e.occurredAt : e.occurred_at;
+    if (!occurred) throw new TypeError("timelineAdd: occurredAt/occurred_at is required");
+    if (!e.title) throw new TypeError("timelineAdd: title is required");
+    const body = { occurred_at: occurred, title: e.title, detail: e.detail || "" };
+    if (e.granularity !== undefined) body.granularity = e.granularity;
+    if (e.source !== undefined) body.source = e.source;
+    if (e.topic !== undefined) body.topic = e.topic;
+    const factIds = e.factIds !== undefined ? e.factIds : e.fact_ids;
+    if (factIds !== undefined) body.fact_ids = factIds;
+    const dedupe = e.dedupeKey !== undefined ? e.dedupeKey : e.dedupe_key;
+    if (dedupe !== undefined) body.dedupe_key = dedupe;
+    return this.#request("POST", "/timeline", { body });
+  }
+
+  /**
+   * GET /timeline. options: { from?/from_, to?, q?, source?, topic?,
+   * topicPrefix?, factId?, limit?, cursor?, order? }.
+   */
+  async timelineList(options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const params = {
+      limit: opts.limit === undefined ? 50 : opts.limit,
+      order: opts.order || "desc",
+    };
+    const from = opts.from !== undefined ? opts.from : opts.from_;
+    if (from) params.from = from;
+    for (const [key, value] of [["to", opts.to], ["q", opts.q],
+      ["source", opts.source], ["topic", opts.topic], ["cursor", opts.cursor]]) {
+      if (value !== undefined && value !== null && value !== "") params[key] = value;
+    }
+    const prefix = opts.topicPrefix !== undefined ? opts.topicPrefix : opts.topic_prefix;
+    if (prefix) params.topic_prefix = prefix;
+    const factId = opts.factId !== undefined ? opts.factId : opts.fact_id;
+    if (factId !== undefined && factId !== null) params.fact_id = factId;
+    return this.#request("GET", "/timeline", { params });
+  }
+
+  /** GET /timeline/event?id=. */
+  async timelineGet(id) {
+    return this.#request("GET", "/timeline/event", { params: { id } });
+  }
+
+  /** PATCH /timeline/event?id= — только переданные поля. */
+  async timelineUpdate(id, fields = {}) {
+    const f = fields && typeof fields === "object" ? fields : {};
+    const body = {};
+    const put = (key, value) => { if (value !== undefined) body[key] = value; };
+    if (f.occurredAt !== undefined) put("occurred_at", f.occurredAt);
+    if (f.occurred_at !== undefined) put("occurred_at", f.occurred_at);
+    for (const key of ["granularity", "title", "detail", "source", "topic"]) {
+      if (f[key] !== undefined) put(key, f[key]);
+    }
+    const factIds = f.factIds !== undefined ? f.factIds : f.fact_ids;
+    if (factIds !== undefined) put("fact_ids", factIds);
+    const dedupe = f.dedupeKey !== undefined ? f.dedupeKey : f.dedupe_key;
+    if (dedupe !== undefined) put("dedupe_key", dedupe);
+    return this.#request("PATCH", "/timeline/event", { params: { id }, body });
+  }
+
+  /** DELETE /timeline/event?id=. */
+  async timelineDelete(id) {
+    return this.#request("DELETE", "/timeline/event", { params: { id } });
+  }
+
+  // --- MemFS -------------------------------------------------------------
+
+  /** GET /memfs/tree. options: { prefix?, include?, limit?, offset? }. */
+  async memfsTree(options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    return this.#request("GET", "/memfs/tree", {
+      params: {
+        prefix: opts.prefix || "",
+        include: opts.include || "docs,service",
+        limit: opts.limit === undefined ? 500 : opts.limit,
+        offset: opts.offset === undefined ? 0 : opts.offset,
+      },
+    });
+  }
+
+  /** GET /memfs/file?path=&rev=. */
+  async memfsRead(path, rev = null) {
+    const params = { path };
+    if (rev !== null && rev !== undefined) params.rev = rev;
+    return this.#request("GET", "/memfs/file", { params });
+  }
+
+  /** PUT /memfs/file. options: { baseRev/base_rev?, force?, message? }. */
+  async memfsWrite(path, content, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const body = { content, force: Boolean(opts.force) };
+    const baseRev = opts.baseRev !== undefined ? opts.baseRev : opts.base_rev;
+    if (baseRev !== undefined && baseRev !== null) body.base_rev = baseRev;
+    if (opts.message !== undefined && opts.message !== null) body.message = opts.message;
+    return this.#request("PUT", "/memfs/file", { params: { path }, body });
+  }
+
+  /** DELETE /memfs/file. options: { baseRev/base_rev?, force?, message? }. */
+  async memfsDelete(path, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const params = { path, force: Boolean(opts.force), message: opts.message || "" };
+    const baseRev = opts.baseRev !== undefined ? opts.baseRev : opts.base_rev;
+    if (baseRev !== undefined && baseRev !== null) params.base_rev = baseRev;
+    return this.#request("DELETE", "/memfs/file", { params });
+  }
+
+  /** GET /memfs/history. options: { limit?, offset? }. */
+  async memfsHistory(path, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    return this.#request("GET", "/memfs/history", {
+      params: {
+        path,
+        limit: opts.limit === undefined ? 50 : opts.limit,
+        offset: opts.offset === undefined ? 0 : opts.offset,
+      },
+    });
+  }
+
+  /** GET /memfs/diff. options: { fromRev/from_rev?, toRev/to_rev?, contextLines? }. */
+  async memfsDiff(path, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const fromRev = opts.fromRev !== undefined ? opts.fromRev : opts.from_rev;
+    const toRev = opts.toRev !== undefined ? opts.toRev : opts.to_rev;
+    const contextLines = opts.contextLines !== undefined ? opts.contextLines : opts.context_lines;
+    return this.#request("GET", "/memfs/diff", {
+      params: {
+        path,
+        from_rev: fromRev === undefined ? 0 : fromRev,
+        to_rev: toRev === undefined ? 0 : toRev,
+        context_lines: contextLines === undefined ? 3 : contextLines,
+      },
+    });
+  }
+
+  /** POST /memfs/rollback. options: { baseRev/base_rev?, force?, message? }. */
+  async memfsRollback(path, toRev, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const body = { to_rev: toRev, force: Boolean(opts.force) };
+    const baseRev = opts.baseRev !== undefined ? opts.baseRev : opts.base_rev;
+    if (baseRev !== undefined && baseRev !== null) body.base_rev = baseRev;
+    if (opts.message !== undefined && opts.message !== null) body.message = opts.message;
+    return this.#request("POST", "/memfs/rollback", { params: { path }, body });
+  }
+
+  /** GET /memfs/search. options: { path?, limit? }. */
+  async memfsSearch(q, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    return this.#request("GET", "/memfs/search", {
+      params: {
+        q,
+        path: opts.path || "",
+        limit: opts.limit === undefined ? 20 : opts.limit,
+      },
+    });
+  }
+
+  /**
+   * GET /memfs/export.
+   * format="json" → JSON-ответ сервера.
+   * Бинарные форматы → { data: Uint8Array, content_type, filename, commit, tree_hash }.
+   */
+  async memfsExport(format = "json", scope = "docs") {
+    if (format === "json") {
+      return this.#request("GET", "/memfs/export", {
+        params: { format, scope },
+      });
+    }
+    const { data, headers } = await this.#requestRaw("GET", "/memfs/export", {
+      params: { format, scope },
+    });
+    const disposition = headers["content-disposition"] || "";
+    let filename = "";
+    if (disposition.includes("filename=")) {
+      filename = disposition.split("filename=")[1].trim().replace(/^"|"$/g, "");
+    }
+    return {
+      data,
+      content_type: headers["content-type"] || "",
+      filename,
+      commit: headers["x-memfs-commit"] || null,
+      tree_hash: headers["x-memfs-tree-hash"] || null,
+    };
+  }
+
+  /**
+   * POST /memfs/import.
+   * memfsImport([{ path, content }], { mode?, baseCommit?, force?, dryRun?, message? })
+   * или memfsImport({ files, mode, baseCommit, base_commit, dryRun, dry_run, ... }).
+   */
+  async memfsImport(filesOrOptions, options = {}) {
+    let files;
+    let opts;
+    if (Array.isArray(filesOrOptions)) {
+      files = filesOrOptions;
+      opts = options && typeof options === "object" ? options : {};
+    } else {
+      opts = filesOrOptions && typeof filesOrOptions === "object" ? filesOrOptions : {};
+      files = opts.files || [];
+    }
+    const body = {
+      files,
+      mode: opts.mode || "merge",
+      force: Boolean(opts.force),
+      dry_run: Boolean(opts.dryRun !== undefined ? opts.dryRun : opts.dry_run),
+    };
+    const baseCommit = opts.baseCommit !== undefined ? opts.baseCommit : opts.base_commit;
+    if (baseCommit !== undefined && baseCommit !== null) body.base_commit = baseCommit;
+    if (opts.message !== undefined && opts.message !== null) body.message = opts.message;
+    return this.#request("POST", "/memfs/import", { body });
+  }
+
   // --- платформа ---------------------------------------------------------
 
   /** GET /platform/whoami. */
@@ -835,6 +1195,27 @@ const SNAKE_ALIASES = {
   code_impact: "codeImpact",
   code_context: "codeContext",
   code_delete_repo: "codeDeleteRepo",
+  profile_slot_get: "profileSlotGet",
+  profile_slot_set: "profileSlotSet",
+  profile_slot_delete: "profileSlotDelete",
+  profile_list: "profileList",
+  profile_get: "profileGet",
+  profile_clear: "profileClear",
+  timeline_add: "timelineAdd",
+  timeline_list: "timelineList",
+  timeline_get: "timelineGet",
+  timeline_update: "timelineUpdate",
+  timeline_delete: "timelineDelete",
+  memfs_tree: "memfsTree",
+  memfs_read: "memfsRead",
+  memfs_write: "memfsWrite",
+  memfs_delete: "memfsDelete",
+  memfs_history: "memfsHistory",
+  memfs_diff: "memfsDiff",
+  memfs_rollback: "memfsRollback",
+  memfs_search: "memfsSearch",
+  memfs_export: "memfsExport",
+  memfs_import: "memfsImport",
   list_tenants: "listTenants",
   create_tenant: "createTenant",
   update_tenant: "updateTenant",

@@ -750,6 +750,120 @@ test("timer is cleared after a successful request (signal is not aborted later)"
   assert.equal(calls[0].signal.aborted, false);
 });
 
+// --- клиент: профиль, таймлайн и MemFS --------------------------------------
+
+test("profile and timeline methods build REST requests and snake_case aliases", async () => {
+  const { client, calls } = makeClient(
+    ok({ ok: true, version: 1 }), ok({ ok: true }), ok({ ok: true, items: [] }),
+    ok({ ok: true, deleted: 2 }), ok({ ok: true, id: 8 }), ok({ ok: true, items: [] }),
+    ok({ ok: true, action: "updated" }), ok({ ok: true, deleted: 1 }),
+  );
+  await client.profileSlotSet("user", "name", "Иван", {
+    kind: "string", confidence: 0.9, sourceFactId: 7,
+  });
+  assert.equal(pathOf(calls[0].url), "/profile/slot");
+  assert.deepEqual(calls[0].body, {
+    topic: "user", sub_topic: "name", value: "Иван", kind: "string",
+    confidence: 0.9, source_fact_id: 7,
+  });
+  await client.profileSlotGet("user", "name");
+  assert.deepEqual(queryOf(calls[1].url), { topic: "user", sub_topic: "name" });
+  await client.profileList({ topicPrefix: "user", limit: 10, order: "desc" });
+  assert.deepEqual(queryOf(calls[2].url), {
+    limit: "10", order: "desc", topic_prefix: "user",
+  });
+  await client.profileClear("", true);
+  assert.equal(pathOf(calls[3].url), "/profile");
+  assert.deepEqual(queryOf(calls[3].url), { all: "true" });
+  await client.timelineAdd({
+    occurredAt: "2026-03-01", title: "Событие", factIds: [3], dedupeKey: "ev-1",
+  });
+  assert.equal(pathOf(calls[4].url), "/timeline");
+  assert.deepEqual(calls[4].body, {
+    occurred_at: "2026-03-01", title: "Событие", detail: "", fact_ids: [3],
+    dedupe_key: "ev-1",
+  });
+  await client.timelineList({
+    from: "2026-01-01", to: "2026-12-31", topicPrefix: "a", factId: 3,
+  });
+  assert.deepEqual(queryOf(calls[5].url), {
+    limit: "50", order: "desc", from: "2026-01-01", to: "2026-12-31",
+    topic_prefix: "a", fact_id: "3",
+  });
+  await client.timelineUpdate(8, { title: "Новое", factIds: [], topic: "" });
+  assert.equal(pathOf(calls[6].url), "/timeline/event");
+  assert.deepEqual(queryOf(calls[6].url), { id: "8" });
+  assert.deepEqual(calls[6].body, { title: "Новое", topic: "", fact_ids: [] });
+  await client.timelineDelete(8);
+  assert.deepEqual(queryOf(calls[7].url), { id: "8" });
+  // snake_case-алиасы указывают на те же функции
+  assert.equal(client.profile_slot_get, client.profileSlotGet);
+  assert.equal(client.timeline_add, client.timelineAdd);
+  assert.equal(client.profile_get, client.profileGet);
+  assert.equal(typeof client.profile_list, "function");
+});
+
+test("MemFS methods: write/read/import JSON and binary export", async () => {
+  const { client, calls } = makeClient(
+    ok({ ok: true, action: "created", rev: 1 }),
+    ok({ ok: true, content: "x" }),
+    ok({ ok: true, action: "noop" }),
+    ok({ ok: true, action: "deleted" }),
+    ok({ ok: true, files: {} }),
+  );
+  await client.memfsWrite("topics/a.md", "текст", {
+    baseRev: 2, message: "msg",
+  });
+  assert.equal(pathOf(calls[0].url), "/memfs/file");
+  assert.equal(queryOf(calls[0].url).path, "topics/a.md");
+  assert.deepEqual(calls[0].body, {
+    content: "текст", force: false, base_rev: 2, message: "msg",
+  });
+  await client.memfsRead("topics/a.md", 3);
+  assert.deepEqual(queryOf(calls[1].url), { path: "topics/a.md", rev: "3" });
+  await client.memfsImport(
+    [{ path: "topics/b.md", content: "y" }],
+    { mode: "replace", baseCommit: 4, dryRun: true },
+  );
+  assert.equal(pathOf(calls[2].url), "/memfs/import");
+  assert.deepEqual(calls[2].body, {
+    files: [{ path: "topics/b.md", content: "y" }], mode: "replace",
+    force: false, dry_run: true, base_commit: 4,
+  });
+  await client.memfsDelete("topics/c.md", { baseRev: 1, message: "gone" });
+  assert.equal(calls[3].method, "DELETE");
+  assert.equal(queryOf(calls[3].url).base_rev, "1");
+  await client.memfsExport("json", "all");
+  assert.equal(pathOf(calls[4].url), "/memfs/export");
+  assert.deepEqual(queryOf(calls[4].url), { format: "json", scope: "all" });
+  // Бинарный экспорт использует #requestRaw и не пытается парсить tar как JSON.
+  const payload = new TextEncoder().encode("fake-tar-bytes");
+  const binaryClient = new AnamnesisClient({
+    baseUrl: BASE,
+    token: TOKEN,
+    timeoutMs: 1000,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({
+        "Content-Type": "application/gzip",
+        "Content-Disposition": 'attachment; filename="memfs-default.git.tar.gz"',
+        "X-Memfs-Commit": "12",
+        "X-Memfs-Tree-Hash": "abc",
+      }),
+      arrayBuffer: async () => payload.buffer.slice(0),
+    }),
+  });
+  const bin = await binaryClient.memfsExport("git-bare-tar");
+  assert.equal(bin.filename, "memfs-default.git.tar.gz");
+  assert.equal(bin.content_type, "application/gzip");
+  assert.equal(bin.commit, "12");
+  assert.equal(bin.tree_hash, "abc");
+  assert.deepEqual([...bin.data], [...payload]);
+  assert.equal(client.memfs_read, client.memfsRead);
+  assert.equal(client.memfs_write, client.memfsWrite);
+});
+
 // --- коннекторы: вспомогательное -------------------------------------------
 
 const createdDirs = [];

@@ -20,6 +20,12 @@ os.environ.pop("CONTEXTD_EMBED_URL", None)
 #   CONTEXTD_BACKEND=postgres CONTEXTD_TEST_PG_DSN=... pytest tests/test_postgres_backend.py
 if os.environ.get("CONTEXTD_BACKEND") == "postgres":
     os.environ.setdefault("CONTEXTD_PG_DSN", os.environ.get("CONTEXTD_TEST_PG_DSN", ""))
+    from urllib.parse import unquote, urlsplit
+    _pg_name = unquote(urlsplit(os.environ.get("CONTEXTD_PG_DSN", "")).path).lstrip("/")
+    if _pg_name in ("", "contextd", "postgres") or "test" not in _pg_name:
+        raise RuntimeError(
+            "refusing destructive PostgreSQL tests: database name must contain "
+            f"'test' (got {_pg_name!r}); use CONTEXTD_TEST_PG_DSN")
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -30,6 +36,13 @@ import contextd  # noqa: E402
 def _wipe() -> None:
     con = contextd._conn()
     try:
+        con.execute("DELETE FROM timeline_fact")
+        con.execute("DELETE FROM timeline_event")
+        con.execute("DELETE FROM profile_slot")
+        con.execute("DELETE FROM memfs_block")
+        con.execute("DELETE FROM memfs_revision")
+        con.execute("DELETE FROM memfs_commit")
+        con.execute("DELETE FROM memfs_doc")
         con.execute("DELETE FROM facts")
         con.execute("DELETE FROM fact_keys")
         con.execute("DELETE FROM fact_entity")
@@ -66,6 +79,7 @@ def _wipe() -> None:
             "SELECT 1 FROM platform_tenant WHERE slug='default'").fetchone():
             contextd._seed_platform(con)
         con.execute("DELETE FROM meta WHERE key LIKE 'llm_dream%'")
+        con.execute("DELETE FROM meta WHERE key LIKE 'memfs:%'")
         try:
             con.execute("DELETE FROM fact_vec")
         except Exception:

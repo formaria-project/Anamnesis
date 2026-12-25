@@ -10,6 +10,8 @@ Environment:
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import sys
@@ -164,6 +166,115 @@ TOOLS = [
         },
     },
     {
+        "name": "memory_profile",
+        "description": (
+            "Structured profile slots (topic, sub_topic, value, confidence, "
+            "source, version). Separate from facts: slots do not decay and are "
+            "not rewritten by consolidation. Actions: list, get, set, delete, clear."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string",
+                           "enum": ["list", "get", "set", "delete", "clear"]},
+                "topic": {"type": "string"},
+                "sub_topic": {"type": "string"},
+                "value": {"type": "string"},
+                "kind": {"type": "string"},
+                "confidence": {"type": "number"},
+                "source": {"type": "string"},
+                "source_fact_id": {"type": "integer"},
+                "topic_prefix": {"type": "string"},
+                "limit": {"type": "integer"},
+                "cursor": {"type": "string"},
+                "order": {"type": "string", "enum": ["asc", "desc"]},
+                "all": {"type": "boolean", "description": "For clear: wipe all profile slots"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "memory_timeline",
+        "description": (
+            "Dated timeline events with granularity and optional links to facts. "
+            "Events are not facts and do not decay. Actions: list, get, add, "
+            "update, delete. Time filters 'from'/'to' are ISO dates/timestamps."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string",
+                           "enum": ["list", "get", "add", "update", "delete"]},
+                "id": {"type": "integer"},
+                "occurred_at": {"type": "string"},
+                "granularity": {"type": "string",
+                                "enum": ["year", "month", "day", "hour", "minute", "second"]},
+                "title": {"type": "string"},
+                "detail": {"type": "string"},
+                "source": {"type": "string"},
+                "topic": {"type": "string"},
+                "topic_prefix": {"type": "string"},
+                "fact_ids": {"type": "array", "items": {"type": "integer"}},
+                "dedupe_key": {"type": "string"},
+                "from": {"type": "string"},
+                "to": {"type": "string"},
+                "q": {"type": "string"},
+                "fact_id": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "cursor": {"type": "string"},
+                "order": {"type": "string", "enum": ["asc", "desc"]},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "memory_fs",
+        "description": (
+            "MemFS: database-authoritative markdown memory (profile.md, "
+            "profile/**, topics/**, timeline/**). write returns canonical markdown "
+            "with block ids; existing files need base_rev unless force is true. "
+            "Actions: tree, read, write, delete, search, history, diff, rollback, "
+            "export, import. export returns base64 for binary formats; import can "
+            "take files or a base64 tar/zip archive."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string",
+                           "enum": ["tree", "read", "write", "delete", "search",
+                                    "history", "diff", "rollback", "export", "import"]},
+                "path": {"type": "string"},
+                "prefix": {"type": "string"},
+                "include": {"type": "string"},
+                "limit": {"type": "integer"},
+                "offset": {"type": "integer"},
+                "rev": {"type": "integer"},
+                "from_rev": {"type": "integer"},
+                "to_rev": {"type": "integer"},
+                "context_lines": {"type": "integer"},
+                "content": {"type": "string"},
+                "base_rev": {"type": "integer"},
+                "force": {"type": "boolean"},
+                "message": {"type": "string"},
+                "q": {"type": "string"},
+                "format": {"type": "string",
+                           "enum": ["json", "tar", "tar.gz", "zip", "git-bare-tar"]},
+                "scope": {"type": "string", "enum": ["docs", "all"]},
+                "files": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"},
+                                   "content": {"type": "string"}},
+                    "required": ["path", "content"]}},
+                "mode": {"type": "string", "enum": ["merge", "replace"]},
+                "base_commit": {"type": "integer"},
+                "dry_run": {"type": "boolean"},
+                "archive_base64": {"type": "string"},
+                "content_type": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
         "name": "platform_whoami",
         "description": "Show the tenant, role, scopes and auth mode of the configured token.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -183,6 +294,24 @@ def _call(method: str, path: str, body=None, params=None):
         req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _call_raw(method: str, path: str, body=None, params=None,
+              raw_body: bytes | None = None, content_type: str | None = None):
+    url = URL + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    if raw_body is not None:
+        data = raw_body
+    else:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    if TOKEN:
+        req.add_header("X-Context-Token", TOKEN)
+    if data is not None:
+        req.add_header("Content-Type", content_type or "application/json")
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        return resp.read(), {str(k).lower(): str(v) for k, v in resp.headers.items()}
 
 
 def _dispatch(name: str, args: dict) -> str:
@@ -321,6 +450,169 @@ def _dispatch(name: str, args: dict) -> str:
             raise ValueError(
                 "code_navigate action: repos|status|search|outline|definition|"
                 "symbol|references|callgraph|impact|context")
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+    if name == "memory_profile":
+        action = str(args.get("action") or "").strip().lower()
+        if action == "list":
+            params = {}
+            for key in ("topic", "topic_prefix", "kind", "cursor", "order"):
+                if args.get(key) not in (None, ""):
+                    params[key] = args[key]
+            if args.get("limit") is not None:
+                params["limit"] = int(args["limit"])
+            res = _call("GET", "/profile", params=params)
+        elif action == "get":
+            res = _call("GET", "/profile/slot", params={
+                "topic": args["topic"], "sub_topic": args["sub_topic"]})
+        elif action == "set":
+            body = {"topic": args["topic"], "sub_topic": args["sub_topic"],
+                    "value": args["value"]}
+            for key in ("kind", "confidence", "source", "source_fact_id"):
+                if key in args and args[key] is not None:
+                    body[key] = args[key]
+            res = _call("POST", "/profile/slot", body=body)
+        elif action == "delete":
+            res = _call("DELETE", "/profile/slot", params={
+                "topic": args["topic"], "sub_topic": args["sub_topic"]})
+        elif action == "clear":
+            params = {}
+            if args.get("topic"):
+                params["topic"] = args["topic"]
+            if args.get("all"):
+                params["all"] = "true"
+            res = _call("DELETE", "/profile", params=params)
+        else:
+            raise ValueError("memory_profile action: list|get|set|delete|clear")
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+    if name == "memory_timeline":
+        action = str(args.get("action") or "").strip().lower()
+        if action == "list":
+            params = {}
+            for key in ("from", "to", "q", "source", "topic", "topic_prefix",
+                        "cursor", "order"):
+                if args.get(key) not in (None, ""):
+                    params[key] = args[key]
+            for key in ("fact_id", "limit"):
+                if args.get(key) is not None:
+                    params[key] = int(args[key])
+            res = _call("GET", "/timeline", params=params)
+        elif action == "get":
+            res = _call("GET", "/timeline/event", params={"id": int(args["id"])})
+        elif action == "add":
+            body = {"occurred_at": args["occurred_at"], "title": args["title"],
+                    "detail": args.get("detail", "")}
+            for key in ("granularity", "source", "topic", "fact_ids", "dedupe_key"):
+                if key in args and args[key] is not None:
+                    body[key] = args[key]
+            res = _call("POST", "/timeline", body=body)
+        elif action == "update":
+            body = {}
+            for key in ("occurred_at", "granularity", "title", "detail", "source",
+                        "topic", "fact_ids", "dedupe_key"):
+                if key in args and args[key] is not None:
+                    body[key] = args[key]
+            res = _call("PATCH", "/timeline/event", params={"id": int(args["id"])},
+                        body=body)
+        elif action == "delete":
+            res = _call("DELETE", "/timeline/event", params={"id": int(args["id"])})
+        else:
+            raise ValueError("memory_timeline action: list|get|add|update|delete")
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+    if name == "memory_fs":
+        action = str(args.get("action") or "").strip().lower()
+        path = args.get("path", "")
+        if action == "tree":
+            params = {"prefix": args.get("prefix", ""),
+                      "include": args.get("include", "docs,service"),
+                      "limit": int(args.get("limit", 500)),
+                      "offset": int(args.get("offset", 0))}
+            res = _call("GET", "/memfs/tree", params=params)
+        elif action == "read":
+            params = {"path": path}
+            if args.get("rev") is not None:
+                params["rev"] = int(args["rev"])
+            res = _call("GET", "/memfs/file", params=params)
+        elif action == "write":
+            body = {"content": args["content"], "force": bool(args.get("force", False))}
+            if args.get("base_rev") is not None:
+                body["base_rev"] = int(args["base_rev"])
+            if args.get("message") is not None:
+                body["message"] = args["message"]
+            res = _call("PUT", "/memfs/file", params={"path": path}, body=body)
+        elif action == "delete":
+            params = {"path": path, "force": bool(args.get("force", False)),
+                      "message": args.get("message", "")}
+            if args.get("base_rev") is not None:
+                params["base_rev"] = int(args["base_rev"])
+            res = _call("DELETE", "/memfs/file", params=params)
+        elif action == "search":
+            res = _call("GET", "/memfs/search", params={
+                "q": args.get("q", ""), "path": path,
+                "limit": int(args.get("limit", 20))})
+        elif action == "history":
+            res = _call("GET", "/memfs/history", params={
+                "path": path, "limit": int(args.get("limit", 50)),
+                "offset": int(args.get("offset", 0))})
+        elif action == "diff":
+            res = _call("GET", "/memfs/diff", params={
+                "path": path, "from_rev": int(args.get("from_rev", 0)),
+                "to_rev": int(args.get("to_rev", 0)),
+                "context_lines": int(args.get("context_lines", 3))})
+        elif action == "rollback":
+            body = {"to_rev": int(args["to_rev"]),
+                    "force": bool(args.get("force", False))}
+            if args.get("base_rev") is not None:
+                body["base_rev"] = int(args["base_rev"])
+            if args.get("message") is not None:
+                body["message"] = args["message"]
+            res = _call("POST", "/memfs/rollback", params={"path": path}, body=body)
+        elif action == "export":
+            raw, headers = _call_raw("GET", "/memfs/export", params={
+                "format": args.get("format", "json"),
+                "scope": args.get("scope", "docs")})
+            if len(raw) > 2 * 1024 * 1024:
+                raise ValueError("export is larger than 2 MiB; use HTTP /memfs/export")
+            disposition = headers.get("content-disposition", "")
+            filename = ""
+            if "filename=" in disposition:
+                filename = disposition.split("filename=", 1)[1].strip().strip('"')
+            return json.dumps({
+                "filename": filename,
+                "content_type": headers.get("content-type", ""),
+                "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+                "base64": base64.b64encode(raw).decode("ascii"),
+                "commit": headers.get("x-memfs-commit"),
+                "tree_hash": headers.get("x-memfs-tree-hash"),
+            }, ensure_ascii=False, separators=(",", ":"))
+        elif action == "import":
+            params = {
+                "mode": args.get("mode", "merge"),
+                "force": bool(args.get("force", False)),
+                "dry_run": bool(args.get("dry_run", False)),
+                "message": args.get("message", ""),
+            }
+            if args.get("base_commit") is not None:
+                params["base_commit"] = int(args["base_commit"])
+            if args.get("archive_base64"):
+                data = base64.b64decode(args["archive_base64"], validate=True)
+                ctype = args.get("content_type") or "application/zip"
+                raw, _h = _call_raw("POST", "/memfs/import", params=params,
+                                    raw_body=data, content_type=ctype)
+                res = json.loads(raw.decode("utf-8"))
+            else:
+                res = _call("POST", "/memfs/import", body={
+                    "files": args.get("files") or [],
+                    "mode": args.get("mode", "merge"),
+                    "force": bool(args.get("force", False)),
+                    "dry_run": bool(args.get("dry_run", False)),
+                    "message": args.get("message", ""),
+                    **({"base_commit": int(args["base_commit"])}
+                       if args.get("base_commit") is not None else {}),
+                })
+        else:
+            raise ValueError(
+                "memory_fs action: tree|read|write|delete|search|history|diff|"
+                "rollback|export|import")
         return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
     if name == "platform_whoami":
         return json.dumps(_call("GET", "/platform/whoami"),
