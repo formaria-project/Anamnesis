@@ -134,6 +134,8 @@ TTL по умолчанию ставится только для «состоя�
 | `ent_w` | 0.8 | 0–5 | вес канала сущностей |
 | `rare_w` | 1.0 | 0–3 | вес канала редких термов (0 — выключить) |
 | `rare_df` | 20 | 1–5000 | до скольких записей терм считается указателем |
+| `graph_w` | `CONTEXTD_GRAPH_W` (0) | 0–3 | вес графового канала; 0 — канал не выполняется вовсе |
+| `graph_hops` | `CONTEXTD_GRAPH_HOPS` (2) | 1–4 | глубина BFS графового канала |
 | `prio_w` | 1.0 | 0–1 | амплитуда множителя приоритета: 0 — `priority` не влияет |
 | `temporal_w` | 0.03 | 0–0.08 | сила свежести как доля лучшего совпадения |
 | `recency_w` | 0.0 | 0–2 | буст свежести (выключен) |
@@ -148,9 +150,11 @@ TTL по умолчанию ставится только для «состоя�
 
 Погашенные записи (`invalid_at IS NOT NULL`) в обычную выдачу не идут: их место
 заняла новая версия того же решения. Из базы они не исчезают — `as_of=` и
-`include_superseded=true` достают историю. Гасятся только `decision`,
-`constraint` и `settings`; `fact` не гасится никогда — два верных факта с
-похожей формулировкой (БП на 450 и 1200 Вт) это не «устарело».
+`include_superseded=true` достают историю. Эвристика near-dup/semantic сама
+гасит только `decision`, `constraint` и `settings`; `fact` она не гасит — два
+верных факта с похожей формулировкой (БП на 450 и 1200 Вт) это не «устарело».
+Явно погасить `fact` могут только LLM `UPDATE`/`DELETE` по проверенному
+кандидату, `POST /verify outdated` или решение по конфликту `keep_a`/`keep_b`.
 
 Протухшие (`expires_at` в прошлом) скрыты так же по умолчанию: TTL, который не
 фильтрует выдачу, — это декорация, а не срок жизни. `include_expired=true` нужен
@@ -182,7 +186,7 @@ TTL по умолчанию ставится только для «состоя�
   "temporal_w": 0.03,
   "matched": true,
   "reason": "ok",
-  "channels": {"fts": 9, "vector": 8, "entity": 1},
+  "channels": {"fts": 9, "vector": 8, "entity": 1, "rare": 2, "graph": 0},
   "vectors": true
 }
 ```
@@ -197,6 +201,12 @@ TTL по умолчанию ставится только для «состоя�
 попалось». Поле `ent: 1` у записи означает, что она пришла каналом сущностей:
 это точное совпадение идентификатора, и `recall_hook` пропускает такой хит мимо
 порога `min_score`.
+
+`graph_w > 0` включает дополнительный графовый канал (по умолчанию выключен):
+`channels.graph` — сколько фактов он достиг, `items[].graph_hops` — кратчайшее
+расстояние в графе (0 у фактов, найденных только основными каналами или при
+выключенном канале). Семантика, ограничения хабов и backfill — в
+[graph-llm.md](graph-llm.md).
 
 `temporal` — сила свежести по бакетам: 1.00 у новой записи, 0.05 у самой старой,
 шаг 0.05. Это не отдельный канал, а надбавка внутри RRF весом `temporal_w`
@@ -486,9 +496,70 @@ GET /consolidation?limit=50&action=semantic-duplicate
 
 ## GET /conflicts
 
-Противоречия как объект: пары живых записей с похожим смыслом и разными
-числами (создаются консолидацией, `kind=contradicts`). Ответ: `items[{link_id,
-confidence, a:{id,topic,kind,text}, b:{…}}]`.
+Карточки конфликтов из `fact_conflict`. Параметры `limit` (1…200) и
+`status=open|resolved|dismissed|all` (по умолчанию `open`; открытые пары с уже
+погашенным фактом в текущую выдачу не попадают). Ответ:
+`items[{id, link_id, status, source, confidence, note, resolution,
+resolution_note, created_at, updated_at, resolved_at, a:{id,topic,kind,text,
+invalid_at}, b:{…}}]`. `link_id` сохранён для совместимости; `id` — id
+карточки для решения.
+
+## POST /conflicts/{id}/resolve
+
+Тело `{"action": "keep_a|keep_b|both|dismiss", "note": "…"}`.
+`keep_a`/`keep_b` мягко погашают проигравшего (`invalid_at`,
+`superseded_by=победитель`) и добавляют связь `supersedes`; `both` оставляет
+оба факта; `dismiss` закрывает карточку без изменения фактов. Повторное
+решение по закрытой карточке — `409`, неизвестное действие — `400`. Решение
+пишется в `/consolidation` (`conflict-resolve`). Подробности и гарантии —
+[graph-llm.md](graph-llm.md).
+
+## Граф знаний
+
+Все эндпоинты требуют токен; обходы ограничены 1…4 шагами. Полное описание
+модели и примеров — [graph-llm.md](graph-llm.md).
+
+| Эндпоинт | Параметры/тело | Ответ/смысл |
+|---|---|---|
+| `GET /graph/search` | `q`, `kind`, `limit` | Узлы по имени/ключу с `degree` |
+| `GET /graph/node/{id}` | `limit` | Узел, факт (для fact-узла), входящие/исходящие рёбра с соседями |
+| `GET /graph/neighbors` | `id`, `hops=1`, `limit=50`, `directed=false`, `relation` | BFS-соседи с `distance`, `via_node`, `via_edge_kind`, `via_confidence` |
+| `GET /graph/path` | `src`, `dst`, `max_hops=4`, `directed=false`, `relation` | `found`, `distance`, `node_ids`, `edges`, `nodes` |
+| `GET /graph/facts` | `id`, `limit`, `include_invalid` | Факты, связанные с узлом |
+| `GET /graph/stats` | — | Узлы/рёбра по типам, `pending_facts`, `open_conflicts` |
+| `POST /graph/backfill` | `max_batches=5` | Идемпотентный backfill, `{indexed,batches,left,links}` |
+| `POST /graph/node` | `{name, kind}` | Создать/обновить сущностный узел |
+| `POST /graph/edge` | `{src, dst, kind, confidence, evidence}` | Ребро; `src`/`dst` — имя или `fact:<id>`; между фактами зеркалится в `fact_link` |
+| `DELETE /graph/edge?id=` | — | Мягко снять ребро (`invalid_at`); зеркальный `fact_link` тоже |
+
+Типы рёбер: `related`, `supports`, `contradicts`, `supersedes`, `duplicate_of`,
+`depends_on`, `part_of`, `causes`, `derived_from`, `manual` (и
+автогенерируемый `mentions`). `GET /recall` принимает `graph_w` и `graph_hops`
+(см. выше); по умолчанию графовый канал выключен.
+
+## LLM-консолидация
+
+LLM выключена без `CONTEXTD_LLM_URL` + `CONTEXTD_LLM_MODEL`; тогда
+`/llm/consolidate` и `/llm/dream` возвращают `503`. Полный контракт, env,
+ADD/UPDATE/DELETE/NOOP, Dream и гарантии — [graph-llm.md](graph-llm.md).
+
+| Эндпоинт | Параметры/тело | Ответ/смысл |
+|---|---|---|
+| `GET /llm/status` | — | `enabled`, `auto`, модель, очередь, последнее задание; без ключа/URL |
+| `GET /llm/jobs` | `limit`, `state`, `kind` | История заданий с разобранным `result` (аудит) |
+| `POST /llm/consolidate` | `fact_id`, `dry_run=false` | Решение по одному факту; `dry_run=true` только план, без изменений/задания |
+| `POST /llm/dream` | `dry_run=false` | Один Dream-проход по очередной теме; `dry_run=true` только предложения |
+
+Автоматическая очередь: при включённой LLM и `CONTEXTD_LLM_AUTO=1`
+`/remember`, `/remember_bulk` и ingest ставят `consolidate`-задание для
+подходящих действий/типов. Worker выполняет задания последовательно, при
+ошибке делает retry с backoff (5, 10, 20… до 300 с, не более
+`CONTEXTD_LLM_MAX_ATTEMPTS`), состояние и `result` видны в `/llm/jobs`.
+`DELETE`/`UPDATE` — только мягкое погашение (`invalid_at`), без физического
+удаления; `DELETE` гасит только новую запись, а `UPDATE` требует живых
+`target_ids` из кандидатов и `confidence >= CONTEXTD_LLM_MIN_CONF`.
+Dream создаёт выводы только с ≥2 свидетельствами и не переписывает старые
+факты; конфликты от LLM всегда остаются открытыми для решения человеком.
 
 ## GET /stale
 

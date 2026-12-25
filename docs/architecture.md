@@ -109,6 +109,38 @@ Nextcloud / inbox    ──► ctxagent :8091   ──► чанки ~1100 си�
 Индексаторы инкрементальны: хеш файла/сессии в `*.state.json`, при изменении старые
 чанки удаляются через `DELETE /forget?id=` и заливаются новые.
 
+### 5. Граф знаний и LLM-консолидация
+
+```
+POST /remember / ingest → факт, fact_entity, fact_link
+                              │ (та же транзакция)
+                              ▼
+                      graph_node (fact/entity) ── mentions ── graph_edge
+                              ▲                                   ▲
+             POST /graph/edge │              fact_link ──── типизированные рёбра
+                              │                                   │
+                         GET /graph/*  (BFS/path/facts)      GET /recall?graph_w>0
+
+новая запись → llm_job(new) → _llm_worker → модель (OpenAI-compatible)
+                                  │
+                    строгая проверка id/типа/confidence
+                                  ▼
+              ADD / UPDATE / DELETE / NOOP (мягкое погашение)
+              relations/conflicts → fact_link + graph_edge + fact_conflict
+
+Dream по расписанию → тема/батч → insights (≥2 evidence) ── _remember_one
+                                            └── derived_from → graph/fact_link
+```
+
+Модуль `server/contextd.py` владеет транзакциями и проверками; отдельный
+`server/llm_consolidator.py` только формирует сообщения и разбирает ответ
+OpenAI-совместимого провайдера. Модель не имеет доступа к БД и не исполняет
+сырой вывод. `graph_node`, `graph_edge`, `fact_conflict`, `llm_job` создаются
+идемпотентно в SQLite и PostgreSQL. Графовый сигнал recall выключен по
+умолчанию (`graph_w=0`), LLM выключена без `CONTEXTD_LLM_URL` +
+`CONTEXTD_LLM_MODEL`; это аддитивные возможности. Детали модели, API и
+гарантий — в [graph-llm.md](graph-llm.md).
+
 ## Сервисы вокруг (на этом сервере)
 
 | Порт | Сервис | Роль в памяти |

@@ -121,6 +121,41 @@ CREATE VIRTUAL TABLE fact_vec USING vec0(
 не идёт: «sqlite» или «contextd» есть везде и ничего не различает. Порог — жёсткое
 число в SQL, а не вычисляемый вживую max-df: один запрос дешевле подзапроса.
 
+## Граф, конфликты и LLM-аудит
+
+Следующие таблицы добавлены аддитивно (одинаково в SQLite и PostgreSQL; в
+PostgreSQL — в `pg_store.py`, в SQLite — в `SCHEMA`):
+
+| Таблица | Назначение | Ключевые поля/инварианты |
+|---|---|---|
+| `graph_node` | Типизированные узлы фактов и сущностей | `key UNIQUE` (`fact:<id>` / `entity:<нормализованное имя>`), `kind`, `fact_id` (UNIQUE partial для узлов фактов) |
+| `graph_edge` | Направленные рёбра с провенансом | `UNIQUE(src_id,dst_id,kind,fact_id)`, `confidence`, `evidence`, `invalid_at` |
+| `fact_conflict` | Карточка конфликта пары фактов | `pair_key UNIQUE`, `fact_a`, `fact_b`, `status`, `source`, `confidence`, `resolution`, `resolved_at` |
+| `llm_job` | Очередь и аудит LLM-заданий | `kind`, `fact_id`, `state`, `tries`, `next_try_at`, `err`, `result` (JSON) |
+
+Инварианты графа:
+
+- у каждого живого/исторического факта, проиндексированного графом, есть узел
+  `fact:<id>`; `pending_facts` в `GET /graph/stats` — сколько ещё не
+  проиндексировано;
+- `mentions` — производные от `fact_entity`; `fact_link` между фактами
+  зеркалится в `graph_edge` с `fact_id=0`; ручные/LLM-рёбра между фактами идут
+  через тот же `_link_upsert`;
+- `/forget`, `/source/forget`, `/dedupe` и `_purge_facts` удаляют узлы/рёбра
+  исчезнувших фактов и связанные карточки конфликтов;
+- `_graph_backfill()` идемпотентно достраивает узлы/mentions и после обхода
+  зеркалит активные `fact_link`; его можно безопасно запускать повторно.
+
+`fact_conflict` не заменяет `fact_link`: связь `contradicts` — исторический
+факт обнаружения, карточка — объект со статусом/решением. Старые
+`contradicts`-связи получают карточки при старте через `_conflicts_backfill()`;
+повторный детектор не переоткрывает `resolved`/`dismissed`.
+
+`llm_job.result` хранит только валидированное решение (операция, причина,
+id кандидатов, применённые связи), а не сырой ответ провайдера; ключ API и
+URL с query в таблицу не попадают. `meta` также хранит `llm_dream_topic_cursor`
+и offset-ы ротации Dream. Подробности — [graph-llm.md](graph-llm.md).
+
 ## Почему так
 
 - **`priority` в `facts`, не отдельной таблицей.** Приоритет нужен на каждом

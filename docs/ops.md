@@ -95,6 +95,41 @@ journalctl -u contextd | grep recall_hook | tail -5   # n, длина запро
 Известные безопасные диапазоны: `fts_w` 0.15–0.5 (ниже 0.15 роняет gold-кейс),
 `max_chars` 200–400, `per_topic` 2–3, `budget` 350–800.
 
+### Граф и LLM: что проверить после обновления
+
+1. После рестарта новые таблицы создаются сами. Старые факты достраивает
+   фоновый `_graph_backfill_loop` (порции по `CONTEXTD_GRAPH_BACKFILL_BATCH`,
+   пауза между порциями ~2 с, пока `pending_facts` не станет 0). На большой
+   базе это занимает время и немного CPU; прогресс —
+   `GET /graph/stats` (`pending_facts`, `nodes`, `edges`). Ускорить/повторить:
+   `POST /graph/backfill?max_batches=20`. Отключить фон:
+   `CONTEXTD_GRAPH_AUTO_BACKFILL=0` (тогда только ручной вызов).
+2. Графовый канал recall по умолчанию выключен. Включайте осознанно:
+   `CONTEXTD_GRAPH_W=0.2…0.3`, `CONTEXTD_GRAPH_HOPS=2`; сравните `hits@5/MRR`
+   на `bench/gold-200.json` до/после на своей базе. `graph_w` можно передать
+   только на один запрос для пилотного замера. Ограничители от хабов:
+   `CONTEXTD_GRAPH_MAX_DEGREE` (250), `CONTEXTD_GRAPH_MAX_FRONTIER` (250) —
+   уменьшайте при избыточной задержке, но тогда часть связей будет не достигнута.
+   `graph_w=0` гарантированно не запускает графовый запрос.
+3. LLM выключена, пока не заданы `CONTEXTD_LLM_URL` и `CONTEXTD_LLM_MODEL`.
+   Проверка без записи: `POST /llm/consolidate?fact_id=<id>&dry_run=true` и
+   `POST /llm/dream?dry_run=true`. Затем статус — `GET /llm/status`:
+   `enabled`, `queue`, `last_job`. Первый реальный запуск лучше делать на
+   одном факте, а не включать `CONTEXTD_LLM_AUTO=1` на потоке.
+4. Аудит решений: `GET /llm/jobs`, `GET /consolidation?action=llm-update`
+   (`llm-add`, `llm-delete`, `llm-dream`, `conflict-resolve`), `GET /conflicts`.
+   Автоочередь отключается `CONTEXTD_LLM_AUTO=0` (ручные вызовы останутся),
+   полное отключение — удалением URL/модели; оба изменения читаются при
+   рестарте сервиса.
+5. Dream по умолчанию раз в сутки (`CONTEXTD_LLM_DREAM_EVERY=86400`); для
+   ручной проверки используйте `POST /llm/dream` или уменьшите интервал в
+   тестовом контексте. Он не удаляет факты и не закрывает конфликты; новые
+   выводы имеют `source='llm-dream'` и связи `derived_from` к свидетельствам.
+6. Бэкапы и миграции остаются прежними: новые таблицы входят в `pg_dump`/
+   снимок SQLite. Перед большим backfill/включением LLM сделайте обычный
+   бэкап; откат кода безопасен — старый код просто не читает новые таблицы.
+   Подробный контракт — [graph-llm.md](graph-llm.md).
+
 ## Тесты и CI
 
 Тесты гоняются локально и на GitHub; на Forgejo автозапуска нет, и это осознанно.
