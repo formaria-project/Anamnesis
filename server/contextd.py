@@ -27,6 +27,13 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from llm_consolidator import (
+    ChatClient as LLMChatClient,
+    LLMError,
+    dream_messages,
+    intake_messages,
+)
+
 DB_PATH = os.environ.get("CONTEXTD_DB", "/srv/contextd/context.db")
 BACKEND = os.environ.get("CONTEXTD_BACKEND", "sqlite").strip().lower() or "sqlite"
 PG_DSN = os.environ.get("CONTEXTD_PG_DSN", "").strip()
@@ -218,6 +225,78 @@ CREATE TABLE IF NOT EXISTS fact_link(
 CREATE UNIQUE INDEX IF NOT EXISTS ux_fact_link ON fact_link(src_id, dst_id, kind);
 CREATE INDEX IF NOT EXISTS ix_fact_link_src ON fact_link(src_id);
 CREATE INDEX IF NOT EXISTS ix_fact_link_dst ON fact_link(dst_id);
+-- Граф знаний: узлы типизированы (kind), факты — тоже узлы (fact_id задан).
+-- Узел сущности имеет key='entity:<нормализованное имя>', узел факта —
+-- 'fact:<id>'. Ключ уникален, поэтому «AD5X» из текста и от LLM — один узел.
+CREATE TABLE IF NOT EXISTS graph_node(
+  id INTEGER PRIMARY KEY,
+  key TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL DEFAULT 'concept',
+  name TEXT NOT NULL DEFAULT '',
+  fact_id INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_graph_node_fact
+  ON graph_node(fact_id) WHERE fact_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_graph_node_kind ON graph_node(kind);
+CREATE INDEX IF NOT EXISTS ix_graph_node_name ON graph_node(name);
+-- Рёбра направленные, с провенансом. fact_id=0 — ручная/LLM-связь между
+-- фактами; fact_id>0 — утверждение-источник (mentions/derived_from и т.п.).
+CREATE TABLE IF NOT EXISTS graph_edge(
+  id INTEGER PRIMARY KEY,
+  src_id INTEGER NOT NULL,
+  dst_id INTEGER NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'related',
+  fact_id INTEGER NOT NULL DEFAULT 0,
+  confidence REAL NOT NULL DEFAULT 0,
+  evidence TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  invalid_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_graph_edge
+  ON graph_edge(src_id, dst_id, kind, fact_id);
+CREATE INDEX IF NOT EXISTS ix_graph_edge_src ON graph_edge(src_id);
+CREATE INDEX IF NOT EXISTS ix_graph_edge_dst ON graph_edge(dst_id);
+CREATE INDEX IF NOT EXISTS ix_graph_edge_kind ON graph_edge(kind);
+-- Конфликт — объект со статусом, а не просто ребро fact_link. Одна пара
+-- фактов имеет одну карточку; повторное обнаружение усиливает confidence.
+CREATE TABLE IF NOT EXISTS fact_conflict(
+  id INTEGER PRIMARY KEY,
+  pair_key TEXT NOT NULL UNIQUE,
+  fact_a INTEGER NOT NULL,
+  fact_b INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  source TEXT NOT NULL DEFAULT 'semantic',
+  confidence REAL NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  resolution TEXT NOT NULL DEFAULT '',
+  resolution_note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_fact_conflict_status ON fact_conflict(status, id);
+CREATE INDEX IF NOT EXISTS ix_fact_conflict_a ON fact_conflict(fact_a);
+CREATE INDEX IF NOT EXISTS ix_fact_conflict_b ON fact_conflict(fact_b);
+-- Очередь LLM-заданий. Результат хранится как JSON для аудита; сырой ответ
+-- модели не применяется без валидации в коде.
+CREATE TABLE IF NOT EXISTS llm_job(
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL DEFAULT 'consolidate',
+  fact_id INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'new',
+  tries INTEGER NOT NULL DEFAULT 0,
+  err TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  next_try_at TEXT,
+  result TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS ix_llm_job_state ON llm_job(state, id);
+CREATE INDEX IF NOT EXISTS ix_llm_job_fact ON llm_job(kind, fact_id, id);
 -- Журнал фоновых проходов: когда, сколько и чего сделал (dry_run тоже).
 CREATE TABLE IF NOT EXISTS maintenance_log(
   id INTEGER PRIMARY KEY,
@@ -466,6 +545,46 @@ CONTEXTD_SEM_NEAR = float(os.environ.get("CONTEXTD_SEM_NEAR", "0.78"))
 CONTEXTD_LINK_DF_MAX = int(os.environ.get("CONTEXTD_LINK_DF_MAX", "5000"))
 CONTEXTD_MAINTENANCE_EVERY = int(os.environ.get("CONTEXTD_MAINTENANCE_EVERY", "21600"))
 CONTEXTD_MAINT_PAIRS = int(os.environ.get("CONTEXTD_MAINT_PAIRS", "500"))
+
+# --- граф знаний -------------------------------------------------------------
+# Графовый канал — дополнительный сигнал к RRF, а не замена поиску. Он
+# включается только при непустом запросе, ходит не глубже GRAPH_HOPS и не
+# разгоняет хабы: у узла с сотнями упоминаний вес делится на sqrt(степени).
+# По умолчанию 0: существующая выдача и её тесты не меняются, пока графовый
+# сигнал не включён явно (graph_w в /recall или CONTEXTD_GRAPH_W в env).
+GRAPH_W = max(0.0, min(3.0, float(os.environ.get("CONTEXTD_GRAPH_W", "0.0"))))
+GRAPH_HOPS = max(1, min(4, int(os.environ.get("CONTEXTD_GRAPH_HOPS", "2"))))
+GRAPH_MAX_DEGREE = max(8, int(os.environ.get("CONTEXTD_GRAPH_MAX_DEGREE", "250")))
+GRAPH_MAX_FRONTIER = max(20, int(os.environ.get("CONTEXTD_GRAPH_MAX_FRONTIER", "250")))
+GRAPH_BACKFILL_BATCH = max(1, min(1000, int(os.environ.get("CONTEXTD_GRAPH_BACKFILL_BATCH", "200"))))
+GRAPH_NODE_KINDS = {"fact", "concept", "person", "organization", "project", "service",
+                    "technology", "document", "place", "event", "other",
+                    "name", "code", "ip", "port", "path", "hex", "quoted"}
+GRAPH_RELATIONS = {"mentions", "related", "supports", "contradicts", "supersedes",
+                   "duplicate_of", "depends_on", "part_of", "causes", "derived_from",
+                   "manual"}
+
+# --- LLM-консолидация --------------------------------------------------------
+# Без явно заданного URL провайдера ни одного внешнего запроса не будет.
+# Ключ не логируется и не попадает в БД; в ответах API его тоже нет.
+LLM_URL = os.environ.get("CONTEXTD_LLM_URL", "").strip()
+LLM_MODEL = os.environ.get("CONTEXTD_LLM_MODEL", "").strip()
+LLM_API_KEY = os.environ.get("CONTEXTD_LLM_API_KEY", "").strip()
+LLM_ENABLED = bool(LLM_URL and LLM_MODEL)
+LLM_AUTO = os.environ.get("CONTEXTD_LLM_AUTO", "1").strip().lower() not in ("0", "false", "no")
+LLM_TIMEOUT = max(1.0, float(os.environ.get("CONTEXTD_LLM_TIMEOUT", "60")))
+LLM_MIN_CONF = max(0.0, min(1.0, float(os.environ.get("CONTEXTD_LLM_MIN_CONF", "0.75"))))
+LLM_RELATION_MIN_CONF = max(0.0, min(1.0, float(os.environ.get("CONTEXTD_LLM_RELATION_MIN_CONF", "0.5"))))
+LLM_CANDIDATES = max(1, min(30, int(os.environ.get("CONTEXTD_LLM_CANDIDATES", "8"))))
+LLM_DREAM_EVERY = max(0, int(os.environ.get("CONTEXTD_LLM_DREAM_EVERY", "86400")))
+LLM_DREAM_BATCH = max(2, min(100, int(os.environ.get("CONTEXTD_LLM_DREAM_BATCH", "20"))))
+LLM_DREAM_MIN_CONF = max(0.0, min(1.0, float(os.environ.get("CONTEXTD_LLM_DREAM_MIN_CONF", "0.8"))))
+LLM_MAX_ATTEMPTS = max(1, min(10, int(os.environ.get("CONTEXTD_LLM_MAX_ATTEMPTS", "3"))))
+
+
+def _llm_chat() -> LLMChatClient:
+    """Свежий клиент на вызов: тесты подменяют именно эту точку."""
+    return LLMChatClient(LLM_URL, LLM_MODEL, LLM_API_KEY, LLM_TIMEOUT)
 # Гасить старую запись можно только там, где новая версия её правда отменяет.
 # Для kind=fact «похожий текст в той же теме» ≠ «устарело»: два разных
 # устройства с почти одинаковым описанием (БП 450 Вт и БП 1200 Вт) дают
@@ -1187,6 +1306,12 @@ def _backfill_versions(con: sqlite3.Connection) -> None:
     con.commit()
     print(f"contextd: миграция — реестр версий для {len(touched)} путей "
           f"({len(new_rows)} версий)", flush=True)
+    # Старые связи-противоречия получают карточку конфликта. Это идемпотентно
+    # и не переоткрывает уже разрешённые человеком/LLM карточки.
+    try:
+        _conflicts_backfill(con)
+    except DB_ERRORS:
+        pass
 
 
 def init_db() -> None:
@@ -1195,6 +1320,10 @@ def init_db() -> None:
         con = _conn()
         try:
             init_pg(con, EMBED_DIM, with_indexes=True)
+            try:
+                _conflicts_backfill(con)
+            except DB_ERRORS:
+                pass
             _sync_embed_meta(con)
             con.commit()
         finally:
@@ -2006,6 +2135,30 @@ class LinkIn(BaseModel):
 LINK_KINDS = {"related", "supersedes", "contradicts", "duplicate_of", "manual"}
 
 
+class GraphNodeIn(BaseModel):
+    """Ручной типизированный узел графа."""
+
+    name: str = Field(min_length=1, max_length=300)
+    kind: str = Field("concept", max_length=32)
+
+
+class GraphEdgeIn(BaseModel):
+    """Ручное типизированное ребро; концы — имена или 'fact:<id>'."""
+
+    src: str = Field(min_length=1, max_length=300)
+    dst: str = Field(min_length=1, max_length=300)
+    kind: str = Field("related", max_length=32)
+    confidence: float = Field(0.8, ge=0.0, le=1.0)
+    evidence: str = Field("", max_length=500)
+
+
+class ConflictResolveIn(BaseModel):
+    """Решение по карточке конфликта: keep_a/keep_b/both/dismiss."""
+
+    action: str = Field(..., max_length=16)
+    note: str = Field("", max_length=500)
+
+
 class VerifyIn(BaseModel):
     """Итог перепроверки: confirm — актуально, outdated — больше не правда."""
 
@@ -2174,11 +2327,16 @@ async def lifespan(_app: FastAPI):
     _wake = asyncio.Event()
     task = asyncio.create_task(_queue_worker())
     maint = asyncio.create_task(_maintenance_loop())
+    llm_task = asyncio.create_task(_llm_worker()) if LLM_ENABLED else None
+    graph_task = asyncio.create_task(_graph_backfill_loop())
     try:
         yield
     finally:
         task.cancel()
         maint.cancel()
+        if llm_task is not None:
+            llm_task.cancel()
+        graph_task.cancel()
 
 
 app = FastAPI(title="Anamnesis", version="0.2.0", lifespan=lifespan)
@@ -2456,6 +2614,9 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     (fid, nk, kind),
                 )
                 _index_entities(con, fid, text)
+                # Граф синхронизируется в той же транзакции, что факт и
+                # сущности: иначе поиск мог бы увидеть узел без факта.
+                _graph_index_fact(con, fid, text)
                 if kind in CONSOLIDATE_KINDS:
                     _link_auto(con, fid, text, topic)
                 if contradicts:
@@ -2645,7 +2806,8 @@ def _semantic_decision(con: sqlite3.Connection, text: str, vec: list[float],
 
 
 def _link_upsert(con: sqlite3.Connection, src_id: int, dst_id: int, kind: str,
-                 confidence: float = 0.0, note: str = "") -> int | None:
+                 confidence: float = 0.0, note: str = "",
+                 source: str = "semantic") -> int | None:
     """Создать связь (идемпотентно). related — неориентированная."""
     if int(src_id) == int(dst_id):
         return None
@@ -2658,7 +2820,19 @@ def _link_upsert(con: sqlite3.Connection, src_id: int, dst_id: int, kind: str,
     row = con.execute(
         "SELECT id FROM fact_link WHERE src_id=? AND dst_id=? AND kind=? "
         "AND invalid_at IS NULL", (int(src_id), int(dst_id), kind)).fetchone()
-    return int(row["id"]) if row else None
+    if row is None:
+        return None
+    link_id = int(row["id"])
+    try:
+        _graph_link_sync(con, int(src_id), int(dst_id), kind, confidence, note)
+        if kind == "contradicts":
+            _conflict_upsert(con, int(src_id), int(dst_id), source, confidence, note)
+    except DB_ERRORS:
+        # Старые базы до миграции графа не должны ломать запись фактов:
+        # таблицы графа создаются на старте, но вызывающий код может
+        # работать с урезанной тестовой схемой.
+        _bump("graph_sync_failed")
+    return link_id
 
 
 def _link_auto(con: sqlite3.Connection, fid: int, text: str, topic: str = "") -> int:
@@ -2692,6 +2866,1006 @@ def _link_auto(con: sqlite3.Connection, fid: int, text: str, topic: str = "") ->
                      note="общие редкие сущности")
         made += 1
     return made
+
+
+# --- граф знаний -------------------------------------------------------------
+
+_GENERIC_NODE_KINDS = {"concept", "other", "name", "code", "ip", "port", "path",
+                       "hex", "quoted"}
+
+
+def _graph_node_kind(value: object, default: str = "concept") -> str:
+    kind = str(value or default).strip().lower()
+    return kind if kind in GRAPH_NODE_KINDS else "other"
+
+
+def _graph_node_upsert(con: sqlite3.Connection, key: str, kind: str = "concept",
+                       name: str = "", fact_id: int | None = None) -> int:
+    """Найти/создать узел; семантический тип LLM не затирается общим name."""
+    kind = _graph_node_kind(kind)
+    name = (name or "").strip()[:300]
+    now = _now()
+    row = con.execute("SELECT id, kind, name FROM graph_node WHERE key=?", (key,)).fetchone()
+    if row is not None:
+        old_kind = str(row["kind"] or "concept")
+        if kind == "fact":
+            final_kind = "fact"
+        elif old_kind in _GENERIC_NODE_KINDS and kind not in _GENERIC_NODE_KINDS:
+            final_kind = kind
+        else:
+            final_kind = old_kind
+        final_name = name or (row["name"] or "")
+        con.execute(
+            "UPDATE graph_node SET kind=?, name=?, fact_id=COALESCE(?, fact_id), updated_at=? "
+            "WHERE id=?", (final_kind, final_name, fact_id, now, int(row["id"])))
+        return int(row["id"])
+    cur = con.execute(
+        "INSERT INTO graph_node(key,kind,name,fact_id,created_at,updated_at) "
+        "VALUES(?,?,?,?,?,?) RETURNING id",
+        (key, kind, name, fact_id, now, now))
+    return int(cur.fetchone()["id"])
+
+
+def _graph_edge_upsert(con: sqlite3.Connection, src_id: int, dst_id: int, kind: str,
+                       fact_id: int = 0, confidence: float = 0.5,
+                       evidence: str = "") -> int | None:
+    """Идемпотентное ребро; повтор усиливает confidence и обновляет провенанс."""
+    if int(src_id) == int(dst_id):
+        return None
+    now = _now()
+    evidence = (evidence or "").strip()[:500]
+    cur = con.execute(
+        "INSERT INTO graph_edge(src_id,dst_id,kind,fact_id,confidence,evidence,"
+        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(src_id,dst_id,kind,fact_id) DO UPDATE SET "
+        "confidence=CASE WHEN excluded.confidence > graph_edge.confidence "
+        "THEN excluded.confidence ELSE graph_edge.confidence END, "
+        "evidence=CASE WHEN excluded.evidence<>'' THEN excluded.evidence "
+        "ELSE graph_edge.evidence END, updated_at=excluded.updated_at, invalid_at=NULL "
+        "RETURNING id",
+        (int(src_id), int(dst_id), kind, int(fact_id or 0),
+         round(max(0.0, min(1.0, float(confidence))), 3), evidence, now, now))
+    return int(cur.fetchone()["id"])
+
+
+def _graph_ensure_fact_node(con: sqlite3.Connection, fact_id: int,
+                            text: str | None = None) -> int | None:
+    row = con.execute("SELECT id, kind, text FROM facts WHERE id=?", (int(fact_id),)).fetchone()
+    if row is None or (text is None and row["kind"] in TRACE_KINDS):
+        return None
+    return _graph_node_upsert(
+        con, f"fact:{int(fact_id)}", "fact",
+        _shorten(text if text is not None else (row["text"] or ""), 160),
+        fact_id=int(fact_id))
+
+
+def _graph_index_fact(con: sqlite3.Connection, fact_id: int, text: str) -> int:
+    """Синхронизировать узел факта и рёбра mentions с fact_entity.
+
+    Идемпотентно: старые mentions этого факта пересоздаются, остальные
+    типизированные рёбра (LLM/ручные) сохраняются.
+    """
+    row = con.execute("SELECT kind FROM facts WHERE id=?", (int(fact_id),)).fetchone()
+    if row is None or row["kind"] in TRACE_KINDS:
+        return 0
+    fn = _graph_ensure_fact_node(con, int(fact_id), text)
+    if fn is None:
+        return 0
+    con.execute("DELETE FROM graph_edge WHERE kind='mentions' AND src_id=? AND fact_id=?",
+                (fn, int(fact_id)))
+    made = 0
+    for ent in con.execute(
+            "SELECT entity, etype, weight FROM fact_entity WHERE fact_id=? ORDER BY entity",
+            (int(fact_id),)):
+        value = str(ent["entity"] or "").strip()
+        if not value:
+            continue
+        en = _graph_node_upsert(con, "entity:" + value, str(ent["etype"] or "concept"),
+                                value)
+        weight = max(0.05, min(1.0, float(ent["weight"] or 1.0)))
+        if _graph_edge_upsert(con, fn, en, "mentions", fact_id=int(fact_id),
+                              confidence=weight):
+            made += 1
+    return made
+
+
+def _graph_link_sync(con: sqlite3.Connection, src_fact: int, dst_fact: int,
+                     kind: str, confidence: float = 0.5, note: str = "",
+                     invalidate: bool = False) -> None:
+    """Отразить fact_link в графе как ребро между узлами фактов (fact_id=0)."""
+    src = _graph_ensure_fact_node(con, int(src_fact))
+    dst = _graph_ensure_fact_node(con, int(dst_fact))
+    if src is None or dst is None:
+        return
+    if invalidate:
+        con.execute(
+            "UPDATE graph_edge SET invalid_at=?, updated_at=? WHERE src_id=? AND dst_id=? "
+            "AND kind=? AND fact_id=0 AND invalid_at IS NULL",
+            (_now(), _now(), src, dst, kind))
+    else:
+        _graph_edge_upsert(con, src, dst, kind, 0, confidence, note)
+
+
+def _graph_purge(con: sqlite3.Connection, ids: list[int]) -> None:
+    """Удалить узлы/рёбра и карточки конфликтов жёстко удалённых фактов."""
+    if not ids:
+        return
+    marks = ",".join("?" * len(ids))
+    nodes = [int(r["id"]) for r in con.execute(
+        f"SELECT id FROM graph_node WHERE fact_id IN ({marks})", tuple(ids))]
+    if nodes:
+        nm = ",".join("?" * len(nodes))
+        con.execute(
+            f"DELETE FROM graph_edge WHERE src_id IN ({nm}) OR dst_id IN ({nm}) "
+            f"OR fact_id IN ({marks})", (*nodes, *nodes, *ids))
+        con.execute(f"DELETE FROM graph_node WHERE id IN ({nm})", tuple(nodes))
+    con.execute(
+        "DELETE FROM graph_node WHERE fact_id IS NULL AND NOT EXISTS "
+        "(SELECT 1 FROM graph_edge e WHERE e.src_id=graph_node.id OR e.dst_id=graph_node.id)")
+    con.execute(
+        f"DELETE FROM fact_conflict WHERE fact_a IN ({marks}) OR fact_b IN ({marks})",
+        (*ids, *ids))
+
+
+def _graph_backfill(batch: int = GRAPH_BACKFILL_BATCH, max_batches: int = 0) -> dict:
+    """Идемпотентно построить граф для фактов, у которых ещё нет узла."""
+    n = batches = 0
+    left = -1
+    con = _conn()
+    try:
+        while True:
+            rows = con.execute(
+                "SELECT f.id, f.text, f.ent_at FROM facts f "
+                "LEFT JOIN graph_node gn ON gn.fact_id=f.id WHERE gn.id IS NULL "
+                "AND f.kind NOT IN (?,?,?) ORDER BY f.id LIMIT ?",
+                (*sorted(TRACE_KINDS), int(batch))).fetchall()
+            if not rows:
+                break
+            with _lock:
+                for r in rows:
+                    if not r["ent_at"]:
+                        _index_entities(con, int(r["id"]), r["text"] or "")
+                    n += _graph_index_fact(con, int(r["id"]), r["text"] or "")
+                con.commit()
+            batches += 1
+            if max_batches and batches >= max_batches:
+                break
+        left = con.execute(
+            "SELECT count(*) c FROM facts f LEFT JOIN graph_node gn ON gn.fact_id=f.id "
+            "WHERE gn.id IS NULL AND f.kind NOT IN (?,?,?)",
+            tuple(sorted(TRACE_KINDS))).fetchone()["c"]
+        # Старые fact_link должны попасть в граф так же, как новые. Делаем это
+        # после обхода фактов, идемпотентно; при left>0 следующий батч повторит.
+        links = 0
+        if left == 0:
+            with _lock:
+                for r in con.execute(
+                        "SELECT * FROM fact_link WHERE invalid_at IS NULL"):
+                    _graph_link_sync(con, int(r["src_id"]), int(r["dst_id"]),
+                                     str(r["kind"]), float(r["confidence"] or 0),
+                                     str(r["note"] or ""))
+                    links += 1
+                con.commit()
+    finally:
+        con.close()
+    return {"indexed": n, "batches": batches, "left": left, "links": links}
+
+
+def _graph_walk(con: sqlite3.Connection, seeds: list[int], hops: int,
+                directed: bool = False, kinds: set[str] | None = None,
+                live_only: bool = True, limit_nodes: int = 400) -> dict[int, dict]:
+    """BFS по graph_edge. Возвращает достигнутые узлы и кратчайшие рёбра."""
+    seen: dict[int, dict] = {
+        int(s): {"id": int(s), "distance": 0, "prev": None, "edge_id": None,
+                 "edge_kind": "", "confidence": 0.0}
+        for s in dict.fromkeys(int(x) for x in seeds)}
+    frontier = list(seen)[:GRAPH_MAX_FRONTIER]
+    depth = 0
+    while frontier and depth < int(hops) and len(seen) < int(limit_nodes):
+        depth += 1
+        marks = ",".join("?" * len(frontier))
+        sql = (f"SELECT id,src_id,dst_id,kind,confidence FROM graph_edge "
+               f"WHERE invalid_at IS NULL AND (src_id IN ({marks}) OR dst_id IN ({marks}))")
+        params: list = [*frontier, *frontier]
+        if kinds:
+            sql += f" AND kind IN ({','.join('?' * len(kinds))})"
+            params.extend(sorted(kinds))
+        sql += " ORDER BY confidence DESC, id LIMIT ?"
+        params.append(max(1000, int(limit_nodes) * 8))
+        rows = con.execute(sql, tuple(params)).fetchall()
+        fset = set(frontier)
+        nexts: list[int] = []
+        candidate: dict[int, tuple[int, int, str, float]] = {}
+        for row in rows:
+            pairs = []
+            if int(row["src_id"]) in fset:
+                pairs.append((int(row["src_id"]), int(row["dst_id"])))
+            if not directed and int(row["dst_id"]) in fset:
+                pairs.append((int(row["dst_id"]), int(row["src_id"])))
+            for prev, nxt in pairs:
+                if nxt in seen or nxt in candidate:
+                    continue
+                candidate[nxt] = (prev, int(row["id"]), str(row["kind"]),
+                                  float(row["confidence"] or 0))
+        if not candidate:
+            break
+        cm = ",".join("?" * len(candidate))
+        info_sql = (
+            f"SELECT n.id, n.fact_id, CASE WHEN n.fact_id IS NULL THEN 1 "
+            f"WHEN f.invalid_at IS NULL THEN 1 ELSE 0 END AS live "
+            f"FROM graph_node n LEFT JOIN facts f ON f.id=n.fact_id "
+            f"WHERE n.id IN ({cm})")
+        live = {int(r["id"]): bool(r["live"]) for r in con.execute(
+            info_sql, tuple(candidate))}
+        for nxt, (prev, eid, ekind, conf) in candidate.items():
+            if live_only and not live.get(nxt, False):
+                continue
+            if live.get(nxt) is None:
+                continue
+            seen[nxt] = {"id": nxt, "distance": depth, "prev": prev,
+                         "edge_id": eid, "edge_kind": ekind, "confidence": conf}
+            nexts.append(nxt)
+            if len(seen) >= int(limit_nodes):
+                break
+        frontier = nexts[:GRAPH_MAX_FRONTIER]
+    return seen
+
+
+def _graph_node_info(con: sqlite3.Connection, ids: list[int]) -> dict[int, dict]:
+    if not ids:
+        return {}
+    marks = ",".join("?" * len(ids))
+    out = {}
+    for r in con.execute(
+            f"SELECT n.*, CASE WHEN n.fact_id IS NULL THEN 1 "
+            f"WHEN f.invalid_at IS NULL THEN 1 ELSE 0 END AS live "
+            f"FROM graph_node n LEFT JOIN facts f ON f.id=n.fact_id "
+            f"WHERE n.id IN ({marks})", tuple(ids)):
+        d = dict(r)
+        d["id"] = int(d["id"])
+        d["live"] = bool(d.get("live"))
+        out[d["id"]] = d
+    return out
+
+
+def _graph_channel(con: sqlite3.Connection, q: str, base_fact_ids: set[int],
+                   limit: int, hops: int = GRAPH_HOPS) -> list[tuple[int, float, int]]:
+    """Графовый канал: активировать соседние факты через сущности/связи.
+
+    Семена — сущности запроса (точный нормализованный ключ) и несколько
+    лучших фактов основных каналов. Хабы с сотнями рёбер не сеются как
+    сущности; степень достигнутого узла не разгоняет выдачу.
+    """
+    seeds: list[int] = []
+    keys: set[str] = set()
+    for _etype, value in _entities(q):
+        if value:
+            keys.add("entity:" + _enorm(value))
+    for tok in _WORD.findall((q or "").lower()):
+        if len(tok) >= 3 and tok not in _STOP and not tok.isdigit():
+            keys.add("entity:" + _enorm(tok))
+    keys = set(list(keys)[:40])
+    if keys:
+        marks = ",".join("?" * len(keys))
+        for r in con.execute(
+                f"SELECT n.id, count(e.id) deg FROM graph_node n "
+                f"LEFT JOIN graph_edge e ON (e.src_id=n.id OR e.dst_id=n.id) "
+                f"AND e.invalid_at IS NULL WHERE n.key IN ({marks}) "
+                f"AND n.fact_id IS NULL GROUP BY n.id ORDER BY deg ASC LIMIT 24",
+                tuple(sorted(keys))):
+            if int(r["deg"] or 0) <= GRAPH_MAX_DEGREE:
+                seeds.append(int(r["id"]))
+    if base_fact_ids:
+        bm = ",".join("?" * len(base_fact_ids))
+        for r in con.execute(
+                f"SELECT id FROM graph_node WHERE fact_id IN ({bm}) LIMIT 8",
+                tuple(sorted(base_fact_ids))):
+            seeds.append(int(r["id"]))
+    if not seeds:
+        return []
+    walk = _graph_walk(con, seeds, hops, directed=False, live_only=True,
+                       limit_nodes=max(120, min(600, GRAPH_MAX_FRONTIER * 2)))
+    if not walk:
+        return []
+    info = _graph_node_info(con, list(walk))
+    scored: list[tuple[int, float, int]] = []
+    for nid, node in info.items():
+        fid = node.get("fact_id")
+        if not fid or int(fid) in base_fact_ids:
+            continue
+        dist = int(walk[nid]["distance"])
+        if dist <= 0:
+            continue
+        # Чем короче путь, тем выше вклад; множитель confidence пути не
+        # копим, чтобы один шумный LLM-шум не перевесил прямую связь.
+        scored.append((int(fid), 1.0 / float(dist), dist))
+    scored.sort(key=lambda x: (-x[1], x[2], x[0]))
+    return scored[:max(1, int(limit))]
+
+
+def _conflict_pair(a: int, b: int) -> tuple[int, int, str]:
+    x, y = sorted((int(a), int(b)))
+    return x, y, f"{x}:{y}"
+
+
+def _conflict_upsert(con: sqlite3.Connection, a: int, b: int, source: str = "semantic",
+                     confidence: float = 0.0, note: str = "") -> int | None:
+    """Создать карточку конфликта; закрытую моделью/человеком не переоткрываем."""
+    if int(a) == int(b):
+        return None
+    x, y, pair = _conflict_pair(a, b)
+    now = _now()
+    row = con.execute("SELECT * FROM fact_conflict WHERE pair_key=?", (pair,)).fetchone()
+    conf = round(max(0.0, min(1.0, float(confidence or 0))), 3)
+    note = (note or "").strip()[:500]
+    if row is not None:
+        if str(row["status"]) == "open":
+            con.execute(
+                "UPDATE fact_conflict SET confidence=CASE WHEN ?>confidence THEN ? "
+                "ELSE confidence END, note=CASE WHEN ?<>'' THEN ? ELSE note END, "
+                "source=CASE WHEN ?<>'' THEN ? ELSE source END, updated_at=? WHERE id=?",
+                (conf, conf, note, note, source, source, now, int(row["id"])))
+        return int(row["id"])
+    cur = con.execute(
+        "INSERT INTO fact_conflict(pair_key,fact_a,fact_b,status,source,confidence,"
+        "note,created_at,updated_at) VALUES(?,?,?,'open',?,?,?,?,?) RETURNING id",
+        (pair, x, y, source or "semantic", conf, note, now, now))
+    return int(cur.fetchone()["id"])
+
+
+def _conflicts_backfill(con: sqlite3.Connection) -> int:
+    """Поднять карточки для старых fact_link.contradicts (идемпотентно)."""
+    n = 0
+    for r in con.execute("SELECT * FROM fact_link WHERE kind='contradicts' "
+                         "AND invalid_at IS NULL"):
+        if _conflict_upsert(con, int(r["src_id"]), int(r["dst_id"]), "link",
+                            float(r["confidence"] or 0), str(r["note"] or "")):
+            n += 1
+    return n
+
+
+# --- LLM-консолидация: кандидаты, очередь, Dream ------------------------------
+
+LLM_RELATIONS = {"related", "supports", "contradicts", "supersedes", "duplicate_of",
+                 "depends_on", "part_of", "causes", "derived_from"}
+LLM_DREAM_KINDS = {"pattern", "fact", "decision", "constraint", "architecture"}
+_llm_lock = asyncio.Lock()
+
+
+def _llm_conf(value: object) -> float:
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(n):
+        return 0.0
+    return max(0.0, min(1.0, n))
+
+
+def _llm_ids(value: object, limit: int = 30) -> list[int]:
+    """Только положительные целые id, без bool/строк/дублей."""
+    if not isinstance(value, list):
+        return []
+    out: list[int] = []
+    for x in value:
+        if isinstance(x, bool):
+            continue
+        try:
+            n = int(x)
+        except (TypeError, ValueError):
+            continue
+        if n > 0 and n not in out:
+            out.append(n)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _fact_vector(con: sqlite3.Connection, fact_id: int) -> list[float]:
+    """Достать вектор факта в виде list[float] для кандидатов LLM."""
+    if not _vec_ready:
+        return []
+    try:
+        row = con.execute("SELECT embedding FROM fact_vec WHERE fact_id=?",
+                          (int(fact_id),)).fetchone()
+        if not row or row["embedding"] is None:
+            return []
+        raw = row["embedding"]
+        if BACKEND == "postgres":
+            if isinstance(raw, str):
+                return [float(x) for x in raw.strip("[]").split(",") if x.strip()]
+            return [float(x) for x in raw]
+        return list(struct.unpack(f"{EMBED_DIM}f", raw))
+    except (DB_ERRORS, struct.error, ValueError, TypeError):
+        return []
+
+
+def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
+                    limit: int = LLM_CANDIDATES) -> list[dict]:
+    """Собрать ограниченный набор живых кандидатов разных каналов.
+
+    Модель видит только эти id: ссылка на любой другой факт будет отброшена.
+    """
+    out: dict[int, dict] = {}
+
+    def add(row, _via: str) -> None:
+        if len(out) >= int(limit):
+            return
+        fid = int(row["id"])
+        if fid == int(fact_id) or fid in out:
+            return
+        out[fid] = {"id": fid, "topic": row["topic"] or "",
+                    "kind": row["kind"] or "fact",
+                    "text": _shorten(row["text"] or "", 2000)}
+
+    marks = ",".join("?" * len(CONSOLIDATE_KINDS))
+    kinds = tuple(sorted(CONSOLIDATE_KINDS))
+    topic = fact.get("topic") or ""
+    for r in con.execute(
+            f"SELECT id, topic, kind, text FROM facts WHERE invalid_at IS NULL "
+            f"AND kind IN ({marks}) AND id<>? AND topic=? "
+            f"ORDER BY updated_at DESC, id DESC LIMIT ?",
+            (*kinds, int(fact_id), topic, int(limit))):
+        add(r, "topic")
+    # Общие сущности: тот же механизм, что у fact_link, но без порога
+    # «редкости» и без ограничения одной темой — LLM сам решит, один ли объект.
+    try:
+        for r in con.execute(
+                "SELECT f.id, f.topic, f.kind, f.text, count(*) shared "
+                "FROM fact_entity a JOIN fact_entity b ON b.entity=a.entity "
+                "AND b.fact_id<>a.fact_id JOIN facts f ON f.id=b.fact_id "
+                f"WHERE a.fact_id=? AND f.invalid_at IS NULL AND f.kind IN ({marks}) "
+                "GROUP BY f.id, f.topic, f.kind, f.text "
+                "ORDER BY shared DESC, f.id DESC LIMIT ?",
+                (int(fact_id), *kinds, int(limit))):
+            add(r, "entity")
+    except DB_ERRORS:
+        pass
+    for r in con.execute(
+            "SELECT f.id, f.topic, f.kind, f.text FROM fact_link l "
+            "JOIN facts f ON f.id=CASE WHEN l.src_id=? THEN l.dst_id ELSE l.src_id END "
+            f"WHERE (l.src_id=? OR l.dst_id=?) AND l.invalid_at IS NULL "
+            f"AND f.invalid_at IS NULL AND f.kind IN ({marks}) "
+            f"ORDER BY l.confidence DESC, l.id DESC LIMIT ?",
+            (int(fact_id), int(fact_id), int(fact_id), *kinds, int(limit))):
+        add(r, "link")
+    # Векторные соседи того же kind: смысловой дубль может не иметь общих
+    # regex-сущностей. Ошибки вектора не мешают остальным кандидатам.
+    try:
+        vec = _fact_vector(con, int(fact_id))
+        if vec:
+            for cand in _vec_neighbors(
+                    con, vec, fact.get("kind") or "fact",
+                    limit=max(4, int(limit) // 2), exclude_id=int(fact_id)):
+                r = con.execute("SELECT id, topic, kind, text FROM facts WHERE id=? "
+                                "AND invalid_at IS NULL", (int(cand["id"]),)).fetchone()
+                if r is not None and (r["kind"] or "") in CONSOLIDATE_KINDS:
+                    add(r, "vector")
+    except (DB_ERRORS, ValueError, TypeError):
+        pass
+    return list(out.values())[:int(limit)]
+
+
+def _llm_relation_items(raw: object, candidate_ids: set[int]) -> list[dict]:
+    """Проверить relations от модели, оставив только существующие цели."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for item in raw[:30]:
+        if not isinstance(item, dict):
+            continue
+        tid = _llm_ids([item.get("target_id")], 1)
+        if not tid or tid[0] not in candidate_ids:
+            continue
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind not in LLM_RELATIONS:
+            continue
+        conf = _llm_conf(item.get("confidence"))
+        if conf < LLM_RELATION_MIN_CONF:
+            continue
+        note = str(item.get("note") or "").strip()[:300]
+        out.append({"target_id": int(tid[0]), "kind": kind,
+                    "confidence": round(conf, 3), "note": note})
+    return out
+
+
+async def _llm_consolidate_fact(fact_id: int, dry_run: bool = False) -> dict:
+    """Одно решение ADD/UPDATE/DELETE/NOOP по новой записи.
+
+    Все опасные действия — только после проверки id из candidates и порога
+    уверенности. DELETE гасит саму новую запись, а не выбранный моделью
+    старый факт. Физического удаления нет: только invalid_at/superseded_by.
+    """
+    con = _conn()
+    try:
+        row = con.execute("SELECT * FROM facts WHERE id=?", (int(fact_id),)).fetchone()
+        if row is None:
+            return {"status": "skipped", "reason": "факт не найден", "applied": False}
+        fact = dict(row)
+        if fact.get("invalid_at"):
+            return {"status": "skipped", "reason": "факт уже погашен", "applied": False}
+        if (fact.get("kind") or "") not in CONSOLIDATE_KINDS:
+            return {"status": "skipped", "reason": "kind не консолидируется LLM",
+                    "applied": False}
+        candidates = _llm_candidates(con, int(fact_id), fact)
+    finally:
+        con.close()
+    base = {"candidate_ids": [c["id"] for c in candidates], "dry_run": bool(dry_run)}
+    if not candidates:
+        return {**base, "status": "done", "operation": "ADD", "effective_operation": "ADD",
+                "confidence": 0.0, "reason": "кандидатов нет: новая запись остаётся",
+                "target_ids": [], "keep_ids": [], "relations": [],
+                "applied": False}
+    payload = {"id": int(fact_id), "topic": fact.get("topic") or "",
+               "kind": fact.get("kind") or "fact",
+               "text": _shorten(fact.get("text") or "", 2000)}
+    raw = await _llm_chat().chat_json(intake_messages(payload, candidates),
+                                      max_tokens=1200)
+    operation = str(raw.get("operation") or "").strip().upper()
+    if operation not in {"ADD", "UPDATE", "DELETE", "NOOP"}:
+        raise LLMError("модель вернула неизвестную операцию")
+    confidence = _llm_conf(raw.get("confidence"))
+    reason = str(raw.get("reason") or "").strip()[:500]
+    valid = {c["id"] for c in candidates}
+    requested_targets = [x for x in _llm_ids(raw.get("target_ids")) if x in valid]
+    keep_ids = [x for x in _llm_ids(raw.get("keep_ids")) if x in valid]
+    relations = _llm_relation_items(raw.get("relations"), valid)
+    effective = operation
+    downgraded = False
+    rejected = ""
+    if operation in {"UPDATE", "DELETE"} and confidence < LLM_MIN_CONF:
+        effective = "NOOP"
+        downgraded = True
+    if operation == "UPDATE" and not requested_targets:
+        effective = "NOOP"
+        rejected = "UPDATE без действительных target_ids"
+    if effective == "NOOP":
+        return {**base, "status": "rejected" if (downgraded or rejected) else "done",
+                "operation": operation, "effective_operation": "NOOP",
+                "confidence": round(confidence, 3), "reason": reason,
+                "downgraded": downgraded, "rejected": rejected,
+                "target_ids": requested_targets, "keep_ids": keep_ids,
+                "relations": relations, "applied": False}
+    targets = requested_targets if effective == "UPDATE" else []
+    if dry_run:
+        return {**base, "status": "done", "operation": operation,
+                "effective_operation": effective, "confidence": round(confidence, 3),
+                "reason": reason, "target_ids": targets, "keep_ids": keep_ids,
+                "relations": relations if effective in {"ADD", "UPDATE"} else [],
+                "applied": False, "planned": True}
+
+    con = _conn()
+    try:
+        with _lock:
+            fresh = con.execute("SELECT * FROM facts WHERE id=?", (int(fact_id),)).fetchone()
+            if fresh is None or fresh["invalid_at"]:
+                return {**base, "status": "skipped", "operation": operation,
+                        "effective_operation": "NOOP", "confidence": round(confidence, 3),
+                        "reason": "факт изменился во время вызова LLM", "applied": False}
+            # Кандидаты могли погасить/удалить за время сетевого вызова.
+            live = set()
+            if valid:
+                cm = ",".join("?" * len(valid))
+                live = {int(r["id"]) for r in con.execute(
+                    f"SELECT id FROM facts WHERE id IN ({cm}) AND invalid_at IS NULL",
+                    tuple(sorted(valid)))}
+            targets = [x for x in targets if x in live]
+            keep_ids = [x for x in keep_ids if x in live]
+            if effective == "UPDATE" and not targets:
+                return {**base, "status": "rejected", "operation": operation,
+                        "effective_operation": "NOOP", "confidence": round(confidence, 3),
+                        "reason": "кандидаты изменились во время вызова LLM",
+                        "applied": False}
+            applied_relations = []
+            if effective == "UPDATE":
+                max_rev = 0
+                for tid in targets:
+                    old = con.execute("SELECT revision_count FROM facts WHERE id=?",
+                                      (int(tid),)).fetchone()
+                    max_rev = max(max_rev, int(old["revision_count"] or 0) if old else 0)
+                    con.execute(
+                        "UPDATE facts SET invalid_at=?, superseded_by=? "
+                        "WHERE id=? AND invalid_at IS NULL",
+                        (_now(), int(fact_id), int(tid)))
+                    _link_upsert(con, int(fact_id), int(tid), "supersedes", confidence,
+                                 ("LLM: " + reason)[:300], "llm")
+                con.execute(
+                    "UPDATE facts SET revision_count=CASE WHEN revision_count < ? "
+                    "THEN ? ELSE revision_count END WHERE id=?",
+                    (max_rev + 1, max_rev + 1, int(fact_id)))
+            elif effective == "DELETE":
+                keep = keep_ids[0] if keep_ids else None
+                con.execute(
+                    "UPDATE facts SET invalid_at=?, superseded_by=? "
+                    "WHERE id=? AND invalid_at IS NULL",
+                    (_now(), keep, int(fact_id)))
+                if keep:
+                    _link_upsert(con, int(fact_id), keep, "duplicate_of", confidence,
+                                 ("LLM: " + reason)[:300], "llm")
+            if effective in {"ADD", "UPDATE"}:
+                for rel in relations:
+                    if rel["target_id"] not in live:
+                        continue
+                    _link_upsert(con, int(fact_id), int(rel["target_id"]), rel["kind"],
+                                 rel["confidence"], rel["note"], "llm")
+                    applied_relations.append(rel)
+            if effective in {"ADD", "UPDATE", "DELETE"}:
+                _log_consolidation(
+                    con, "llm-" + effective.lower(), int(fact_id),
+                    (targets[0] if targets else (keep_ids[0] if keep_ids else None)),
+                    confidence, ("LLM: " + reason)[:500])
+            con.commit()
+            return {**base, "status": "done", "operation": operation,
+                    "effective_operation": effective,
+                    "confidence": round(confidence, 3), "reason": reason,
+                    "target_ids": targets,
+                    "keep_ids": keep_ids if effective == "DELETE" else [],
+                    "relations": applied_relations if effective in {"ADD", "UPDATE"} else [],
+                    "applied": effective in {"ADD", "UPDATE", "DELETE"}}
+    finally:
+        con.close()
+
+
+def _llm_start_job(kind: str, fact_id: int = 0) -> int:
+    now = _now()
+    con = _conn()
+    try:
+        with _lock:
+            cur = con.execute(
+                "INSERT INTO llm_job(kind,fact_id,state,tries,created_at,started_at) "
+                "VALUES(?,?,'running',1,?,?) RETURNING id",
+                (kind, int(fact_id), now, now))
+            jid = int(cur.fetchone()["id"])
+            con.commit()
+        return jid
+    finally:
+        con.close()
+
+
+def _llm_claim_job() -> dict | None:
+    now = _now()
+    con = _conn()
+    try:
+        with _lock:
+            row = con.execute(
+                "SELECT * FROM llm_job WHERE state='new' AND "
+                "(next_try_at IS NULL OR next_try_at='' OR next_try_at<=?) "
+                "ORDER BY id LIMIT 1", (now,)).fetchone()
+            if row is None:
+                return None
+            con.execute(
+                "UPDATE llm_job SET state='running', tries=tries+1, err='', "
+                "started_at=?, next_try_at=NULL WHERE id=? AND state='new'",
+                (now, int(row["id"])))
+            con.commit()
+            job = dict(row)
+            job["tries"] = int(job.get("tries") or 0) + 1
+            job["state"] = "running"
+            return job
+    finally:
+        con.close()
+
+
+def _llm_finish_job(job_id: int, result: dict | None = None, error: str = "",
+                    retryable: bool = False) -> None:
+    now_dt = datetime.now(timezone.utc)
+    con = _conn()
+    try:
+        with _lock:
+            row = con.execute("SELECT tries,state FROM llm_job WHERE id=?",
+                              (int(job_id),)).fetchone()
+            if row is None or row["state"] != "running":
+                return
+            if error:
+                tries = int(row["tries"] or 0)
+                if retryable and tries < LLM_MAX_ATTEMPTS:
+                    delay = min(300, 5 * (2 ** max(0, tries - 1)))
+                    nxt = (now_dt + timedelta(seconds=delay)).isoformat(timespec="seconds")
+                    con.execute(
+                        "UPDATE llm_job SET state='new', err=?, next_try_at=?, "
+                        "finished_at=NULL, result='{}' WHERE id=?",
+                        (error[:500], nxt, int(job_id)))
+                else:
+                    con.execute(
+                        "UPDATE llm_job SET state='error', err=?, finished_at=?, "
+                        "next_try_at=NULL WHERE id=?",
+                        (error[:500], _now(), int(job_id)))
+            else:
+                con.execute(
+                    "UPDATE llm_job SET state='done', err='', finished_at=?, "
+                    "next_try_at=NULL, result=? WHERE id=?",
+                    (_now(), json.dumps(result or {}, ensure_ascii=False), int(job_id)))
+            con.commit()
+    finally:
+        con.close()
+
+
+async def _llm_execute_job(job: dict) -> dict:
+    if job.get("kind") == "consolidate":
+        return await _llm_consolidate_fact(int(job.get("fact_id") or 0), dry_run=False)
+    if job.get("kind") == "dream":
+        return await _llm_dream_run(dry_run=False)
+    raise LLMError("неизвестный вид задания")
+
+
+def _llm_enqueue_fact(fact_id: int) -> int:
+    """Поставить факт в очередь; повторный enqueue того же факта не плодит задания."""
+    if not (LLM_ENABLED and LLM_AUTO):
+        return 0
+    con = _conn()
+    try:
+        row = con.execute("SELECT id, kind, invalid_at FROM facts WHERE id=?",
+                          (int(fact_id),)).fetchone()
+        if row is None or row["invalid_at"] or (row["kind"] or "") not in CONSOLIDATE_KINDS:
+            return 0
+        if con.execute("SELECT 1 FROM llm_job WHERE kind='consolidate' AND fact_id=? LIMIT 1",
+                       (int(fact_id),)).fetchone() is not None:
+            return 0
+        with _lock:
+            cur = con.execute(
+                "INSERT INTO llm_job(kind,fact_id,state,tries,created_at) "
+                "VALUES('consolidate',?,'new',0,?) RETURNING id",
+                (int(fact_id), _now()))
+            jid = int(cur.fetchone()["id"])
+            con.commit()
+        return jid
+    finally:
+        con.close()
+
+
+def _llm_enqueue_from_result(res: dict) -> int:
+    if not res or not res.get("id"):
+        return 0
+    if res.get("action") not in {"inserted", "updated", "superseded", "semantic-supersede"}:
+        return 0
+    try:
+        return _llm_enqueue_fact(int(res["id"]))
+    except Exception as exc:
+        _bump("llm_enqueue_failed")
+        print(f"contextd: llm enqueue failed ({type(exc).__name__})", flush=True)
+        return 0
+
+
+def _llm_dream_pick(con: sqlite3.Connection) -> dict | None:
+    """Выбрать следующую тему и батч для Dream (ротация без повторов подряд)."""
+    marks = ",".join("?" * len(CONSOLIDATE_KINDS))
+    kinds = tuple(sorted(CONSOLIDATE_KINDS))
+    topics = []
+    for r in con.execute(
+            f"SELECT topic, count(*) c FROM facts WHERE invalid_at IS NULL "
+            f"AND kind IN ({marks}) GROUP BY topic HAVING count(*)>=2 ORDER BY topic",
+            kinds):
+        topics.append((str(r["topic"] or "general"), int(r["c"])))
+    if not topics:
+        return None
+    cursor = _meta_get(con, "llm_dream_topic_cursor")
+    names = [t for t, _ in topics]
+    chosen = next((t for t in names if t > cursor), names[0])
+    total = dict(topics).get(chosen, 0)
+    okey = "llm_dream_offset:" + hashlib.sha1(chosen.encode("utf-8")).hexdigest()[:24]
+    try:
+        offset = max(0, int(_meta_get(con, okey) or "0"))
+    except ValueError:
+        offset = 0
+    if offset >= total:
+        offset = 0
+    rows = [dict(r) for r in con.execute(
+        f"SELECT id, topic, kind, text FROM facts WHERE invalid_at IS NULL "
+        f"AND kind IN ({marks}) AND topic=? ORDER BY id LIMIT ? OFFSET ?",
+        (*kinds, chosen, LLM_DREAM_BATCH, offset))]
+    if len(rows) < 2:
+        # Хвост меньше двух фактов — начинаем тему с начала.
+        offset = 0
+        rows = [dict(r) for r in con.execute(
+            f"SELECT id, topic, kind, text FROM facts WHERE invalid_at IS NULL "
+            f"AND kind IN ({marks}) AND topic=? ORDER BY id LIMIT ? OFFSET 0",
+            (*kinds, chosen, LLM_DREAM_BATCH))]
+    if len(rows) < 2:
+        return None
+    next_offset = offset + len(rows)
+    if next_offset >= total:
+        next_offset = 0
+    return {"topic": chosen, "facts": rows, "offset": offset,
+            "next_offset": next_offset, "offset_key": okey}
+
+
+async def _llm_dream_run(dry_run: bool = False) -> dict:
+    """Один проход Dream: синтез выводов и связей по одной теме.
+
+    Модель не удаляет и не переписывает факты. Она может предложить новые
+    выводы (они проходят обычный _remember_one с дедупликацией), связи и
+    открытые конфликты. Каждый вывод обязан опираться минимум на два id.
+    """
+    con = _conn()
+    try:
+        picked = _llm_dream_pick(con)
+    finally:
+        con.close()
+    if not picked:
+        return {"status": "skipped", "reason": "нет темы с двумя живыми фактами",
+                "topic": "", "insights": [], "relations": [], "conflicts": [],
+                "applied": False}
+    facts = picked["facts"]
+    by_id = {int(f["id"]): f for f in facts}
+    valid = set(by_id)
+    topic = picked["topic"]
+    payload = [{"id": int(f["id"]), "topic": f["topic"], "kind": f["kind"],
+                "text": _shorten(f["text"] or "", 1600)} for f in facts]
+    raw = await _llm_chat().chat_json(dream_messages(topic, payload), max_tokens=2000)
+    raw_insights = raw.get("insights", [])
+    raw_relations = raw.get("relations", [])
+    raw_conflicts = raw.get("conflicts", [])
+    if not isinstance(raw_insights, list) or not isinstance(raw_relations, list) \
+            or not isinstance(raw_conflicts, list):
+        raise LLMError("Dream: insights/relations/conflicts должны быть списками")
+    insights: list[dict] = []
+    seen_text: set[str] = set()
+    for item in raw_insights[:10]:
+        if not isinstance(item, dict):
+            continue
+        text = " ".join(str(item.get("text") or "").split())
+        kind = str(item.get("kind") or "pattern").strip().lower()
+        ev = [x for x in _llm_ids(item.get("evidence_ids")) if x in valid]
+        ev = list(dict.fromkeys(ev))
+        conf = _llm_conf(item.get("confidence"))
+        reason = str(item.get("reason") or "").strip()[:500]
+        if kind not in LLM_DREAM_KINDS or len(ev) < 2 or conf < LLM_DREAM_MIN_CONF:
+            continue
+        if not text or len(text) > 1200:
+            continue
+        why = _garbage(text, kind)
+        if why:
+            continue
+        norm = _enorm(text)
+        if norm in seen_text:
+            continue
+        seen_text.add(norm)
+        insights.append({"text": text, "kind": kind,
+                         "tags": " ".join(str(item.get("tags") or "").split())[:200],
+                         "confidence": round(conf, 3), "evidence_ids": ev,
+                         "reason": reason})
+    relations: list[dict] = []
+    for item in raw_relations[:30]:
+        if not isinstance(item, dict):
+            continue
+        src = _llm_ids([item.get("src_id")], 1)
+        dst = _llm_ids([item.get("dst_id")], 1)
+        kind = str(item.get("kind") or "").strip().lower()
+        conf = _llm_conf(item.get("confidence"))
+        if not src or not dst or src[0] == dst[0] or src[0] not in valid \
+                or dst[0] not in valid or kind not in LLM_RELATIONS \
+                or conf < LLM_RELATION_MIN_CONF:
+            continue
+        relations.append({"src_id": src[0], "dst_id": dst[0], "kind": kind,
+                          "confidence": round(conf, 3),
+                          "note": str(item.get("note") or "").strip()[:300]})
+    conflicts: list[dict] = []
+    for item in raw_conflicts[:20]:
+        if not isinstance(item, dict):
+            continue
+        a = _llm_ids([item.get("a_id")], 1)
+        b = _llm_ids([item.get("b_id")], 1)
+        conf = _llm_conf(item.get("confidence"))
+        if not a or not b or a[0] == b[0] or a[0] not in valid or b[0] not in valid \
+                or conf < LLM_DREAM_MIN_CONF:
+            continue
+        conflicts.append({"a_id": a[0], "b_id": b[0],
+                          "confidence": round(conf, 3),
+                          "reason": str(item.get("reason") or "").strip()[:400]})
+    if dry_run:
+        return {"status": "done", "dry_run": True, "topic": topic,
+                "candidate_ids": [int(f["id"]) for f in facts],
+                "insights": insights, "relations": relations,
+                "conflicts": conflicts, "applied": False, "planned": True}
+    applied_insights: list[dict] = []
+    # Сначала связи и конфликты между уже существующими фактами.
+    con = _conn()
+    try:
+        with _lock:
+            for rel in relations:
+                _link_upsert(con, rel["src_id"], rel["dst_id"], rel["kind"],
+                             rel["confidence"], rel["note"], "llm-dream")
+            for c in conflicts:
+                _link_upsert(con, c["a_id"], c["b_id"], "contradicts",
+                             c["confidence"], c["reason"], "llm-dream")
+            con.commit()
+    finally:
+        con.close()
+    for ins in insights:
+        try:
+            res = await _remember_one(
+                RememberIn(text=ins["text"], topic=topic, kind=ins["kind"],
+                           tags=ins["tags"], source="llm-dream", embed=True),
+                strict=True)
+        except Exception as exc:
+            print(f"contextd: dream insert failed ({type(exc).__name__})", flush=True)
+            continue
+        iid = res.get("id")
+        ins_result = {**ins, "fact_id": iid, "action": res.get("action")}
+        applied_insights.append(ins_result)
+        if not iid:
+            continue
+        con = _conn()
+        try:
+            with _lock:
+                for ev in ins["evidence_ids"]:
+                    _link_upsert(con, int(iid), int(ev), "derived_from",
+                                 ins["confidence"], ins["reason"][:300], "llm-dream")
+                _log_consolidation(con, "llm-dream", int(iid), ins["evidence_ids"][0],
+                                   ins["confidence"], ("LLM Dream: " + ins["reason"])[:500])
+                con.commit()
+        finally:
+            con.close()
+    # Сдвигаем курсор только после успешного применения. При ошибке сети
+    # задание повторится с тем же батчем.
+    con = _conn()
+    try:
+        with _lock:
+            _meta_set(con, "llm_dream_topic_cursor", topic)
+            _meta_set(con, picked["offset_key"], picked["next_offset"])
+            con.commit()
+    finally:
+        con.close()
+    return {"status": "done", "topic": topic,
+            "candidate_ids": [int(f["id"]) for f in facts],
+            "insights": applied_insights, "relations": relations,
+            "conflicts": conflicts, "applied": True}
+
+
+async def _llm_worker() -> None:
+    if not LLM_ENABLED:
+        return
+    print(f"contextd: LLM worker up (model={LLM_MODEL})", flush=True)
+    next_dream = time.monotonic() + (min(30, LLM_DREAM_EVERY) if LLM_DREAM_EVERY > 0 else 10**12)
+    while True:
+        job = None
+        try:
+            job = await asyncio.to_thread(_llm_claim_job)
+        except Exception as exc:
+            print(f"contextd: llm claim failed ({type(exc).__name__})", flush=True)
+        if job is not None:
+            async with _llm_lock:
+                try:
+                    res = await _llm_execute_job(job)
+                    await asyncio.to_thread(_llm_finish_job, int(job["id"]), res, "", False)
+                except Exception as exc:
+                    msg = str(exc) if isinstance(exc, LLMError) else type(exc).__name__
+                    print(f"contextd: llm job {job.get('id')} failed ({msg})", flush=True)
+                    await asyncio.to_thread(_llm_finish_job, int(job["id"]), None,
+                                            msg, True)
+            continue
+        if LLM_DREAM_EVERY > 0 and time.monotonic() >= next_dream:
+            next_dream = time.monotonic() + LLM_DREAM_EVERY
+            con = _conn()
+            try:
+                with _lock:
+                    con.execute(
+                        "INSERT INTO llm_job(kind,fact_id,state,tries,created_at) "
+                        "VALUES('dream',0,'new',0,?)", (_now(),))
+                    con.commit()
+            except DB_ERRORS:
+                pass
+            finally:
+                con.close()
+            continue
+        await asyncio.sleep(2.0)
+
+
+async def _graph_backfill_loop() -> None:
+    """Достроить граф существующих фактов небольшими порциями в фоне."""
+    if os.environ.get("CONTEXTD_GRAPH_AUTO_BACKFILL", "1").strip().lower() in ("0", "false", "no"):
+        return
+    await asyncio.sleep(10)
+    while True:
+        try:
+            res = await asyncio.to_thread(_graph_backfill, GRAPH_BACKFILL_BATCH, 5)
+            if res["left"] > 0:
+                print(f"contextd: graph backfill left={res['left']}", flush=True)
+                await asyncio.sleep(2)
+                continue
+        except Exception as exc:
+            print(f"contextd: graph backfill failed ({type(exc).__name__})", flush=True)
+        await asyncio.sleep(3600)
 
 
 @app.get("/health")
@@ -2791,6 +3965,7 @@ def stats(topics: int | None = Query(None)):
 @app.post("/remember", dependencies=[Depends(require_token)])
 async def remember(item: RememberIn):
     res = await _remember_one(item)
+    _llm_enqueue_from_result(res)
     return {"ok": True, **res}
 
 
@@ -2798,7 +3973,9 @@ async def remember(item: RememberIn):
 async def remember_bulk(body: BulkIn):
     out = []
     for item in body.items:
-        out.append(await _remember_one(item))
+        res = await _remember_one(item)
+        _llm_enqueue_from_result(res)
+        out.append(res)
     return {"ok": True, "count": len(out), "items": out}
 
 
@@ -2965,13 +4142,14 @@ async def _queue_worker() -> None:
             for pos, (qid, item) in enumerate(batch):
                 try:
                     args = {k: item[k] for k in PAYLOAD_KEYS if k in item}
-                    await _remember_one(
+                    res = await _remember_one(
                         RememberIn(**args),
                         strict=item.get("kind") not in TRACE_KINDS and item.get("kind") != "chat",
                         sha=item.get("sha") or "",
                         embed=bool(item.get("embed", True)),
                         pre_vec=vecs[pos],
                     )
+                    _llm_enqueue_from_result(res)
                     _queue_mark(qid, "done")
                 except Exception as exc:
                     print(f"contextd: ingest failed ({exc})", flush=True)
@@ -3172,6 +4350,8 @@ async def _recall_run(
     prio_w: float = PRIO_W,
     rare_w: float = RARE_W,
     rare_df: int = RARE_DF,
+    graph_w: float = GRAPH_W,
+    graph_hops: int = GRAPH_HOPS,
     traces: bool = False,
     as_of: str = "",
     include_superseded: bool = False,
@@ -3443,6 +4623,33 @@ async def _recall_run(
         finally:
             con.close()
 
+    # Четвёртый канал: граф знаний. Он не заменяет лексику/векторы, а
+    # добавляет факты, достижимые по типизированным связям и общим сущностям.
+    # Графовый вес — такой же вклад RRF, поэтому один сигнал не переворачивает
+    # выдачу; при graph_w=0 канал полностью выключен (старое поведение).
+    graph_meta: dict[int, int] = {}
+    graph_hits = 0
+    if q.strip() and graph_w > 0:
+        con = _conn()
+        try:
+            base_ids = {int(fid) for fid in merged}
+            for rank, (fid, _w, _hop) in enumerate(
+                    _graph_channel(con, q, base_ids, limit=max(limit * 2, 8),
+                                   hops=max(1, int(graph_hops)))):
+                if fid in merged:
+                    merged[fid][1] += graph_w / (60 + rank)
+                    graph_meta.setdefault(fid, _hop)
+                else:
+                    fr = con.execute("SELECT * FROM facts WHERE id=?", (fid,)).fetchone()
+                    if fr and (show_traces or fr["kind"] not in TRACE_KINDS) \
+                            and _valid_now(fr, as_of, include_superseded,
+                                           include_expired, now):
+                        merged[fid] = [dict(fr), graph_w / (60 + rank)]
+                        graph_meta[fid] = _hop
+                graph_hits += 1
+        finally:
+            con.close()
+
     max_rrf = max((rrf for _, rrf in merged.values()), default=0.0)
 
     def _score(pair):
@@ -3618,6 +4825,9 @@ async def _recall_run(
                 # точное совпадение идентификатора. Хуку это нужно, чтобы
                 # пропустить такой хит мимо порога min_score.
                 "ent": 1 if fact["id"] in ent_map else 0,
+                # graph_hops — кратчайшее расстояние в графе, 0 если факт
+                # найден только основными каналами.
+                "graph_hops": int(graph_meta.get(int(fact["id"]), 0)),
                 # ts — сила свежести по бакетам: 1.00 новая, 0.05 самая старая.
                 # Видно в выдаче, поэтому проверяется тестом без знания состава
                 # пула кандидатов.
@@ -3711,7 +4921,7 @@ async def _recall_run(
                    else ("ok" if (fts_hits or vec_hits or ent_map or rare_hits)
                          else "no_channel_hit")),
         "channels": {"fts": fts_hits, "vector": vec_hits, "entity": len(ent_map),
-                     "rare": rare_hits},
+                     "rare": rare_hits, "graph": graph_hits},
         # Сколько слою досталось бюджета и сколько записей он занял. `used: 0` при
         # непустом cap — это не пустой слой, а «упёрлись в limit раньше».
         "layers": layer_info,
@@ -3743,6 +4953,8 @@ async def recall(
     prio_w: float = Query(PRIO_W, ge=0.0, le=1.0),
     rare_w: float = Query(RARE_W, ge=0.0, le=3.0),
     rare_df: int = Query(RARE_DF, ge=1, le=5000),
+    graph_w: float = Query(GRAPH_W, ge=0.0, le=3.0),
+    graph_hops: int = Query(GRAPH_HOPS, ge=1, le=4),
     traces: bool = Query(False),
     as_of: str = Query("", max_length=40),
     include_superseded: bool = Query(False),
@@ -3757,6 +4969,7 @@ async def recall(
                              recency_w=recency_w, recency_days=recency_days,
                              rerank=rerank, rerank_n=rerank_n, chat_w=chat_w,
                              prio_w=prio_w, rare_w=rare_w, rare_df=rare_df,
+                             graph_w=graph_w, graph_hops=graph_hops,
                              traces=traces, as_of=as_of,
                              include_superseded=include_superseded,
                              include_expired=include_expired,
@@ -3996,6 +5209,10 @@ def _purge_facts(ids: list[int]) -> int:
                                 (fid, fid))
                 except Exception:
                     pass
+            try:
+                _graph_purge(con, ids)
+            except Exception:
+                pass
             con.commit()
     finally:
         con.close()
@@ -4551,6 +5768,124 @@ def consolidation(limit: int = Query(50, ge=1, le=500),
     return {"ok": True, "count": len(rows), "total": total, "items": rows}
 
 
+@app.get("/llm/status", dependencies=[Depends(require_token)])
+def llm_status():
+    """Состояние LLM-консолидации без раскрытия ключа/URL/промптов."""
+    con = _conn()
+    try:
+        states = {str(r["state"]): int(r["c"]) for r in con.execute(
+            "SELECT state, count(*) c FROM llm_job GROUP BY state")}
+        last = con.execute("SELECT * FROM llm_job ORDER BY id DESC LIMIT 1").fetchone()
+        last_item = None
+        if last is not None:
+            last_item = {k: last[k] for k in
+                         ("id", "kind", "fact_id", "state", "tries", "err", "created_at",
+                          "started_at", "finished_at", "next_try_at")}
+        cursor = _meta_get(con, "llm_dream_topic_cursor")
+    finally:
+        con.close()
+    return {"ok": True, "enabled": LLM_ENABLED, "auto": bool(LLM_ENABLED and LLM_AUTO),
+            "provider_configured": bool(LLM_URL and LLM_MODEL),
+            "model": LLM_MODEL if LLM_ENABLED else "",
+            "queue": states, "last_job": last_item,
+            "dream_every": LLM_DREAM_EVERY or None,
+            "dream_topic_cursor": cursor,
+            "min_confidence": LLM_MIN_CONF,
+            "candidates": LLM_CANDIDATES}
+
+
+@app.get("/llm/jobs", dependencies=[Depends(require_token)])
+def llm_jobs(limit: int = Query(50, ge=1, le=500),
+             state: str = Query("", max_length=16),
+             kind: str = Query("", max_length=16)):
+    """Аудит запусков LLM: решение, причина, id кандидатов и результат."""
+    sql = "SELECT * FROM llm_job"
+    where: list[str] = []
+    params: list = []
+    if state.strip():
+        where.append("state=?"); params.append(state.strip())
+    if kind.strip():
+        where.append("kind=?"); params.append(kind.strip())
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(int(limit))
+    con = _conn()
+    try:
+        total = con.execute("SELECT count(*) c FROM llm_job").fetchone()["c"]
+        items = []
+        for row in con.execute(sql, tuple(params)):
+            d = dict(row)
+            try:
+                d["result"] = json.loads(d.get("result") or "{}")
+            except ValueError:
+                d["result"] = {}
+            items.append(d)
+    finally:
+        con.close()
+    return {"ok": True, "count": len(items), "total": int(total), "items": items}
+
+
+@app.post("/llm/consolidate", dependencies=[Depends(require_token)])
+async def llm_consolidate(fact_id: int = Query(..., ge=1),
+                          dry_run: bool = Query(False)):
+    """Консолидировать один факт через LLM (dry_run только спрашивает модель).
+
+    Синхронный по вызову, но не по умолчанию для /remember: обычная запись
+    ставит задание в очередь, а этот эндпоинт удобен для аудита и отладки.
+    """
+    if not LLM_ENABLED:
+        raise HTTPException(status_code=503, detail="LLM не настроена")
+    con = _conn()
+    try:
+        exists = con.execute("SELECT id FROM facts WHERE id=?", (int(fact_id),)).fetchone()
+    finally:
+        con.close()
+    if exists is None:
+        raise HTTPException(status_code=404, detail="факт не найден")
+    async with _llm_lock:
+        if dry_run:
+            try:
+                res = await _llm_consolidate_fact(int(fact_id), dry_run=True)
+            except LLMError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from None
+            return {"ok": True, **res}
+        job_id = _llm_start_job("consolidate", int(fact_id))
+        try:
+            res = await _llm_consolidate_fact(int(fact_id), dry_run=False)
+        except Exception as exc:
+            msg = str(exc) if isinstance(exc, LLMError) else type(exc).__name__
+            await asyncio.to_thread(_llm_finish_job, job_id, None, msg, False)
+            code = 502 if isinstance(exc, LLMError) else 500
+            raise HTTPException(status_code=code, detail=msg) from None
+        await asyncio.to_thread(_llm_finish_job, job_id, res, "", False)
+    return {"ok": True, "job_id": job_id, **res}
+
+
+@app.post("/llm/dream", dependencies=[Depends(require_token)])
+async def llm_dream(dry_run: bool = Query(False)):
+    """Один Dream-проход по очередной теме (dry_run показывает предложения)."""
+    if not LLM_ENABLED:
+        raise HTTPException(status_code=503, detail="LLM не настроена")
+    async with _llm_lock:
+        if dry_run:
+            try:
+                res = await _llm_dream_run(dry_run=True)
+            except LLMError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from None
+            return {"ok": True, **res}
+        job_id = _llm_start_job("dream", 0)
+        try:
+            res = await _llm_dream_run(dry_run=False)
+        except Exception as exc:
+            msg = str(exc) if isinstance(exc, LLMError) else type(exc).__name__
+            await asyncio.to_thread(_llm_finish_job, job_id, None, msg, False)
+            code = 502 if isinstance(exc, LLMError) else 500
+            raise HTTPException(status_code=code, detail=msg) from None
+        await asyncio.to_thread(_llm_finish_job, job_id, res, "", False)
+    return {"ok": True, "job_id": job_id, **res}
+
+
 @app.post("/maintenance/run", dependencies=[Depends(require_token)])
 async def maintenance_run(dry_run: bool = Query(False)):
     """Запустить проход уборки вручную (dry_run показывает, что было бы сделано)."""
@@ -4606,7 +5941,8 @@ def link_create(body: LinkIn):
             raise HTTPException(status_code=404, detail="факт не найден")
         with _lock:
             link_id = _link_upsert(con, int(body.src_id), int(body.dst_id), kind,
-                                   confidence=1.0, note=body.note or "")
+                                   confidence=1.0, note=body.note or "",
+                                   source="manual")
             con.commit()
     finally:
         con.close()
@@ -4619,9 +5955,16 @@ def link_delete(id: int = Query(..., ge=1)):
     con = _conn()
     try:
         with _lock:
+            row = con.execute("SELECT * FROM fact_link WHERE id=?", (int(id),)).fetchone()
             updated = con.execute(
                 "UPDATE fact_link SET invalid_at=? WHERE id=? AND invalid_at IS NULL",
                 (_now(), int(id))).rowcount
+            if updated and row is not None:
+                try:
+                    _graph_link_sync(con, int(row["src_id"]), int(row["dst_id"]),
+                                     str(row["kind"]), invalidate=True)
+                except DB_ERRORS:
+                    _bump("graph_sync_failed")
             con.commit()
     finally:
         con.close()
@@ -4683,30 +6026,404 @@ def related(id: int = Query(..., ge=1), limit: int = Query(10, ge=1, le=100),
 
 
 @app.get("/conflicts", dependencies=[Depends(require_token)])
-def conflicts(limit: int = Query(20, ge=1, le=200)):
-    """Противоречия как объект: пары живых записей с похожим смыслом и разными числами."""
+def conflicts(limit: int = Query(20, ge=1, le=200),
+              status: str = Query("open", max_length=16)):
+    """Карточки конфликтов. status=open|resolved|dismissed|all (по умолчанию open)."""
+    wanted = (status or "open").strip().lower()
+    if wanted not in {"open", "resolved", "dismissed", "all"}:
+        raise HTTPException(status_code=400,
+                            detail="status: open|resolved|dismissed|all")
     con = _conn()
     try:
-        rows = [dict(r) for r in con.execute(
-            "SELECT * FROM fact_link WHERE kind='contradicts' AND invalid_at IS NULL "
-            "ORDER BY confidence DESC, id DESC LIMIT ?", (limit,))]
+        sql = "SELECT * FROM fact_conflict"
+        params: list = []
+        if wanted != "all":
+            sql += " WHERE status=?"
+            params.append(wanted)
+        sql += " ORDER BY confidence DESC, id DESC LIMIT ?"
+        params.append(int(limit))
+        rows = [dict(r) for r in con.execute(sql, tuple(params))]
         items = []
         for row in rows:
             facts = {int(r["id"]): dict(r) for r in con.execute(
                 "SELECT id, topic, kind, text, invalid_at FROM facts WHERE id IN (?,?)",
-                (int(row["src_id"]), int(row["dst_id"])))}
-            a, b = facts.get(int(row["src_id"])), facts.get(int(row["dst_id"]))
-            if not a or not b or a["invalid_at"] or b["invalid_at"]:
+                (int(row["fact_a"]), int(row["fact_b"])))}
+            a, b = facts.get(int(row["fact_a"])), facts.get(int(row["fact_b"]))
+            if not a or not b:
                 continue
-            items.append({"link_id": row["id"], "confidence": row["confidence"],
-                          "note": row["note"],
-                          "a": {"id": a["id"], "topic": a["topic"], "kind": a["kind"],
-                                "text": (a["text"] or "")[:240]},
-                          "b": {"id": b["id"], "topic": b["topic"], "kind": b["kind"],
-                                "text": (b["text"] or "")[:240]}})
+            if wanted == "open" and (a["invalid_at"] or b["invalid_at"]):
+                continue
+            link = con.execute(
+                "SELECT id FROM fact_link WHERE kind='contradicts' AND "
+                "((src_id=? AND dst_id=?) OR (src_id=? AND dst_id=?)) "
+                "ORDER BY id DESC LIMIT 1",
+                (int(row["fact_a"]), int(row["fact_b"]),
+                 int(row["fact_b"]), int(row["fact_a"]))).fetchone()
+            item = dict(row)
+            item["id"] = int(item["id"])
+            item["link_id"] = int(link["id"]) if link else None
+            for key, side in (("a", a), ("b", b)):
+                item[key] = {k: side[k] for k in ("id", "topic", "kind", "invalid_at")}
+                item[key]["text"] = (side["text"] or "")[:240]
+            items.append(item)
+    finally:
+        con.close()
+    return {"ok": True, "count": len(items), "items": items, "status": wanted}
+
+
+@app.post("/conflicts/{conflict_id}/resolve", dependencies=[Depends(require_token)])
+def conflict_resolve(conflict_id: int, body: ConflictResolveIn):
+    """Разрешить конфликт: keep_a/keep_b (погасить проигравшего), both, dismiss."""
+    action = (body.action or "").strip().lower()
+    if action not in {"keep_a", "keep_b", "both", "dismiss"}:
+        raise HTTPException(status_code=400, detail="action: keep_a|keep_b|both|dismiss")
+    con = _conn()
+    try:
+        with _lock:
+            row = con.execute("SELECT * FROM fact_conflict WHERE id=?",
+                              (int(conflict_id),)).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="конфликт не найден")
+            if row["status"] != "open":
+                raise HTTPException(status_code=409,
+                                    detail=f"конфликт уже в статусе {row['status']}")
+            a, b = int(row["fact_a"]), int(row["fact_b"])
+            now = _now()
+            winner = loser = None
+            if action in {"keep_a", "keep_b"}:
+                winner, loser = (a, b) if action == "keep_a" else (b, a)
+                # Погасить проигравшего, только если он ещё жив. История и
+                # связи остаются; выбор пишется в superseded_by и журнал.
+                old = con.execute("SELECT revision_count FROM facts WHERE id=?",
+                                  (winner,)).fetchone()
+                con.execute(
+                    "UPDATE facts SET invalid_at=?, superseded_by=? "
+                    "WHERE id=? AND invalid_at IS NULL", (now, winner, loser))
+                _link_upsert(con, winner, loser, "supersedes", 1.0,
+                             f"разрешён конфликт #{conflict_id}: выбран этот факт",
+                             "manual")
+                con.execute(
+                    "UPDATE facts SET revision_count=CASE WHEN revision_count < ? "
+                    "THEN ? ELSE revision_count END WHERE id=?",
+                    (int(old["revision_count"] or 0) + 1 if old else 1,
+                     int(old["revision_count"] or 0) + 1 if old else 1, winner))
+            new_status = "dismissed" if action == "dismiss" else "resolved"
+            note = (body.note or "").strip()[:500]
+            con.execute(
+                "UPDATE fact_conflict SET status=?, resolution=?, resolution_note=?, "
+                "resolved_at=?, updated_at=? WHERE id=?",
+                (new_status, action, note, now, now, int(conflict_id)))
+            _log_consolidation(con, "conflict-resolve", a, b, row["confidence"],
+                               f"{action}: {note}"[:500])
+            con.commit()
+            updated = dict(con.execute("SELECT * FROM fact_conflict WHERE id=?",
+                                       (int(conflict_id),)).fetchone())
+    finally:
+        con.close()
+    return {"ok": True, "conflict": updated, "winner_id": winner, "loser_id": loser,
+            "action": action}
+
+
+def _graph_resolve_token(con: sqlite3.Connection, token: str,
+                         kind_hint: str = "concept") -> int:
+    """'fact:<id>' или имя сущности → id узла (создаёт сущность при необходимости)."""
+    token = (token or "").strip()
+    m = re.fullmatch(r"fact:(\d+)", token)
+    if m:
+        node = _graph_ensure_fact_node(con, int(m.group(1)))
+        if node is None:
+            raise HTTPException(status_code=404, detail="факт не найден")
+        return node
+    name = token[len("entity:"):] if token.startswith("entity:") else token
+    norm = _enorm(name)
+    if not norm:
+        raise HTTPException(status_code=400, detail="пустое имя узла")
+    key = "entity:" + norm
+    row = con.execute("SELECT id FROM graph_node WHERE key=?", (key,)).fetchone()
+    if row is not None:
+        return int(row["id"])
+    return _graph_node_upsert(con, key, _graph_node_kind(kind_hint, "concept"), norm)
+
+
+@app.post("/graph/node", dependencies=[Depends(require_token)])
+def graph_node_create(body: GraphNodeIn):
+    """Создать типизированный узел (идемпотентно по нормализованному имени)."""
+    kind = _graph_node_kind(body.kind, "concept")
+    if kind == "fact":
+        raise HTTPException(status_code=400, detail="fact-узлы создаются фактами")
+    norm = _enorm(body.name)
+    if not norm:
+        raise HTTPException(status_code=400, detail="пустое имя узла")
+    con = _conn()
+    try:
+        with _lock:
+            nid = _graph_node_upsert(con, "entity:" + norm, kind, norm)
+            con.commit()
+        node = dict(con.execute("SELECT * FROM graph_node WHERE id=?", (nid,)).fetchone())
+    finally:
+        con.close()
+    return {"ok": True, "node": node}
+
+
+@app.post("/graph/edge", dependencies=[Depends(require_token)])
+def graph_edge_create(body: GraphEdgeIn):
+    """Создать типизированное ребро. Если оба конца — факты, зеркалить в fact_link."""
+    kind = (body.kind or "").strip().lower()
+    if kind not in GRAPH_RELATIONS or kind == "mentions":
+        raise HTTPException(status_code=400,
+                            detail="kind: " + ", ".join(sorted(GRAPH_RELATIONS - {"mentions"})))
+    con = _conn()
+    try:
+        with _lock:
+            src = _graph_resolve_token(con, body.src)
+            dst = _graph_resolve_token(con, body.dst)
+            if src == dst:
+                raise HTTPException(status_code=400, detail="src и dst совпадают")
+            srow = con.execute("SELECT * FROM graph_node WHERE id=?", (src,)).fetchone()
+            drow = con.execute("SELECT * FROM graph_node WHERE id=?", (dst,)).fetchone()
+            edge_id = None
+            if srow and drow and srow["fact_id"] and drow["fact_id"]:
+                lid = _link_upsert(con, int(srow["fact_id"]), int(drow["fact_id"]),
+                                   kind, body.confidence, body.evidence, "manual")
+                if lid:
+                    graph = con.execute(
+                        "SELECT id FROM graph_edge WHERE src_id=? AND dst_id=? AND kind=? "
+                        "AND fact_id=0 AND invalid_at IS NULL ORDER BY id DESC LIMIT 1",
+                        (src, dst, kind)).fetchone()
+                    if graph is None and kind == "related":
+                        graph = con.execute(
+                            "SELECT id FROM graph_edge WHERE src_id=? AND dst_id=? AND kind=? "
+                            "AND fact_id=0 AND invalid_at IS NULL ORDER BY id DESC LIMIT 1",
+                            (dst, src, kind)).fetchone()
+                    edge_id = int(graph["id"]) if graph else None
+            else:
+                edge_id = _graph_edge_upsert(con, src, dst, kind, 0,
+                                             body.confidence, body.evidence)
+            con.commit()
+    finally:
+        con.close()
+    return {"ok": True, "id": edge_id, "src_id": src, "dst_id": dst, "kind": kind}
+
+
+@app.delete("/graph/edge", dependencies=[Depends(require_token)])
+def graph_edge_delete(id: int = Query(..., ge=1)):
+    con = _conn()
+    try:
+        with _lock:
+            row = con.execute("SELECT * FROM graph_edge WHERE id=?", (int(id),)).fetchone()
+            updated = con.execute(
+                "UPDATE graph_edge SET invalid_at=?, updated_at=? "
+                "WHERE id=? AND invalid_at IS NULL", (_now(), _now(), int(id))).rowcount
+            if updated and row is not None and int(row["fact_id"] or 0) == 0:
+                # Зеркальное fact_link между фактами тоже мягко снимаем.
+                s = con.execute("SELECT fact_id FROM graph_node WHERE id=?",
+                                (int(row["src_id"]),)).fetchone()
+                d = con.execute("SELECT fact_id FROM graph_node WHERE id=?",
+                                (int(row["dst_id"]),)).fetchone()
+                if s and d and s["fact_id"] and d["fact_id"]:
+                    con.execute(
+                        "UPDATE fact_link SET invalid_at=? WHERE invalid_at IS NULL "
+                        "AND kind=? AND src_id=? AND dst_id=?",
+                        (_now(), row["kind"], int(s["fact_id"]), int(d["fact_id"])))
+            con.commit()
+    finally:
+        con.close()
+    return {"ok": True, "updated": updated}
+
+
+@app.get("/graph/search", dependencies=[Depends(require_token)])
+def graph_search(q: str = Query(..., min_length=1, max_length=200),
+                 kind: str = Query("", max_length=32),
+                 limit: int = Query(20, ge=1, le=100)):
+    needle = "%" + q.strip().lower().replace("%", "").replace("_", "") + "%"
+    sql = ("SELECT n.*, (SELECT count(*) FROM graph_edge e WHERE e.invalid_at IS NULL "
+           "AND (e.src_id=n.id OR e.dst_id=n.id)) AS degree FROM graph_node n "
+           "WHERE (lower(n.name) LIKE ? OR lower(n.key) LIKE ?)")
+    params: list = [needle, needle]
+    if kind.strip():
+        sql += " AND n.kind=?"
+        params.append(_graph_node_kind(kind))
+    sql += " ORDER BY degree DESC, n.id LIMIT ?"
+    params.append(int(limit))
+    con = _conn()
+    try:
+        items = [dict(r) for r in con.execute(sql, tuple(params))]
     finally:
         con.close()
     return {"ok": True, "count": len(items), "items": items}
+
+
+@app.get("/graph/node/{node_id}", dependencies=[Depends(require_token)])
+def graph_node_get(node_id: int, limit: int = Query(100, ge=1, le=500)):
+    con = _conn()
+    try:
+        info = _graph_node_info(con, [int(node_id)]).get(int(node_id))
+        if info is None:
+            raise HTTPException(status_code=404, detail="узел не найден")
+        edges = []
+        for r in con.execute(
+                "SELECT * FROM graph_edge WHERE invalid_at IS NULL "
+                "AND (src_id=? OR dst_id=?) ORDER BY confidence DESC, id DESC LIMIT ?",
+                (int(node_id), int(node_id), int(limit))):
+            d = dict(r)
+            other = int(d["dst_id"]) if int(d["src_id"]) == int(node_id) else int(d["src_id"])
+            ninfo = _graph_node_info(con, [other]).get(other)
+            if ninfo:
+                d["direction"] = "out" if int(d["src_id"]) == int(node_id) else "in"
+                d["neighbor"] = {k: ninfo.get(k) for k in
+                                 ("id", "key", "kind", "name", "fact_id", "live")}
+            edges.append(d)
+        fact = None
+        if info.get("fact_id"):
+            fr = con.execute("SELECT * FROM facts WHERE id=?", (int(info["fact_id"]),)).fetchone()
+            if fr:
+                fact = dict(fr)
+                fact["text"] = _shorten(fact.get("text") or "", 400)
+    finally:
+        con.close()
+    return {"ok": True, "node": info, "fact": fact, "edges": edges,
+            "count": len(edges)}
+
+
+@app.get("/graph/neighbors", dependencies=[Depends(require_token)])
+def graph_neighbors(id: int = Query(..., ge=1),
+                    hops: int = Query(1, ge=1, le=4),
+                    limit: int = Query(50, ge=1, le=500),
+                    directed: bool = Query(False),
+                    relation: str = Query("", max_length=32)):
+    if relation.strip() and relation.strip() not in GRAPH_RELATIONS:
+        raise HTTPException(status_code=400,
+                            detail="relation: " + ", ".join(sorted(GRAPH_RELATIONS)))
+    con = _conn()
+    try:
+        if _graph_node_info(con, [int(id)]).get(int(id)) is None:
+            raise HTTPException(status_code=404, detail="узел не найден")
+        walk = _graph_walk(con, [int(id)], int(hops), directed=directed,
+                           kinds={relation.strip()} if relation.strip() else None,
+                           live_only=True, limit_nodes=int(limit) + 1)
+        info = _graph_node_info(con, list(walk))
+        items = []
+        for nid, n in info.items():
+            step = walk[nid]
+            items.append({**n, "distance": int(step["distance"]),
+                          "via_node": step["prev"], "via_edge_id": step["edge_id"],
+                          "via_edge_kind": step["edge_kind"],
+                          "via_confidence": step["confidence"]})
+        items.sort(key=lambda x: (x["distance"], -x["via_confidence"], x["id"]))
+        items = items[:int(limit)]
+    finally:
+        con.close()
+    return {"ok": True, "id": int(id), "hops": int(hops), "count": len(items),
+            "items": items}
+
+
+@app.get("/graph/path", dependencies=[Depends(require_token)])
+def graph_path(src: int = Query(..., ge=1), dst: int = Query(..., ge=1),
+               max_hops: int = Query(4, ge=1, le=4),
+               directed: bool = Query(False),
+               relation: str = Query("", max_length=32)):
+    """Кратчайший путь между узлами (BFS, до 4 шагов)."""
+    if relation.strip() and relation.strip() not in GRAPH_RELATIONS:
+        raise HTTPException(status_code=400,
+                            detail="relation: " + ", ".join(sorted(GRAPH_RELATIONS)))
+    con = _conn()
+    try:
+        known = _graph_node_info(con, [int(src), int(dst)])
+        if int(src) not in known or int(dst) not in known:
+            raise HTTPException(status_code=404, detail="узел не найден")
+        walk = _graph_walk(con, [int(src)], int(max_hops), directed=directed,
+                           kinds={relation.strip()} if relation.strip() else None,
+                           live_only=True, limit_nodes=500)
+        if int(dst) not in walk:
+            return {"ok": True, "found": False, "src": int(src), "dst": int(dst),
+                    "distance": None, "node_ids": [], "edges": [], "nodes": []}
+        chain = []
+        cur = int(dst)
+        while cur != int(src) and walk[cur]["prev"] is not None:
+            step = walk[cur]
+            chain.append({"src": int(step["prev"]), "dst": cur,
+                          "edge_id": step["edge_id"], "kind": step["edge_kind"],
+                          "confidence": step["confidence"]})
+            cur = int(step["prev"])
+        chain.reverse()
+        node_ids = [int(src)] + [e["dst"] for e in chain]
+        infos = _graph_node_info(con, node_ids)
+        nodes = [{k: infos[i].get(k) for k in
+                  ("id", "key", "kind", "name", "fact_id", "live")}
+                 for i in node_ids if i in infos]
+    finally:
+        con.close()
+    return {"ok": True, "found": True, "src": int(src), "dst": int(dst),
+            "distance": len(chain), "node_ids": node_ids, "edges": chain, "nodes": nodes}
+
+
+@app.get("/graph/facts", dependencies=[Depends(require_token)])
+def graph_facts(id: int = Query(..., ge=1), limit: int = Query(50, ge=1, le=500),
+                include_invalid: bool = Query(False)):
+    """Факты, связанные с узлом (для сущности — все упоминания)."""
+    con = _conn()
+    try:
+        info = _graph_node_info(con, [int(id)]).get(int(id))
+        if info is None:
+            raise HTTPException(status_code=404, detail="узел не найден")
+        ids: list[int] = []
+        if info.get("fact_id"):
+            ids.append(int(info["fact_id"]))
+        for r in con.execute(
+                "SELECT DISTINCT gn.fact_id FROM graph_edge e JOIN graph_node gn ON "
+                "gn.id=CASE WHEN e.src_id=? THEN e.dst_id ELSE e.src_id END "
+                "WHERE (e.src_id=? OR e.dst_id=?) AND e.invalid_at IS NULL "
+                "AND gn.fact_id IS NOT NULL", (int(id), int(id), int(id))):
+            fid = int(r["fact_id"])
+            if fid not in ids:
+                ids.append(fid)
+        if not ids:
+            return {"ok": True, "id": int(id), "count": 0, "items": []}
+        marks = ",".join("?" * len(ids))
+        sql = (f"SELECT id, topic, kind, text, invalid_at, source, updated_at FROM facts "
+               f"WHERE id IN ({marks})")
+        if not include_invalid:
+            sql += " AND invalid_at IS NULL"
+        sql += " LIMIT ?"
+        items = []
+        for r in con.execute(sql, (*ids, int(limit))):
+            d = dict(r)
+            d["text"] = _shorten(d.get("text") or "", 300)
+            items.append(d)
+    finally:
+        con.close()
+    return {"ok": True, "id": int(id), "count": len(items), "items": items}
+
+
+@app.get("/graph/stats", dependencies=[Depends(require_token)])
+def graph_stats():
+    con = _conn()
+    try:
+        nodes = con.execute("SELECT count(*) c FROM graph_node").fetchone()["c"]
+        edges = con.execute("SELECT count(*) c FROM graph_edge WHERE invalid_at IS NULL").fetchone()["c"]
+        by_kind = {str(r["kind"]): int(r["c"]) for r in con.execute(
+            "SELECT kind, count(*) c FROM graph_node GROUP BY kind ORDER BY c DESC")}
+        by_rel = {str(r["kind"]): int(r["c"]) for r in con.execute(
+            "SELECT kind, count(*) c FROM graph_edge WHERE invalid_at IS NULL "
+            "GROUP BY kind ORDER BY c DESC")}
+        pending = con.execute(
+            "SELECT count(*) c FROM facts f LEFT JOIN graph_node gn ON gn.fact_id=f.id "
+            "WHERE gn.id IS NULL AND f.kind NOT IN (?,?,?)",
+            tuple(sorted(TRACE_KINDS))).fetchone()["c"]
+        conflicts_open = con.execute(
+            "SELECT count(*) c FROM fact_conflict WHERE status='open'").fetchone()["c"]
+    finally:
+        con.close()
+    return {"ok": True, "nodes": int(nodes), "edges": int(edges),
+            "nodes_by_kind": by_kind, "edges_by_kind": by_rel,
+            "pending_facts": int(pending), "open_conflicts": int(conflicts_open)}
+
+
+@app.post("/graph/backfill", dependencies=[Depends(require_token)])
+async def graph_backfill(max_batches: int = Query(5, ge=1, le=100)):
+    """Достроить граф для существующих фактов; идемпотентно, порциями."""
+    return {"ok": True, **await asyncio.to_thread(_graph_backfill,
+                                                 GRAPH_BACKFILL_BATCH, int(max_batches))}
 
 
 @app.get("/stale", dependencies=[Depends(require_token)])
@@ -4876,6 +6593,10 @@ async def forget(id: int | None = None, topic: str | None = None):
                     con.execute("DELETE FROM fact_hash WHERE fact_id=?", (fid,))
                 except Exception:
                     pass
+            try:
+                _graph_purge(con, ids)
+            except Exception:
+                pass
             con.commit()
     finally:
         con.close()

@@ -43,6 +43,13 @@ def _wipe() -> None:
         con.execute("DELETE FROM fact_link")
         con.execute("DELETE FROM consolidation_log")
         con.execute("DELETE FROM maintenance_log")
+        # Граф, конфликты и LLM-аудит: иначе id/узлы предыдущего теста
+        # попадают в выборки следующего (особенно в статистику графа).
+        con.execute("DELETE FROM graph_edge")
+        con.execute("DELETE FROM graph_node")
+        con.execute("DELETE FROM fact_conflict")
+        con.execute("DELETE FROM llm_job")
+        con.execute("DELETE FROM meta WHERE key LIKE 'llm_dream%'")
         try:
             con.execute("DELETE FROM fact_vec")
         except Exception:

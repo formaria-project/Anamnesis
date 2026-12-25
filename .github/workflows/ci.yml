@@ -39,6 +39,7 @@ jobs:
           server/contextd.py
           server/contextd_mcp.py
           server/pg_store.py
+          server/llm_consolidator.py
           server/session_ingest.py
           clients/contextd_hook.py
           scripts/migrate_sqlite_to_pg.py

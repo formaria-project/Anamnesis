@@ -77,6 +77,34 @@ TOOLS = [
             },
         },
     },
+    {
+        "name": "memory_graph",
+        "description": (
+            "Explore the typed knowledge graph: find entity/fact nodes, walk "
+            "typed relations up to four hops, find a shortest path, list facts "
+            "linked to a node, or inspect open conflicts. Use memory_search for "
+            "plain text recall; graph results are evidence for multi-hop and "
+            "relationship questions."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string",
+                           "enum": ["search", "neighbors", "path", "facts",
+                                    "conflicts", "stats"]},
+                "query": {"type": "string", "description": "Node name/key for search"},
+                "id": {"type": "integer", "description": "Node id for neighbors/facts"},
+                "src": {"type": "integer", "description": "Source node id for path"},
+                "dst": {"type": "integer", "description": "Destination node id for path"},
+                "hops": {"type": "integer", "description": "1-4, default 1"},
+                "limit": {"type": "integer", "description": "Max items, default 20"},
+                "directed": {"type": "boolean", "description": "Follow edge direction"},
+                "relation": {"type": "string", "description": "Filter by edge kind"},
+                "kind": {"type": "string", "description": "Node kind filter for search"},
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
@@ -131,6 +159,39 @@ def _dispatch(name: str, args: dict) -> str:
             raise ValueError("give id or topic")
         res = _call("DELETE", "/forget", params=params)
         return f"deleted {res.get('deleted', 0)} fact(s)"
+    if name == "memory_graph":
+        action = str(args.get("action") or "").strip().lower()
+        if action == "search":
+            params = {"q": args.get("query", ""), "limit": int(args.get("limit", 20))}
+            if args.get("kind"):
+                params["kind"] = args["kind"]
+            res = _call("GET", "/graph/search", params=params)
+        elif action == "neighbors":
+            params = {"id": int(args["id"]), "hops": int(args.get("hops", 1)),
+                      "limit": int(args.get("limit", 50)),
+                      "directed": str(bool(args.get("directed", False))).lower()}
+            if args.get("relation"):
+                params["relation"] = args["relation"]
+            res = _call("GET", "/graph/neighbors", params=params)
+        elif action == "path":
+            params = {"src": int(args["src"]), "dst": int(args["dst"]),
+                      "max_hops": int(args.get("hops", 4)),
+                      "directed": str(bool(args.get("directed", False))).lower()}
+            if args.get("relation"):
+                params["relation"] = args["relation"]
+            res = _call("GET", "/graph/path", params=params)
+        elif action == "facts":
+            res = _call("GET", "/graph/facts",
+                        params={"id": int(args["id"]),
+                                "limit": int(args.get("limit", 50))})
+        elif action == "conflicts":
+            res = _call("GET", "/conflicts",
+                        params={"limit": int(args.get("limit", 20)), "status": "open"})
+        elif action == "stats":
+            res = _call("GET", "/graph/stats")
+        else:
+            raise ValueError("memory_graph action: search|neighbors|path|facts|conflicts|stats")
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
     raise ValueError(f"unknown tool: {name}")
 
 

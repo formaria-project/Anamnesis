@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 TABLES = (
     "fact_vec", "fact_search", "fact_link", "consolidation_log",
     "maintenance_log", "ingest_queue", "version_chunk", "source_version",
+    "llm_job", "fact_conflict", "graph_edge", "graph_node",
     "fact_entity", "fact_hash", "fact_keys", "facts",
 )
 
@@ -163,3 +164,99 @@ def test_source_version_uses_returning_id(api):
         assert [c["id"] for c in chunks] == [fid]
     finally:
         con.close()
+
+
+def test_graph_path_backfill_and_conflict_on_postgres(api):
+    fid = api.post("/remember", json={
+        "text": "Сервер Aurora PGAD5X с адресом 10.20.30.40 использует PostgreSQL",
+        "topic": "test/pg/graph", "kind": "fact", "embed": False}).json()["id"]
+    stats = api.get("/graph/stats").json()
+    assert stats["nodes"] >= 3 and stats["edges"] >= 2, stats
+    found = api.get("/graph/search", params={"q": "PGAD5X"}).json()
+    assert found["count"] >= 1
+    code = next(i for i in found["items"] if i["kind"] == "code")
+    assert fid in [f["id"] for f in api.get("/graph/facts", params={"id": code["id"]}).json()["items"]]
+
+    p = api.post("/graph/node", json={"name": "PG Meridian", "kind": "project"}).json()["node"]
+    s = api.post("/graph/node", json={"name": "PG Aurora", "kind": "service"}).json()["node"]
+    t = api.post("/graph/node", json={"name": "PG Vector", "kind": "technology"}).json()["node"]
+    for src, dst in (("PG Meridian", "PG Aurora"), ("PG Aurora", "PG Vector")):
+        edge = api.post("/graph/edge", json={"src": src, "dst": dst,
+                                             "kind": "depends_on", "confidence": 0.9})
+        assert edge.status_code == 200, edge.text
+    path = api.get("/graph/path", params={"src": p["id"], "dst": t["id"],
+                                            "max_hops": 2}).json()
+    assert path["found"] is True and path["distance"] == 2, path
+    assert path["node_ids"] == [p["id"], s["id"], t["id"]]
+
+    a = api.post("/remember", json={
+        "text": "Конфликт PG A: сервис Aurora слушает порт 8080",
+        "topic": "test/pg/conflict", "kind": "fact", "embed": False}).json()["id"]
+    b = api.post("/remember", json={
+        "text": "Конфликт PG B: сервис Aurora слушает порт 9090",
+        "topic": "test/pg/conflict", "kind": "fact", "embed": False}).json()["id"]
+    assert api.post("/link", json={"src_id": a, "dst_id": b, "kind": "contradicts",
+                                   "note": "PG conflict"}).status_code == 200
+    cards = api.get("/conflicts").json()["items"]
+    card = next(c for c in cards if {c["a"]["id"], c["b"]["id"]} == {a, b})
+    res = api.post(f"/conflicts/{card['id']}/resolve",
+                   json={"action": "keep_b", "note": "PG winner B"}).json()
+    assert res["winner_id"] == b and res["loser_id"] == a
+    con = contextd._conn()
+    try:
+        lost = con.execute("SELECT invalid_at,superseded_by FROM facts WHERE id=?",
+                           (a,)).fetchone()
+        assert lost["invalid_at"] and lost["superseded_by"] == b
+        # Backfill на PG: удаляем граф и восстанавливаем порциями.
+        con.execute("DELETE FROM graph_edge")
+        con.execute("DELETE FROM graph_node")
+        con.execute("DELETE FROM fact_conflict")
+        con.commit()
+    finally:
+        con.close()
+    out = api.post("/graph/backfill", params={"max_batches": 10}).json()
+    assert out["ok"] and out["left"] == 0 and out["indexed"] >= 2, out
+    assert api.get("/graph/stats").json()["pending_facts"] == 0
+
+
+def test_llm_update_on_postgres_and_audit(api, monkeypatch):
+    old = api.post("/remember", json={
+        "text": "Сервис PGLLM Update работает на порту 5100",
+        "topic": "test/pg/llm", "kind": "fact", "embed": False}).json()
+    new = api.post("/remember", json={
+        "text": "Сервис PGLLM Update работает на порту 5200",
+        "topic": "test/pg/llm", "kind": "fact", "embed": False}).json()
+    assert old["action"] == "inserted" and new["action"] == "inserted"
+
+    class Fake:
+        async def chat_json(self, messages, max_tokens=1200):
+            return {"operation": "UPDATE", "target_ids": [old["id"]],
+                    "keep_ids": [], "confidence": 0.94, "reason": "PG версия порта",
+                    "relations": [{"target_id": old["id"], "kind": "related",
+                                   "confidence": 0.8, "note": "PG связь"}]}
+
+    monkeypatch.setattr(contextd, "LLM_ENABLED", True)
+    monkeypatch.setattr(contextd, "LLM_AUTO", False)
+    monkeypatch.setattr(contextd, "_llm_chat", lambda: Fake())
+    res = api.post("/llm/consolidate", params={"fact_id": new["id"]}).json()
+    assert res["applied"] is True and res["effective_operation"] == "UPDATE", res
+    con = contextd._conn()
+    try:
+        lost = con.execute("SELECT invalid_at,superseded_by FROM facts WHERE id=?",
+                           (old["id"],)).fetchone()
+        kept = con.execute("SELECT invalid_at FROM facts WHERE id=?",
+                           (new["id"],)).fetchone()
+        job = con.execute("SELECT state,result FROM llm_job WHERE id=?",
+                          (res["job_id"],)).fetchone()
+        graph = con.execute(
+            "SELECT count(*) c FROM graph_edge e JOIN graph_node s ON s.id=e.src_id "
+            "JOIN graph_node d ON d.id=e.dst_id WHERE e.kind='supersedes' "
+            "AND s.fact_id=? AND d.fact_id=? AND e.invalid_at IS NULL",
+            (new["id"], old["id"])).fetchone()["c"]
+    finally:
+        con.close()
+    assert lost["invalid_at"] and lost["superseded_by"] == new["id"]
+    assert kept["invalid_at"] is None and graph >= 1
+    assert job["state"] == "done" and "PG версия порта" in job["result"]
+    jobs = api.get("/llm/jobs").json()["items"]
+    assert jobs[0]["id"] == res["job_id"] and jobs[0]["result"]["operation"] == "UPDATE"
