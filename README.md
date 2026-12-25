@@ -33,6 +33,7 @@
 - [Documentation](#documentation)
 - [Development and tests](#development-and-tests)
 - [Support the project](#support-the-project)
+  - [Crypto donations](#crypto-donations)
 - [License](#license)
 
 ## Why it matters
@@ -426,7 +427,21 @@ Russia):
 [![Donate via DonationAlerts](https://img.shields.io/badge/Donate%20via-DonationAlerts-FF5F5F?style=for-the-badge)](https://www.donationalerts.com/r/wixxct)
 
 The repository also contains [`.github/FUNDING.yml`](.github/FUNDING.yml), which
-enables GitHub's Sponsor button with the same link. Thank you for your support.
+enables GitHub's Sponsor button with the same link.
+
+### Crypto donations
+
+You can also support the project with cryptocurrency:
+
+| Network | Assets | Address |
+|---|---|---|
+| Bitcoin mainnet | BTC | `bc1qu56n5uy5zkp7vehn7jhfvx75krq8857352w6dz` |
+| Ethereum mainnet | ETH, ERC-20 | `0x29db02501FbED2FBc424E4145aD7935b98DEEd02` |
+| Tron mainnet | TRX, TRC-20 | `TCygtA2c4v1fVbGaesFPX3LrAtYmyzLPBh` |
+
+Please send only the specified asset on the matching network: transfers in
+another network or an incompatible token standard may be lost. Check the address
+before sending. Thank you for your support.
 
 ## License
 
