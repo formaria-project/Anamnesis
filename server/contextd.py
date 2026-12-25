@@ -4894,7 +4894,11 @@ async def _queue_worker() -> None:
                     pass
         if not did_work:
             try:
-                await asyncio.wait_for(_wake.wait(), timeout=2.0)
+                # API /ingest будит воркер сразу; таймаут — только для строк,
+                # вставленных в БД в обход API. Большой запас не даёт
+                # фоновому воркеру перехватить такую строку у прямых
+                # вызывающих _claim (это проверяют тесты очереди).
+                await asyncio.wait_for(_wake.wait(), timeout=15.0)
             except Exception:
                 pass
             _wake.clear()
