@@ -105,6 +105,69 @@ TOOLS = [
             "required": ["action"],
         },
     },
+    {
+        "name": "code_index",
+        "description": (
+            "Index or update source files for code understanding. Send file "
+            "contents; secret paths and ignored directories are rejected server-side. "
+            "The server stores symbols/edges and returns indexed/skipped counts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo": {"type": "string", "description": "Repository name"},
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "text": {"type": "string"},
+                        },
+                        "required": ["path", "text"],
+                    },
+                },
+                "prune": {"type": "boolean", "description": "Remove files absent from payload"},
+                "force": {"type": "boolean", "description": "Reindex unchanged files"},
+            },
+            "required": ["repo", "files"],
+        },
+    },
+    {
+        "name": "code_navigate",
+        "description": (
+            "Navigate indexed source code by AST/structural symbols: search "
+            "camelCase/snake_case, file outline, definition, references, call graph "
+            "callers/callees, change impact, or a compact context bundle. Use repo "
+            "names from GET /code/repos."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string",
+                           "enum": ["repos", "status", "search", "outline", "definition",
+                                    "symbol", "references", "callgraph", "impact",
+                                    "context"]},
+                "repo": {"type": "string"},
+                "path": {"type": "string", "description": "File path for outline/definition/disambiguation"},
+                "query": {"type": "string", "description": "Search query for search/context"},
+                "name": {"type": "string", "description": "Symbol name for definition/references"},
+                "symbol": {"type": "string", "description": "Symbol name for callgraph/impact"},
+                "symbol_id": {"type": "integer", "description": "Exact symbol id"},
+                "kind": {"type": "string"},
+                "limit": {"type": "integer"},
+                "direction": {"type": "string", "enum": ["callers", "callees", "both"]},
+                "depth": {"type": "integer", "description": "1-4"},
+                "budget": {"type": "integer", "description": "Token budget for context"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "platform_whoami",
+        "description": "Show the tenant, role, scopes and auth mode of the configured token.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
 
@@ -192,6 +255,76 @@ def _dispatch(name: str, args: dict) -> str:
         else:
             raise ValueError("memory_graph action: search|neighbors|path|facts|conflicts|stats")
         return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+    if name == "code_index":
+        res = _call("POST", "/code/index", body={
+            "repo": args["repo"],
+            "files": args.get("files") or [],
+            "prune": bool(args.get("prune", False)),
+            "force": bool(args.get("force", False)),
+        })
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+    if name == "code_navigate":
+        action = str(args.get("action") or "").strip().lower()
+        if action == "repos":
+            res = _call("GET", "/code/repos")
+        elif action == "status":
+            res = _call("GET", "/code/status")
+        elif action == "search":
+            params = {"repo": args["repo"], "q": args.get("query", ""),
+                      "limit": int(args.get("limit", 20))}
+            if args.get("kind"):
+                params["kind"] = args["kind"]
+            res = _call("GET", "/code/search", params=params)
+        elif action == "outline":
+            params = {"repo": args["repo"]}
+            if args.get("path"):
+                params["path"] = args["path"]
+            res = _call("GET", "/code/outline", params=params)
+        elif action == "definition":
+            params = {"repo": args["repo"], "name": args["name"],
+                      "limit": int(args.get("limit", 10))}
+            if args.get("path"):
+                params["path"] = args["path"]
+            res = _call("GET", "/code/definition", params=params)
+        elif action == "symbol":
+            res = _call("GET", "/code/symbol",
+                        params={"repo": args["repo"], "id": int(args["symbol_id"])})
+        elif action == "references":
+            params = {"repo": args["repo"],
+                      "limit": int(args.get("limit", 50))}
+            if args.get("name"):
+                params["name"] = args["name"]
+            if args.get("symbol_id"):
+                params["symbol_id"] = int(args["symbol_id"])
+            if args.get("path"):
+                params["path"] = args["path"]
+            res = _call("GET", "/code/references", params=params)
+        elif action in ("callgraph", "impact"):
+            params = {"repo": args["repo"], "depth": int(args.get("depth", 2))}
+            if args.get("symbol"):
+                params["symbol"] = args["symbol"]
+            if args.get("symbol_id"):
+                params["symbol_id"] = int(args["symbol_id"])
+            if args.get("path"):
+                params["path"] = args["path"]
+            if action == "callgraph":
+                params["direction"] = args.get("direction", "both")
+                res = _call("GET", "/code/callgraph", params=params)
+            else:
+                params["limit"] = int(args.get("limit", 100))
+                res = _call("GET", "/code/impact", params=params)
+        elif action == "context":
+            res = _call("GET", "/code/context", params={
+                "repo": args["repo"], "q": args["query"],
+                "budget": int(args.get("budget", 800))})
+        else:
+            raise ValueError(
+                "code_navigate action: repos|status|search|outline|definition|"
+                "symbol|references|callgraph|impact|context")
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+    if name == "platform_whoami":
+        return json.dumps(_call("GET", "/platform/whoami"),
+                          ensure_ascii=False, separators=(",", ":"))
     raise ValueError(f"unknown tool: {name}")
 
 

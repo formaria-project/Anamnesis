@@ -211,3 +211,56 @@ docker exec -i contextd-pg pg_restore -U contextd -d contextd --clean --if-exist
 Для регулярных бэкапов — `pgBackRest` или `pg_dump` по cron с копией на другой
 диск; WAL-архивирование даёт PITR. Старый SQLite-файл сохранять минимум до
 подтверждённой проверки после переключения.
+
+## Тенанты и код в PostgreSQL
+
+Начиная с волн 7–8, `_PG_TABLES`/`_PG_INDEXES` создают в `public` (default) и в
+каждой тенантной схеме таблицы `code_repo`, `code_file`, `code_symbol`,
+`code_edge`, `platform_tenant`, `platform_token`. Для тенанта `acme` сервер
+выполняет `CREATE SCHEMA IF NOT EXISTS "tenant_acme"`, а затем инициализирует
+её с `search_path = "tenant_acme", public`: все таблицы памяти, графа, LLM и
+кода создаются в его схеме. `search_path` выставляется на каждом соединении
+тенанта; control-plane `platform_tenant`/`platform_token` читаются только из
+`public`. Имена схем — из проверенного slug (`^[a-z][a-z0-9_]{1,31}$`), не из
+произвольного ввода.
+
+Проверка после обновления на боевой/тестовой БД:
+
+```sql
+SELECT table_name FROM information_schema.tables
+ WHERE table_schema='public'
+   AND table_name IN ('code_repo','code_file','code_symbol','code_edge',
+                      'platform_tenant','platform_token')
+ ORDER BY table_name;
+SELECT slug,name,status FROM public.platform_tenant ORDER BY slug;
+-- для каждого тенанта:
+SELECT table_name FROM information_schema.tables
+ WHERE table_schema='tenant_acme' ORDER BY table_name;
+```
+
+Тесты: `tests/test_postgres_backend.py` включает
+`test_code_understanding_and_tenant_schema_on_postgres` — индексация/навигация
+по коду, создание тенанта, запись/поиск в его схеме, физическая проверка
+`tenant_pgtenant.facts`/`code_symbol` и отсутствие данных в `public`. Запуск
+только на **одноразовой** БД:
+
+```bash
+CONTEXTD_BACKEND=postgres CONTEXTD_TEST_PG_DSN='postgresql://.../contextd_test' \
+  pytest -q tests/test_postgres_backend.py
+```
+
+После прогона удалите тестовую БД целиком (или как минимум схемы `tenant_*`,
+созданные тестами); не запускайте тесты/мигратор на боевой `contextd`.
+`pg_dump` теперь включает и `tenant_*`-схемы, и таблицы кода; бэкап стал
+больше на объём исходников. При восстановлении убедитесь, что установлено
+расширение `vector` (оно общее для БД) и что `search_path` тенантов не
+переопределён в `ALTER ROLE`/`ALTER DATABASE` неожиданным образом.
+
+Ограничения: RLS не используется (изоляция через отдельные схемы и
+`search_path`); пользователи PostgreSQL с правом читать схему `public` или
+иметь произвольный `search_path` в обход приложения могут видеть данные
+тенантов. Выдавайте приложению отдельную роль БД и не давайте её арендаторам.
+Пул соединений и подготовленные запросы должны учитывать, что `search_path`
+различается для default и тенантов; текущая реализация открывает соединение
+на запрос/операцию с нужным `search_path`, не переиспользуя соединение между
+тенантами.

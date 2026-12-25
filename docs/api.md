@@ -759,3 +759,85 @@ curl -X POST "http://192.168.88.161:8090/expire?days=7&dry_run=false" -H "X-Cont
 Группировка по нормализованному ключу, из группы остаётся самая длинная запись
 (при равенстве — самая старая). Перед `apply=true` — бэкап базы: операция
 необратимая и, как всякая массовая уборка, имеет право ошибиться.
+
+## Понимание кода
+
+Код — отдельное пространство имён (`code_repo`, `code_file`, `code_symbol`,
+`code_edge`) внутри хранилища текущего тенанта. Все маршруты требуют токен;
+GET — скоуп `read`, изменение — `write`. Полное описание языков, парсера,
+форматов, безопасности и ограничений — [code.md](code.md).
+
+| Метод и путь | Параметры / тело | Ответ |
+|---|---|---|
+| `POST /code/index` | `{repo, files:[{path,text}], prune=false, force=false}` | `{ok, repo, indexed, unchanged, removed, symbols, edges, resolved_edges, skipped, errors, totals}` |
+| `GET /code/repos` | — | `{ok, items:[{name,description,created_at,updated_at,files,symbols,edges}]}` |
+| `GET /code/status` | — | Языки, лимиты, счётчики по языкам и видам символов |
+| `GET /code/outline` | `repo`, `path` (опционально) | С `path` — `{repo,path,language,line_count,content_hash,parse_error,symbols[]}`; без — `{repo,files[],symbols:[]}` |
+| `GET /code/search` | `repo`, `q`, `kind` (опц.), `limit=20` (1..100) | `{ok,repo,query,count,items[{...symbol...,score}]}` |
+| `GET /code/definition` | `repo`, `name`, `path` (опц.), `limit=10` (1..100) | `{ok,repo,name,count,items[]}` с `code` и `truncated` |
+| `GET /code/symbol` | `repo`, `id` | `{ok,repo,symbol}` со сниппетом |
+| `GET /code/references` | `repo`, `name` или `symbol_id`, `path` (опц.), `limit=50` | `{ok,repo,symbol,targets,count,items:[{edge_id,kind,line,path,language,from}]}` |
+| `GET /code/callgraph` | `repo`, `symbol` или `symbol_id`, `path` (опц.), `direction=both`, `depth=2` | `{ok,repo,root,nodes,edges,direction,depth}` |
+| `GET /code/impact` | `repo`, `symbol` или `symbol_id`, `path`, `depth=2`, `limit=100` | `{ok,repo,root,affected,count,depth}` |
+| `GET /code/context` | `repo`, `q`, `budget=800` (120..4000) | `{ok,repo,query,context,items,tokens_est,budget}` |
+| `DELETE /code/repo` | `?name=` | `{ok,repo,removed_files,removed_symbols,removed_edges}` |
+
+Примеры:
+
+```bash
+curl -s -X POST "$ANAMNESIS_URL/code/index" \
+  -H "X-Context-Token: $ANAMNESIS_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"repo":"demo","files":[{"path":"app.py","text":"def f():\n    return g()\n"}]}'
+curl -sG "$ANAMNESIS_URL/code/definition" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
+  --data-urlencode 'repo=demo' --data-urlencode 'name=f'
+curl -sG "$ANAMNESIS_URL/code/callgraph" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
+  --data-urlencode 'repo=demo' --data-urlencode 'symbol=f' --data-urlencode 'direction=both'
+```
+
+- `direction` callgraph: `callers`, `callees`, `both`; `depth` 1..4. `impact`
+  идёт по обратным рёбрам `calls/inherits/implements/references`; у элементов
+  есть `distance`, `direct`, `via_kind`, `via_symbol_id`.
+- `references` ищет вхождения `calls/inherits/implements/references` в
+  `code_edge` по резолвленному `dst_symbol_id`; для выбора конкретного
+  омонима передайте `path` или `symbol_id`.
+- `prune=true` удаляет файлы, которых нет в текущем пейлоаде. Секретные/
+  игнорируемые пути и файлы сверх лимитов не индексируются; превышение
+  `CODE_MAX_FILES`/`CODE_MAX_TOTAL_BYTES` даёт `413`. Опции:
+  `CONTEXTD_CODE_MAX_FILE_BYTES=262144`, `CONTEXTD_CODE_MAX_FILES=2000`,
+  `CONTEXTD_CODE_MAX_TOTAL_BYTES=16777216`.
+- Неизвестный репозиторий/файл/символ — `404`; нет скоупа — `403`; неверный
+  `ana_`-токен — `401`. MCP-инструменты: `code_index` и `code_navigate`
+  (`repos|status|search|outline|definition|symbol|references|callgraph|impact|context`).
+
+## Платформа: тенанты, токены и скоупы
+
+Подробная модель — [platform.md](platform.md). Legacy `CONTEXTD_TOKEN` —
+root/admin тенанта `default`. Платформенные токены начинаются с `ana_`, в БД
+хранится только sha256; открытый токен возвращается один раз при создании.
+Тенант запроса определяется токеном; данные хранятся физически отдельно:
+SQLite-файл `<TENANT_DIR>/<slug>.db` или PostgreSQL-схема `tenant_<slug>`.
+
+| Метод и путь | Кто | Параметры / тело | Ответ |
+|---|---|---|---|
+| `GET /platform/whoami` | любой действующий токен | — | `{tenant,role,scopes,is_root,legacy,token_id,auth}` |
+| `GET /platform/tenants` | root | — | `{ok,items:[{slug,name,status,created_at,updated_at}]}` |
+| `POST /platform/tenants` | root | `{slug,name?}` | `{ok,slug,name,status,created_at,updated_at}`; `409` на дубликат |
+| `PATCH /platform/tenants/{slug}` | root | `{name?,status?:active|disabled}` | Обновлённый тенант; `404` если нет |
+| `POST /platform/tokens` | root или admin тенанта | `{tenant?,name?,role?:reader|editor|admin,scopes?,expires_at?}` | Метаданные + `token` (единственный раз) |
+| `GET /platform/tokens` | root или admin тенанта | `tenant`, `include_revoked=false` | `{ok,items:[...]}`, без `token`/`token_hash`; админ тенанта видит только свой |
+| `DELETE /platform/tokens/{id}` | root или admin тенанта | — | `{ok,id,tenant,revoked_at}`; мягкий отзыв, идемпотентно |
+
+- `scopes` — непустое подмножество скоупов роли; `expires_at` — ISO-8601 в
+  будущем; роль можно сузить только вниз. Неизвестный `ana_`, отозванный,
+  просроченный токен или токен отключённого тенанта → `401`; нехватка
+  скоупа/root → `403`.
+- Root-only: список/создание/изменение тенантов, выпуск/просмотр/отзыв токенов
+  другого тенанта. `admin` тенанта управляет только его токенами и не может
+  стать root. `whoami` доступен с любым действующим токеном.
+- Административные маршруты (`/reindex`, `/dedupe`, `/doctor`,
+  `/maintenance/run`, `/source/forget`, `/llm/consolidate`, `/llm/dream`)
+  требуют `admin`; `/recall_hook` — `read`; остальные GET — `read`, POST/
+  PATCH/DELETE изменяющие — `write`.
+- Фоновые воркеры (очередь `/ingest`, LLM, maintenance, graph backfill)
+  обходят активных тенантов; действия с токеном тенанта выполняются только в
+  его хранилище. Коннекторы/SDK см. [sdk/README.md](../sdk/README.md).

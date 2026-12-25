@@ -141,6 +141,54 @@ OpenAI-совместимого провайдера. Модель не имее
 `CONTEXTD_LLM_MODEL`; это аддитивные возможности. Детали модели, API и
 гарантий — в [graph-llm.md](graph-llm.md).
 
+### 6. Понимание кода
+
+```
+POST /code/index {repo, files[{path,text}]}
+        │ sha256/лимиты/секрет-фильтры
+        ▼
+server/code_understanding.py: parse_file (Python AST, структурный сканер)
+        │ symbols[] + edges[]
+        ▼
+code_repo → code_file → code_symbol (parent_id) + code_edge
+        │                      ▲
+        │ prune/force/incremental по content_hash
+        ▼
+/code/outline /search /definition /references /callgraph /impact /context
+        ▲
+SDK CodeRepoConnector / MCP code_index + code_navigate
+```
+
+Код отделён от памяти: свои таблицы в том же тенантном хранилище, свой API;
+`/recall` не смешивает факты и код. Индексация — push: файлы присылает
+клиент, сервер не читает диск. Python разбирается stdlib `ast`, остальные
+языки — структурным сканером без tree-sitter; search нормализует camelCase/
+snake_case. Рёбра-вызовы резолвятся по qualified name/имени/хвосту с
+приоритетом того же файла. Детали и ограничения — [code.md](code.md).
+
+### 7. Мультитенантность и платформа
+
+```
+HTTP: X-Context-Token → middleware → Identity(tenant, role, scopes)
+       └─ legacy TOKEN → root/default
+       └─ ana_… → sha256 → platform_token (control-plane default)
+                         └─ revoke/expiry/tenant disabled → 401
+       │ contextvar
+       ▼
+ require_token (read/write/admin) → endpoint → _conn() текущего тенанта
+                                   │
+             default: CONTEXTD_DB / public
+             tenant:  TENANT_DIR/<slug>.db / schema tenant_<slug>
+```
+
+`platform_tenant` и `platform_token` читаются всегда из default-хранилища.
+Таблицы памяти/графа/LLM/кода у тенанта свои; переключение — `_conn()` по
+`ContextVar`, без общего `WHERE tenant_id`. Фоновые воркеры очереди, LLM,
+maintenance и graph backfill итерируют активные тенанты, устанавливая
+контекст на шаг. Управление реестром и чужими токенами — только `is_root`;
+`admin` тенанта ограничен своим хранилищем. SDK/коннекторы живут в `sdk/`.
+Модель, API и границы — [platform.md](platform.md).
+
 ## Сервисы вокруг (на этом сервере)
 
 | Порт | Сервис | Роль в памяти |

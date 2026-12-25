@@ -310,3 +310,50 @@ systemctl start contextd
 Копирование файла на живой базе без `.backup` тоже обычно работает (WAL), но
 `.backup` не даёт поймать половину транзакции. Перед `/dedupe?apply=true`,
 `/reindex` и любым `UPDATE` пачкой — бэкап обязателен.
+
+## Код: `code_*`
+
+Понимание кода не добавляет колонок в `facts` и не смешивается с памятью.
+Четыре таблицы:
+
+- `code_repo(id, name UNIQUE, description, created_at, updated_at)`;
+- `code_file(id, repo_id, path, language, content, content_hash, size_bytes,
+  line_count, parse_error, parser, indexed_at, UNIQUE(repo_id,path))` — здесь
+  лежит полный текст файла для snippet-выдачи, поэтому бэкап теперь содержит
+  и код;
+- `code_symbol(id, repo_id, file_id, parent_id, name, qualified_name, kind,
+  start_line, end_line, signature, docstring, tokens, is_exported, ...)`;
+- `code_edge(id, repo_id, src_file_id, src_symbol_id, dst_name, dst_symbol_id,
+  kind, line, confidence, UNIQUE(...))` — `imports`, `calls`, `inherits`,
+  `implements`, `references`; `dst_symbol_id=0` означает неразрешённый вызов.
+
+Удаление репозитория (`DELETE /code/repo?name=`) удаляет его файлы, символы и
+рёбра в одной транзакции; `prune=true` удаляет отсутствующие в новом
+пейлоаде файлы. В PostgreSQL те же таблицы создаются в схеме каждого тенанта
+и в `public` для default. Подробности — [code.md](code.md).
+
+## Платформенные таблицы и тенанты
+
+Control-plane (только default):
+
+- `platform_tenant(id, slug UNIQUE, name, status, created_at, updated_at)` —
+  `default` создаётся при инициализации; остальные через API;
+- `platform_token(id, tenant_slug, name, token_hash UNIQUE, token_prefix,
+  role, scopes, created_at, last_used_at, expires_at, revoked_at)` — sha256
+  сырого `ana_`-токена; сам токен не хранится. `scopes` — CSV-подмножество
+  роли, пусто = скоупы роли. `revoked_at` — мягкий отзыв.
+
+В именованном тенанте все таблицы памяти/графа/LLM/кода — свои. SQLite:
+`TENANT_DIR/<slug>.db` (по умолчанию `tenants/` рядом с `CONTEXTD_DB`);
+PostgreSQL: схема `tenant_<slug>` с поисковым `search_path = tenant_<slug>,
+public`. Таблицы `platform_*` в тенантном хранилище — пустые копии для
+единого `SCHEMA`, авторизация их не читает. Тенант нельзя удалить, только
+`disabled`; данные при этом сохраняются.
+
+**Бэкап.** Для PostgreSQL `pg_dump` включает все схемы `tenant_*`; проверьте
+их наличие в дампе. Для SQLite копируйте/делайте `.backup` не только
+`CONTEXTD_DB`, но и все файлы `CONTEXTD_TENANT_DIR/*.db` (целостный набор —
+на остановленном сервисе или согласованно через `sqlite3 .backup` для
+каждого файла). Восстановление — вернуть файлы/схемы на место; реестр
+`platform_tenant` должен соответствовать каталогу. Тенанты создаются пустыми:
+перенос старых данных — отдельная ручная операция.

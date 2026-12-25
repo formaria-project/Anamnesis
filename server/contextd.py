@@ -14,14 +14,17 @@ import json
 import math
 import os
 import re
+import secrets
 import sqlite3
 import struct
 import sys
 import time
 import threading
 import unicodedata
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -33,8 +36,19 @@ from llm_consolidator import (
     dream_messages,
     intake_messages,
 )
+from code_understanding import (
+    CODE_EXTENSIONS,
+    detect_language,
+    identifier_tokens,
+    is_ignored_dir,
+    is_secret_path,
+    parse_file,
+)
 
 DB_PATH = os.environ.get("CONTEXTD_DB", "/srv/contextd/context.db")
+BASE_DB_DIR = os.path.dirname(os.path.abspath(DB_PATH))
+TENANT_DIR = os.environ.get(
+    "CONTEXTD_TENANT_DIR", os.path.join(BASE_DB_DIR, "tenants"))
 BACKEND = os.environ.get("CONTEXTD_BACKEND", "sqlite").strip().lower() or "sqlite"
 PG_DSN = os.environ.get("CONTEXTD_PG_DSN", "").strip()
 if BACKEND not in ("sqlite", "postgres"):
@@ -51,6 +65,9 @@ EMBED_URL = os.environ.get("CONTEXTD_EMBED_URL", "").strip()
 EMBED_MODEL = os.environ.get("CONTEXTD_EMBED_MODEL", "bge-m3")
 EMBED_DIM = int(os.environ.get("CONTEXTD_EMBED_DIM", "1024"))
 DEFAULT_BUDGET = int(os.environ.get("CONTEXTD_BUDGET", "800"))
+CODE_MAX_FILE_BYTES = max(1024, int(os.environ.get("CONTEXTD_CODE_MAX_FILE_BYTES", "262144")))
+CODE_MAX_FILES = max(1, int(os.environ.get("CONTEXTD_CODE_MAX_FILES", "2000")))
+CODE_MAX_TOTAL_BYTES = max(1024, int(os.environ.get("CONTEXTD_CODE_MAX_TOTAL_BYTES", "16777216")))
 
 # Моделью, которой считаны векторы, нельзя управлять «на глаз»: у bge-m3 и
 # другой модели пространства несовместимы. Что записано в базе, а что в env —
@@ -70,6 +87,30 @@ _wake = None
 _vec_ready = False
 _vec_error = ""
 _metrics: dict[str, int] = {}
+_TENANT_READY: set[str] = set()
+_TENANT_INIT_LOCK = threading.RLock()
+_TENANT_SLUG_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+
+
+class Identity(NamedTuple):
+    tenant: str
+    role: str
+    scopes: tuple[str, ...]
+    token_id: int | None = None
+    is_root: bool = False
+    legacy: bool = False
+
+    def can(self, scope: str) -> bool:
+        return scope in self.scopes
+
+
+ROLE_SCOPES = {
+    "reader": ("read",),
+    "editor": ("read", "write"),
+    "admin": ("read", "write", "admin"),
+}
+_ANON = Identity("default", "anonymous", ())
+_IDENTITY: ContextVar[Identity | None] = ContextVar("contextd_identity", default=None)
 
 
 def _bump(name: str, n: int = 1) -> None:
@@ -307,6 +348,93 @@ CREATE TABLE IF NOT EXISTS maintenance_log(
   ok INTEGER NOT NULL DEFAULT 1,
   error TEXT NOT NULL DEFAULT ''
 );
+-- Control plane платформы. В тенантных SQLite/схемах таблицы пусты; читаются
+-- только из default-хранилища, поэтому токен одного тенанта не видит другой.
+CREATE TABLE IF NOT EXISTS platform_tenant(
+  id INTEGER PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS platform_token(
+  id INTEGER PRIMARY KEY,
+  tenant_slug TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  token_hash TEXT NOT NULL UNIQUE,
+  token_prefix TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL DEFAULT 'reader',
+  scopes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  last_used_at TEXT,
+  expires_at TEXT,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_platform_token_tenant
+  ON platform_token(tenant_slug, id);
+-- Понимание кода: отдельное пространство имён, не смешивается с facts.
+CREATE TABLE IF NOT EXISTS code_repo(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  description TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS code_file(
+  id INTEGER PRIMARY KEY,
+  repo_id INTEGER NOT NULL,
+  path TEXT NOT NULL,
+  language TEXT NOT NULL DEFAULT 'text',
+  content TEXT NOT NULL DEFAULT '',
+  content_hash TEXT NOT NULL DEFAULT '',
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  line_count INTEGER NOT NULL DEFAULT 1,
+  parse_error TEXT NOT NULL DEFAULT '',
+  parser TEXT NOT NULL DEFAULT '',
+  indexed_at TEXT NOT NULL,
+  UNIQUE(repo_id, path)
+);
+CREATE INDEX IF NOT EXISTS ix_code_file_repo ON code_file(repo_id, path);
+CREATE TABLE IF NOT EXISTS code_symbol(
+  id INTEGER PRIMARY KEY,
+  repo_id INTEGER NOT NULL,
+  file_id INTEGER NOT NULL,
+  parent_id INTEGER,
+  name TEXT NOT NULL,
+  qualified_name TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'function',
+  start_line INTEGER NOT NULL DEFAULT 1,
+  end_line INTEGER NOT NULL DEFAULT 1,
+  signature TEXT NOT NULL DEFAULT '',
+  docstring TEXT NOT NULL DEFAULT '',
+  tokens TEXT NOT NULL DEFAULT '',
+  is_exported INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_code_symbol_file ON code_symbol(file_id);
+CREATE INDEX IF NOT EXISTS ix_code_symbol_repo_name ON code_symbol(repo_id, name);
+CREATE INDEX IF NOT EXISTS ix_code_symbol_repo_qname
+  ON code_symbol(repo_id, qualified_name);
+CREATE TABLE IF NOT EXISTS code_edge(
+  id INTEGER PRIMARY KEY,
+  repo_id INTEGER NOT NULL,
+  src_file_id INTEGER NOT NULL DEFAULT 0,
+  src_symbol_id INTEGER NOT NULL DEFAULT 0,
+  dst_name TEXT NOT NULL DEFAULT '',
+  dst_symbol_id INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT 'calls',
+  line INTEGER NOT NULL DEFAULT 0,
+  confidence REAL NOT NULL DEFAULT 1.0,
+  UNIQUE(repo_id, src_file_id, src_symbol_id, dst_name, kind, line)
+);
+CREATE INDEX IF NOT EXISTS ix_code_edge_dst
+  ON code_edge(repo_id, kind, dst_name);
+CREATE INDEX IF NOT EXISTS ix_code_edge_src
+  ON code_edge(repo_id, src_symbol_id, kind);
+CREATE INDEX IF NOT EXISTS ix_code_edge_file
+  ON code_edge(repo_id, src_file_id);
 """
 
 
@@ -357,12 +485,49 @@ def _sync_embed_meta(con: sqlite3.Connection) -> None:
               f"пересчитать через POST /reindex?force=true", flush=True)
 
 
-def _conn():
-    if BACKEND == "postgres":
-        if not PG_DSN:
-            raise RuntimeError("contextd: CONTEXTD_BACKEND=postgres, но CONTEXTD_PG_DSN пуст")
-        return PgConnection(PG_DSN)
-    con = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=10)
+def _current_tenant() -> str:
+    ident = _IDENTITY.get()
+    return ident.tenant if ident and ident.tenant else "default"
+
+
+def _active_tenant_slugs() -> list[str]:
+    """Активные тенанты для фоновых воркеров; при сбое — только default."""
+    try:
+        con = _control_conn()
+        try:
+            rows = con.execute(
+                "SELECT slug FROM platform_tenant WHERE status='active' ORDER BY slug"
+            ).fetchall()
+            out = [str(r["slug"]) for r in rows if r["slug"] in ("default",) or _TENANT_SLUG_RE.fullmatch(str(r["slug"]))]
+            return ["default"] + [s for s in out if s != "default"]
+        finally:
+            con.close()
+    except Exception:
+        return ["default"]
+
+
+@contextmanager
+def _worker_tenant(slug: str):
+    if not slug or slug == "default":
+        token = _IDENTITY.set(Identity("default", "admin", ROLE_SCOPES["admin"], legacy=True))
+    else:
+        token = _IDENTITY.set(Identity(slug, "admin", ROLE_SCOPES["admin"]))
+    try:
+        yield
+    finally:
+        _IDENTITY.reset(token)
+
+
+def _tenant_schema(slug: str) -> str:
+    return "tenant_" + slug
+
+
+def _tenant_db_path(slug: str) -> str:
+    return os.path.join(TENANT_DIR, f"{slug}.db")
+
+
+def _open_sqlite(path: str) -> sqlite3.Connection:
+    con = sqlite3.connect(path, check_same_thread=False, timeout=10)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
@@ -382,6 +547,88 @@ def _conn():
         global _vec_error
         _vec_error = f"{type(exc).__name__}: {exc}"
     return con
+
+
+def _open_pg(tenant: str = "default") -> PgConnection:
+    if not PG_DSN:
+        raise RuntimeError("contextd: CONTEXTD_BACKEND=postgres, но CONTEXTD_PG_DSN пуст")
+    con = PgConnection(PG_DSN)
+    if tenant and tenant != "default":
+        schema = _tenant_schema(tenant)
+        con.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+        con.execute(f'SET search_path TO "{schema}", public')
+        # Кеши разбора/IDF ключуются db_key; без схемы тенанты делили бы кеш.
+        con.db_key = f"{getattr(con, 'db_key', 'pg')}:{schema}"
+        con.commit()
+    return con
+
+
+def _ensure_store_embed_meta(con) -> None:
+    if not _meta_get(con, "embed_model"):
+        _meta_set(con, "embed_model", EMBED_MODEL)
+        _meta_set(con, "embed_dim", EMBED_DIM)
+
+
+def _ensure_tenant_store(slug: str) -> None:
+    """Лениво создать физически отдельное хранилище тенанта (идемпотентно)."""
+    if not slug or slug == "default":
+        return
+    if not _TENANT_SLUG_RE.fullmatch(slug):
+        raise RuntimeError(f"contextd: недопустимый slug тенанта {slug!r}")
+    if slug in _TENANT_READY:
+        return
+    with _TENANT_INIT_LOCK:
+        if slug in _TENANT_READY:
+            return
+        if BACKEND == "postgres":
+            con = _open_pg(slug)
+            try:
+                init_pg(con, EMBED_DIM, with_indexes=True,
+                        schema=_tenant_schema(slug))
+                _ensure_store_embed_meta(con)
+                con.commit()
+            finally:
+                con.close()
+        else:
+            os.makedirs(TENANT_DIR, exist_ok=True)
+            con = _open_sqlite(_tenant_db_path(slug))
+            try:
+                con.executescript(SCHEMA)
+                _migrate(con)
+                _ensure_store_embed_meta(con)
+                try:
+                    con.execute(
+                        "CREATE VIRTUAL TABLE IF NOT EXISTS fact_vec USING vec0("
+                        f"fact_id INTEGER PRIMARY KEY, embedding float[{EMBED_DIM}])"
+                    )
+                except DB_ERRORS:
+                    pass
+                con.commit()
+            finally:
+                con.close()
+        _TENANT_READY.add(slug)
+
+
+def _conn_for_tenant(tenant: str = "default"):
+    if not tenant or tenant == "default":
+        if BACKEND == "postgres":
+            return _open_pg("default")
+        return _open_sqlite(DB_PATH)
+    _ensure_tenant_store(tenant)
+    if BACKEND == "postgres":
+        return _open_pg(tenant)
+    os.makedirs(TENANT_DIR, exist_ok=True)
+    return _open_sqlite(_tenant_db_path(tenant))
+
+
+def _control_conn():
+    """Соединение с default-хранилищем для control plane (вне тенантного контекста)."""
+    return _conn_for_tenant("default")
+
+
+def _conn():
+    """Соединение текущего тенанта запроса; вне запроса — default-хранилище."""
+    return _conn_for_tenant(_current_tenant())
 
 
 # --- дедупликация и приоритеты при записи ------------------------------------
@@ -1314,6 +1561,16 @@ def _backfill_versions(con: sqlite3.Connection) -> None:
         pass
 
 
+def _seed_platform(con) -> None:
+    now = _now()
+    con.execute(
+        "INSERT INTO platform_tenant(slug, name, status, created_at, updated_at) "
+        "VALUES('default', 'Default', 'active', ?, ?) "
+        "ON CONFLICT(slug) DO NOTHING",
+        (now, now),
+    )
+
+
 def init_db() -> None:
     global _vec_ready, _vec_error
     if BACKEND == "postgres":
@@ -1325,6 +1582,7 @@ def init_db() -> None:
             except DB_ERRORS:
                 pass
             _sync_embed_meta(con)
+            _seed_platform(con)
             con.commit()
         finally:
             con.close()
@@ -1337,6 +1595,7 @@ def init_db() -> None:
     con.executescript(SCHEMA)
     _migrate(con)
     _sync_embed_meta(con)
+    _seed_platform(con)
     try:
         import sqlite_vec
 
@@ -2052,15 +2311,120 @@ def _vec_stats() -> dict:
     return stats
 
 
-def require_token(request: Request) -> None:
-    if not TOKEN:
-        return
+PUBLIC_PATHS = {"/health", "/docs", "/redoc", "/openapi.json", "/favicon.ico"}
+ADMIN_PATHS = {
+    "/reindex", "/maintenance/run", "/dedupe", "/doctor",
+    "/llm/consolidate", "/llm/dream", "/source/forget",
+}
+READ_POST_PATHS = {"/recall_hook"}
+
+
+def _request_token(request: Request) -> str:
     supplied = request.headers.get("x-context-token", "")
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         supplied = auth[7:].strip()
-    if supplied != TOKEN:
+    return supplied.strip()
+
+
+def _iso_expired(value: str | None) -> bool:
+    if not value:
+        return False
+    try:
+        when = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return when <= datetime.now(timezone.utc)
+    except Exception:
+        return True
+
+
+def _platform_identity_for_token(supplied: str) -> Identity | None:
+    digest = hashlib.sha256(supplied.encode("utf-8")).hexdigest()
+    con = _control_conn()
+    try:
+        row = con.execute(
+            "SELECT t.id, t.tenant_slug, t.name, t.role, t.scopes, "
+            "t.created_at, t.last_used_at, t.expires_at, t.revoked_at, "
+            "p.status AS tenant_status "
+            "FROM platform_token t JOIN platform_tenant p "
+            "ON p.slug=t.tenant_slug WHERE t.token_hash=?",
+            (digest,),
+        ).fetchone()
+        if not row:
+            return None
+        if row["revoked_at"] or row["tenant_status"] != "active":
+            return None
+        if _iso_expired(row["expires_at"]):
+            return None
+        role = str(row["role"] or "reader")
+        allowed = ROLE_SCOPES.get(role, ("read",))
+        raw_scopes = [s.strip() for s in str(row["scopes"] or "").split(",") if s.strip()]
+        scopes = tuple(s for s in raw_scopes if s in allowed) if raw_scopes else allowed
+        ident = Identity(
+            tenant=str(row["tenant_slug"]), role=role, scopes=scopes,
+            token_id=int(row["id"]), is_root=False, legacy=False,
+        )
+        now = _now()
+        last = row["last_used_at"]
+        # Обновляем не чаще раза в минуту: auth остаётся дешёвым.
+        if not last:
+            con.execute("UPDATE platform_token SET last_used_at=? WHERE id=?",
+                        (now, row["id"]))
+            con.commit()
+        else:
+            try:
+                prev = datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+                if prev.tzinfo is None:
+                    prev = prev.replace(tzinfo=timezone.utc)
+                if (datetime.now(timezone.utc) - prev).total_seconds() >= 60:
+                    con.execute("UPDATE platform_token SET last_used_at=? WHERE id=?",
+                                (now, row["id"]))
+                    con.commit()
+            except Exception:
+                pass
+        return ident
+    finally:
+        con.close()
+
+
+def _resolve_request_identity(request: Request) -> Identity | None:
+    supplied = _request_token(request)
+    legacy_scopes = ROLE_SCOPES["admin"]
+    if TOKEN and supplied and secrets.compare_digest(supplied, TOKEN):
+        return Identity("default", "admin", legacy_scopes, is_root=True, legacy=True)
+    if supplied and supplied.startswith("ana_"):
+        ident = _platform_identity_for_token(supplied)
+        return ident
+    if not TOKEN:
+        # Исторический режим loopback/тестов: пустой токен = полный доступ
+        # к default. Именованный platform-токен при этом всё равно изолирует
+        # запрос в своего тенанта.
+        return Identity("default", "admin", legacy_scopes, is_root=True, legacy=True)
+    return None
+
+
+def _required_scope(request: Request) -> str:
+    path = request.url.path.rstrip("/") or "/"
+    method = request.method.upper()
+    if path == "/platform/whoami":
+        return "read"
+    if path.startswith("/platform/"):
+        return "admin"
+    if path in ADMIN_PATHS:
+        return "admin"
+    if method == "GET" or (method == "POST" and path in READ_POST_PATHS):
+        return "read"
+    return "write"
+
+
+def require_token(request: Request) -> None:
+    ident = _IDENTITY.get()
+    if ident is None or ident.role == "anonymous" or not ident.tenant:
         raise HTTPException(status_code=401, detail="invalid or missing token")
+    need = _required_scope(request)
+    if not ident.can(need):
+        raise HTTPException(status_code=403, detail=f"token scope '{need}' required")
 
 
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
@@ -2157,6 +2521,36 @@ class ConflictResolveIn(BaseModel):
 
     action: str = Field(..., max_length=16)
     note: str = Field("", max_length=500)
+
+
+class PlatformTenantIn(BaseModel):
+    slug: str = Field(min_length=1, max_length=32)
+    name: str = Field("", max_length=200)
+
+
+class PlatformTenantPatch(BaseModel):
+    name: str | None = Field(None, max_length=200)
+    status: str | None = Field(None, max_length=16)
+
+
+class PlatformTokenIn(BaseModel):
+    tenant: str = Field("", max_length=32)
+    name: str = Field("", max_length=200)
+    role: str = Field("editor", max_length=16)
+    scopes: list[str] | None = None
+    expires_at: str = Field("", max_length=64)
+
+
+class CodeFileIn(BaseModel):
+    path: str = Field(..., min_length=1, max_length=1024)
+    text: str = ""
+
+
+class CodeIndexIn(BaseModel):
+    repo: str = Field(..., min_length=1, max_length=128)
+    files: list[CodeFileIn] = Field(default_factory=list)
+    prune: bool = False
+    force: bool = False
 
 
 class VerifyIn(BaseModel):
@@ -2310,12 +2704,15 @@ async def _maintenance_loop() -> None:
         return
     await asyncio.sleep(60)
     while True:
-        try:
-            res = await asyncio.to_thread(_maintenance_run, False)
-            print(f"contextd: maintenance {json.dumps(res['actions'], ensure_ascii=False)}",
-                  flush=True)
-        except Exception as exc:
-            print(f"contextd: maintenance failed ({exc})", flush=True)
+        for slug in await asyncio.to_thread(_active_tenant_slugs):
+            try:
+                with _worker_tenant(slug):
+                    res = await asyncio.to_thread(_maintenance_run, False)
+                    print(f"contextd: maintenance tenant={slug} "
+                          f"{json.dumps(res['actions'], ensure_ascii=False)}",
+                          flush=True)
+            except Exception as exc:
+                print(f"contextd: maintenance tenant={slug} failed ({exc})", flush=True)
         await asyncio.sleep(max(60, CONTEXTD_MAINTENANCE_EVERY))
 
 
@@ -2340,6 +2737,23 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Anamnesis", version="0.2.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _tenant_identity_middleware(request: Request, call_next):
+    """Определить тенанта/роль до эндпоинта и привязать их к async-контексту."""
+    if request.url.path in PUBLIC_PATHS:
+        ident = _ANON
+    else:
+        try:
+            ident = await asyncio.to_thread(_resolve_request_identity, request)
+        except Exception:
+            ident = None
+    token = _IDENTITY.set(ident or _ANON)
+    try:
+        return await call_next(request)
+    finally:
+        _IDENTITY.reset(token)
 
 
 def _fill_provenance(con, fid: int, item: "RememberIn") -> None:
@@ -3816,39 +4230,52 @@ async def _llm_worker() -> None:
     if not LLM_ENABLED:
         return
     print(f"contextd: LLM worker up (model={LLM_MODEL})", flush=True)
-    next_dream = time.monotonic() + (min(30, LLM_DREAM_EVERY) if LLM_DREAM_EVERY > 0 else 10**12)
+    next_dream: dict[str, float] = {}
     while True:
-        job = None
-        try:
-            job = await asyncio.to_thread(_llm_claim_job)
-        except Exception as exc:
-            print(f"contextd: llm claim failed ({type(exc).__name__})", flush=True)
-        if job is not None:
-            async with _llm_lock:
+        did_work = False
+        for slug in await asyncio.to_thread(_active_tenant_slugs):
+            with _worker_tenant(slug):
+                job = None
                 try:
-                    res = await _llm_execute_job(job)
-                    await asyncio.to_thread(_llm_finish_job, int(job["id"]), res, "", False)
+                    job = await asyncio.to_thread(_llm_claim_job)
                 except Exception as exc:
-                    msg = str(exc) if isinstance(exc, LLMError) else type(exc).__name__
-                    print(f"contextd: llm job {job.get('id')} failed ({msg})", flush=True)
-                    await asyncio.to_thread(_llm_finish_job, int(job["id"]), None,
-                                            msg, True)
-            continue
-        if LLM_DREAM_EVERY > 0 and time.monotonic() >= next_dream:
-            next_dream = time.monotonic() + LLM_DREAM_EVERY
-            con = _conn()
-            try:
-                with _lock:
-                    con.execute(
-                        "INSERT INTO llm_job(kind,fact_id,state,tries,created_at) "
-                        "VALUES('dream',0,'new',0,?)", (_now(),))
-                    con.commit()
-            except DB_ERRORS:
-                pass
-            finally:
-                con.close()
-            continue
-        await asyncio.sleep(2.0)
+                    print(f"contextd: llm claim failed tenant={slug} "
+                          f"({type(exc).__name__})", flush=True)
+                if job is not None:
+                    did_work = True
+                    async with _llm_lock:
+                        try:
+                            res = await _llm_execute_job(job)
+                            await asyncio.to_thread(
+                                _llm_finish_job, int(job["id"]), res, "", False)
+                        except Exception as exc:
+                            msg = str(exc) if isinstance(exc, LLMError) else type(exc).__name__
+                            print(f"contextd: llm job {job.get('id')} failed "
+                                  f"tenant={slug} ({msg})", flush=True)
+                            await asyncio.to_thread(
+                                _llm_finish_job, int(job["id"]), None, msg, True)
+                    continue
+                due = next_dream.get(slug)
+                if due is None:
+                    due = time.monotonic() + (
+                        min(30, LLM_DREAM_EVERY) if LLM_DREAM_EVERY > 0 else 10**12)
+                    next_dream[slug] = due
+                if LLM_DREAM_EVERY > 0 and time.monotonic() >= due:
+                    next_dream[slug] = time.monotonic() + LLM_DREAM_EVERY
+                    con = _conn()
+                    try:
+                        with _lock:
+                            con.execute(
+                                "INSERT INTO llm_job(kind,fact_id,state,tries,created_at) "
+                                "VALUES('dream',0,'new',0,?)", (_now(),))
+                            con.commit()
+                    except DB_ERRORS:
+                        pass
+                    finally:
+                        con.close()
+                    did_work = True
+        if not did_work:
+            await asyncio.sleep(2.0)
 
 
 async def _graph_backfill_loop() -> None:
@@ -3857,15 +4284,320 @@ async def _graph_backfill_loop() -> None:
         return
     await asyncio.sleep(10)
     while True:
-        try:
-            res = await asyncio.to_thread(_graph_backfill, GRAPH_BACKFILL_BATCH, 5)
-            if res["left"] > 0:
-                print(f"contextd: graph backfill left={res['left']}", flush=True)
-                await asyncio.sleep(2)
-                continue
-        except Exception as exc:
-            print(f"contextd: graph backfill failed ({type(exc).__name__})", flush=True)
+        more = False
+        for slug in await asyncio.to_thread(_active_tenant_slugs):
+            try:
+                with _worker_tenant(slug):
+                    res = await asyncio.to_thread(
+                        _graph_backfill, GRAPH_BACKFILL_BATCH, 5)
+                    if res["left"] > 0:
+                        print(f"contextd: graph backfill tenant={slug} "
+                              f"left={res['left']}", flush=True)
+                        more = True
+            except Exception as exc:
+                print(f"contextd: graph backfill tenant={slug} failed "
+                      f"({type(exc).__name__})", flush=True)
+        if more:
+            await asyncio.sleep(2)
+            continue
         await asyncio.sleep(3600)
+
+
+# --- понимание кода -----------------------------------------------------------
+CODE_SYMBOL_KINDS = {
+    "class", "function", "method", "interface", "type", "enum", "struct",
+    "trait", "const", "variable", "field", "module", "macro", "property",
+    "symbol",
+}
+CODE_EDGE_KINDS = {"imports", "calls", "inherits", "implements", "references"}
+CODE_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _code_norm_path(path: str) -> str:
+    raw = str(path or "").replace("\\", "/").strip()
+    if not raw or "\x00" in raw or len(raw) > 1024:
+        return ""
+    if re.match(r"^[A-Za-z]:", raw) or raw.startswith("/"):
+        return ""
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return ""
+    return "/".join(parts)
+
+
+def _code_repo_id(con, name: str, create: bool = False, now: str = "") -> int:
+    row = con.execute("SELECT id FROM code_repo WHERE name=?", (name,)).fetchone()
+    if row:
+        if create:
+            con.execute("UPDATE code_repo SET updated_at=? WHERE id=?",
+                        (now or _now(), row["id"]))
+        return int(row["id"])
+    if not create:
+        raise KeyError(name)
+    now = now or _now()
+    con.execute(
+        "INSERT INTO code_repo(name, description, created_at, updated_at) "
+        "VALUES(?, '', ?, ?)", (name, now, now),
+    )
+    row = con.execute("SELECT id FROM code_repo WHERE name=?", (name,)).fetchone()
+    return int(row["id"])
+
+
+def _code_symbol_dict(row) -> dict:
+    d = dict(row)
+    if "is_exported" in d:
+        d["is_exported"] = bool(d["is_exported"])
+    return d
+
+
+def _code_symbol_select() -> str:
+    return (
+        "SELECT s.id, s.repo_id, s.file_id, s.parent_id, s.name, "
+        "s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, "
+        "s.docstring, s.tokens, s.is_exported, f.path, f.language, f.content "
+        "FROM code_symbol s JOIN code_file f ON f.id=s.file_id "
+    )
+
+
+def _code_snippet(text: str, start: int, end: int,
+                  max_lines: int = 80, max_chars: int = 5000) -> tuple[str, bool]:
+    lines = str(text or "").splitlines()
+    lo = max(1, int(start or 1))
+    hi = max(lo, min(len(lines), int(end or lo)))
+    part = lines[lo - 1:hi]
+    truncated = False
+    if len(part) > max_lines:
+        part = part[:max_lines]
+        truncated = True
+    out = "\n".join(part)
+    if len(out) > max_chars:
+        out = out[:max_chars]
+        truncated = True
+    return out, truncated
+
+
+def _code_resolve_edges(con, repo_id: int) -> int:
+    rows = con.execute(
+        "SELECT id, file_id, name, qualified_name, is_exported "
+        "FROM code_symbol WHERE repo_id=? ORDER BY is_exported DESC, id",
+        (repo_id,),
+    ).fetchall()
+    by_q: dict[str, list[int]] = {}
+    by_n: dict[str, list[int]] = {}
+    file_of: dict[int, int] = {}
+    for r in rows:
+        sid, fid = int(r["id"]), int(r["file_id"])
+        file_of[sid] = fid
+        by_q.setdefault(str(r["qualified_name"]), []).append(sid)
+        by_n.setdefault(str(r["name"]), []).append(sid)
+    edges = con.execute(
+        "SELECT id, src_file_id, dst_name FROM code_edge "
+        "WHERE repo_id=? AND dst_symbol_id=0 "
+        "AND kind IN ('calls','inherits','implements','references') "
+        "ORDER BY id LIMIT 20000",
+        (repo_id,),
+    ).fetchall()
+    resolved = 0
+    for e in edges:
+        dst = str(e["dst_name"] or "").strip()
+        if not dst:
+            continue
+        # self.foo / cls.foo / obj.foo: сначала точное имя, затем хвост.
+        tail = dst.rsplit(".", 1)[-1].lstrip("(").strip()
+        ids = by_q.get(dst) or by_n.get(dst)
+        if not ids and tail:
+            ids = by_q.get(tail) or by_n.get(tail)
+        if not ids:
+            continue
+        same_file = [sid for sid in ids if file_of.get(sid) == int(e["src_file_id"])]
+        dst_id = same_file[0] if same_file else ids[0]
+        con.execute("UPDATE code_edge SET dst_symbol_id=? WHERE id=?",
+                    (dst_id, e["id"]))
+        resolved += 1
+    return resolved
+
+
+def _code_index_payload(repo: str, files: list[dict], prune: bool = False,
+                        force: bool = False) -> dict:
+    now = _now()
+    con = _conn()
+    try:
+        repo_id = _code_repo_id(con, repo, create=True, now=now)
+        indexed = unchanged = failed_parse = 0
+        symbols_added = edges_added = 0
+        skipped: list[dict] = []
+        errors: list[dict] = []
+        seen: set[str] = set()
+        for item in files:
+            raw_path = str(item.get("path", ""))
+            path = _code_norm_path(raw_path)
+            if not path:
+                errors.append({"path": raw_path[:300], "error": "invalid path"})
+                continue
+            seen.add(path)
+            if is_secret_path(path) or any(is_ignored_dir(p) for p in path.split("/")):
+                skipped.append({"path": path, "reason": "ignored or secret path"})
+                continue
+            text = str(item.get("text", ""))
+            size = len(text.encode("utf-8", "replace"))
+            if size > CODE_MAX_FILE_BYTES:
+                skipped.append({"path": path, "reason": "too large"})
+                continue
+            lang = detect_language(path)
+            digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+            old = con.execute(
+                "SELECT id, content_hash FROM code_file WHERE repo_id=? AND path=?",
+                (repo_id, path),
+            ).fetchone()
+            old_id = int(old["id"]) if old else 0
+            if old and old["content_hash"] == digest and not force:
+                unchanged += 1
+                continue
+            parsed = parse_file(path, text, lang)
+            perr = str(parsed.get("parse_error") or "")
+            if old_id:
+                con.execute(
+                    "UPDATE code_edge SET dst_symbol_id=0 WHERE repo_id=? "
+                    "AND dst_symbol_id IN (SELECT id FROM code_symbol WHERE file_id=?)",
+                    (repo_id, old_id),
+                )
+                con.execute("DELETE FROM code_edge WHERE repo_id=? AND src_file_id=?",
+                            (repo_id, old_id))
+                con.execute("DELETE FROM code_symbol WHERE file_id=?", (old_id,))
+                con.execute(
+                    "UPDATE code_file SET language=?, content=?, content_hash=?, "
+                    "size_bytes=?, line_count=?, parse_error=?, parser=?, indexed_at=? "
+                    "WHERE id=?",
+                    (lang, text, digest, size, int(parsed.get("line_count") or 1),
+                     perr, str(parsed.get("parser") or "builtin"), now, old_id),
+                )
+                file_id = old_id
+            else:
+                con.execute(
+                    "INSERT INTO code_file(repo_id, path, language, content, "
+                    "content_hash, size_bytes, line_count, parse_error, parser, indexed_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (repo_id, path, lang, text, digest, size,
+                     int(parsed.get("line_count") or 1), perr,
+                     str(parsed.get("parser") or "builtin"), now),
+                )
+                file_id = int(con.execute(
+                    "SELECT id FROM code_file WHERE repo_id=? AND path=?",
+                    (repo_id, path),
+                ).fetchone()["id"])
+            local_map: dict[str, int] = {}
+            sym_count = 0
+            for idx, sym in enumerate(parsed.get("symbols") or []):
+                name = str(sym.get("name") or "").strip()[:300]
+                if not name:
+                    continue
+                lk = str(sym.get("local_key") or f"sym:{idx}")
+                kind = str(sym.get("kind") or "symbol")
+                if kind not in CODE_SYMBOL_KINDS:
+                    kind = "symbol"
+                qname = str(sym.get("qualified_name") or name)[:1000]
+                sig = str(sym.get("signature") or "")[:500]
+                doc = str(sym.get("docstring") or "")[:2000]
+                toks = str(sym.get("tokens") or "")
+                if not toks:
+                    toks = " ".join(identifier_tokens(
+                        " ".join((name, qname, doc, sig))))[:2000]
+                try:
+                    start_line = max(1, int(sym.get("start_line") or 1))
+                    end_line = max(start_line, int(sym.get("end_line") or start_line))
+                except Exception:
+                    start_line = end_line = 1
+                con.execute(
+                    "INSERT INTO code_symbol(repo_id, file_id, parent_id, name, "
+                    "qualified_name, kind, start_line, end_line, signature, docstring, "
+                    "tokens, is_exported, created_at, updated_at) "
+                    "VALUES(?,?,NULL,?,?,?,?,?,?,?,?,?,?,?)",
+                    (repo_id, file_id, name, qname, kind, start_line, end_line,
+                     sig, doc, toks[:8000], 1 if sym.get("is_exported", True) else 0,
+                     now, now),
+                )
+                sid = int(con.execute(
+                    "SELECT id FROM code_symbol WHERE file_id=? ORDER BY id DESC LIMIT 1",
+                    (file_id,),
+                ).fetchone()["id"])
+                local_map[lk] = sid
+                sym_count += 1
+            for sym in parsed.get("symbols") or []:
+                pk = str(sym.get("parent_key") or "")
+                lk = str(sym.get("local_key") or "")
+                if pk and lk in local_map and pk in local_map:
+                    con.execute("UPDATE code_symbol SET parent_id=? WHERE id=?",
+                                (local_map[pk], local_map[lk]))
+            edge_count = 0
+            for edge in parsed.get("edges") or []:
+                dst_name = str(edge.get("dst_name") or "").strip()[:500]
+                if not dst_name:
+                    continue
+                kind = str(edge.get("kind") or "references")
+                if kind not in CODE_EDGE_KINDS:
+                    kind = "references"
+                src_key = str(edge.get("src_key") or "")
+                src_sid = local_map.get(src_key, 0)
+                try:
+                    line = max(0, int(edge.get("line") or 0))
+                    conf = max(0.0, min(1.0, float(edge.get("confidence", 0.8))))
+                except Exception:
+                    line, conf = 0, 0.8
+                con.execute(
+                    "INSERT INTO code_edge(repo_id, src_file_id, src_symbol_id, "
+                    "dst_name, dst_symbol_id, kind, line, confidence) "
+                    "VALUES(?,?,?,?,0,?,?,?) ON CONFLICT DO NOTHING",
+                    (repo_id, file_id, src_sid, dst_name, kind, line, conf),
+                )
+                edge_count += 1
+            if perr:
+                failed_parse += 1
+                errors.append({"path": path, "error": perr[:300], "indexed": True})
+            symbols_added += sym_count
+            edges_added += edge_count
+            indexed += 1
+        removed = 0
+        if prune:
+            existing = con.execute(
+                "SELECT id, path FROM code_file WHERE repo_id=?", (repo_id,),
+            ).fetchall()
+            for row in existing:
+                if row["path"] in seen:
+                    continue
+                fid = int(row["id"])
+                con.execute(
+                    "UPDATE code_edge SET dst_symbol_id=0 WHERE repo_id=? "
+                    "AND dst_symbol_id IN (SELECT id FROM code_symbol WHERE file_id=?)",
+                    (repo_id, fid),
+                )
+                con.execute("DELETE FROM code_edge WHERE repo_id=? AND src_file_id=?",
+                            (repo_id, fid))
+                con.execute("DELETE FROM code_symbol WHERE file_id=?", (fid,))
+                con.execute("DELETE FROM code_file WHERE id=?", (fid,))
+                removed += 1
+        con.execute(
+            "UPDATE code_edge SET dst_symbol_id=0 WHERE repo_id=? AND dst_symbol_id<>0 "
+            "AND dst_symbol_id NOT IN (SELECT id FROM code_symbol WHERE repo_id=?)",
+            (repo_id, repo_id),
+        )
+        resolved = _code_resolve_edges(con, repo_id)
+        con.commit()
+        totals = {
+            "files": int(con.execute(
+                "SELECT count(*) c FROM code_file WHERE repo_id=?", (repo_id,)).fetchone()["c"]),
+            "symbols": int(con.execute(
+                "SELECT count(*) c FROM code_symbol WHERE repo_id=?", (repo_id,)).fetchone()["c"]),
+            "edges": int(con.execute(
+                "SELECT count(*) c FROM code_edge WHERE repo_id=?", (repo_id,)).fetchone()["c"]),
+        }
+        return {
+            "ok": True, "repo": repo, "indexed": indexed, "unchanged": unchanged,
+            "removed": removed, "symbols": symbols_added, "edges": edges_added,
+            "resolved_edges": resolved, "skipped": skipped, "errors": errors,
+            "totals": totals,
+        }
+    finally:
+        con.close()
 
 
 @app.get("/health")
@@ -4104,59 +4836,68 @@ def _queue_prune_pass() -> int:
 
 async def _queue_worker() -> None:
     print("contextd: ingest worker up", flush=True)
-    pruned_at = time.monotonic()
+    pruned_at: dict[str, float] = {}
     while True:
-        try:
-            batch = _claim(Q_CLAIM_BATCH)
-        except Exception as exc:
-            print(f"contextd: queue claim failed ({exc})", flush=True)
-            await asyncio.sleep(2)
-            continue
-        if not batch:
-            if QUEUE_PRUNE_EVERY > 0 and time.monotonic() - pruned_at >= QUEUE_PRUNE_EVERY:
-                pruned_at = time.monotonic()
+        did_work = False
+        for slug in await asyncio.to_thread(_active_tenant_slugs):
+            with _worker_tenant(slug):
                 try:
-                    n = _queue_prune_pass()
-                    if n:
-                        print(f"contextd: queue pruned {n} stale rows", flush=True)
+                    batch = await asyncio.to_thread(_claim, Q_CLAIM_BATCH)
                 except Exception as exc:
-                    print(f"contextd: queue prune failed ({exc})", flush=True)
+                    print(f"contextd: queue claim failed tenant={slug} ({exc})", flush=True)
+                    continue
+                if not batch:
+                    last = pruned_at.get(slug)
+                    if QUEUE_PRUNE_EVERY > 0 and (
+                            last is None or time.monotonic() - last >= QUEUE_PRUNE_EVERY):
+                        pruned_at[slug] = time.monotonic()
+                        try:
+                            n = await asyncio.to_thread(_queue_prune_pass)
+                            if n:
+                                print(f"contextd: queue pruned {n} stale rows "
+                                      f"tenant={slug}", flush=True)
+                        except Exception as exc:
+                            print(f"contextd: queue prune failed tenant={slug} "
+                                  f"({exc})", flush=True)
+                    continue
+                did_work = True
+                texts = [" ".join(item.get("text", "").split())
+                         if item.get("embed", True) else "" for _, item in batch]
+                vecs: list = [None] * len(batch)
+                need = [i for i, t in enumerate(texts) if t]
+                if need:
+                    try:
+                        got = await _embed_many([texts[i] for i in need])
+                        for pos, i in enumerate(need):
+                            vecs[i] = got[pos]
+                    except Exception as exc:
+                        print(f"contextd: batch embed failed tenant={slug} ({exc}), по одной",
+                              flush=True)
+                try:
+                    for pos, (qid, item) in enumerate(batch):
+                        try:
+                            args = {k: item[k] for k in PAYLOAD_KEYS if k in item}
+                            res = await _remember_one(
+                                RememberIn(**args),
+                                strict=item.get("kind") not in TRACE_KINDS and item.get("kind") != "chat",
+                                sha=item.get("sha") or "",
+                                embed=bool(item.get("embed", True)),
+                                pre_vec=vecs[pos],
+                            )
+                            _llm_enqueue_from_result(res)
+                            _queue_mark(qid, "done")
+                        except Exception as exc:
+                            print(f"contextd: ingest failed tenant={slug} ({exc})", flush=True)
+                            _queue_mark(qid, "error" if _tries(qid) >= 3 else "new",
+                                        f"{type(exc).__name__}: {exc}"[:400])
+                finally:
+                    pass
+        if not did_work:
             try:
                 await asyncio.wait_for(_wake.wait(), timeout=2.0)
             except Exception:
                 pass
             _wake.clear()
-            continue
-        texts = [" ".join(item.get("text", "").split())
-                 if item.get("embed", True) else "" for _, item in batch]
-        vecs: list = [None] * len(batch)
-        need = [i for i, t in enumerate(texts) if t]
-        if need:
-            try:
-                got = await _embed_many([texts[i] for i in need])
-                for pos, i in enumerate(need):
-                    vecs[i] = got[pos]
-            except Exception as exc:
-                print(f"contextd: batch embed failed ({exc}), по одной", flush=True)
-        try:
-            for pos, (qid, item) in enumerate(batch):
-                try:
-                    args = {k: item[k] for k in PAYLOAD_KEYS if k in item}
-                    res = await _remember_one(
-                        RememberIn(**args),
-                        strict=item.get("kind") not in TRACE_KINDS and item.get("kind") != "chat",
-                        sha=item.get("sha") or "",
-                        embed=bool(item.get("embed", True)),
-                        pre_vec=vecs[pos],
-                    )
-                    _llm_enqueue_from_result(res)
-                    _queue_mark(qid, "done")
-                except Exception as exc:
-                    print(f"contextd: ingest failed ({exc})", flush=True)
-                    _queue_mark(qid, "error" if _tries(qid) >= 3 else "new",
-                                f"{type(exc).__name__}: {exc}"[:400])
-        finally:
-            pass
 
 
 @app.post("/ingest", dependencies=[Depends(require_token)])
@@ -6673,3 +7414,921 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
     finally:
         con.close()
     return {"ok": True, "dry_run": False, "deleted": len(victims), "groups": len(groups)}
+
+
+# --- навигация по коду --------------------------------------------------------
+
+def _code_repo_or_404(con, repo: str) -> int:
+    row = con.execute("SELECT id FROM code_repo WHERE name=?", (repo,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"code repo not found: {repo}")
+    return int(row["id"])
+
+
+def _code_clean_symbol(row) -> dict:
+    d = _code_symbol_dict(row)
+    d.pop("content", None)
+    return d
+
+
+def _code_search_data(con, repo: str, query: str, kind: str = "",
+                      limit: int = 20) -> list[dict]:
+    rid = _code_repo_or_404(con, repo)
+    q = str(query or "").strip()
+    limit = max(1, min(100, int(limit)))
+    qt = identifier_tokens(q)[:16]
+    base = _code_symbol_select() + "WHERE s.repo_id=? "
+    params: list = [rid]
+    if kind:
+        base += "AND s.kind=? "
+        params.append(kind)
+    if qt:
+        clauses = []
+        for tok in qt:
+            like = f"%{tok}%"
+            clauses.append(
+                "(LOWER(s.name) LIKE ? OR LOWER(s.qualified_name) LIKE ? "
+                "OR LOWER(s.tokens) LIKE ? OR LOWER(s.docstring) LIKE ?)"
+            )
+            params.extend([like, like, like, like])
+        base += "AND (" + " OR ".join(clauses) + ") "
+    base += "ORDER BY s.is_exported DESC, s.id LIMIT ?"
+    params.append(4000 if qt else limit)
+    rows = con.execute(base, params).fetchall()
+    qlow = q.lower()
+    scored = []
+    for row in rows:
+        d = _code_clean_symbol(row)
+        nl = str(d["name"]).lower()
+        ql = str(d["qualified_name"]).lower()
+        nt = set(identifier_tokens(d["name"]))
+        stored = set(str(d.get("tokens", "")).split())
+        doc = str(d.get("docstring", "")).lower()
+        score = 0.0
+        for tok in qt:
+            if tok in nt:
+                score += 5.0
+            elif tok in ql:
+                score += 3.0
+            elif tok in stored:
+                score += 2.0
+            elif tok in doc:
+                score += 1.0
+            else:
+                continue
+        if qt:
+            score /= max(1, len(qt)) * 5.0
+        if qlow and (nl == qlow or ql == qlow):
+            score += 1.0
+        if d.get("is_exported"):
+            score += 0.05
+        if qt and score <= 0:
+            continue
+        d["score"] = round(score, 4)
+        scored.append(d)
+    if qt:
+        scored.sort(key=lambda d: (
+            -d["score"], 0 if d["name"].lower() == qlow or d["qualified_name"].lower() == qlow else 1,
+            d["path"], d["start_line"], d["id"],
+        ))
+    return scored[:limit]
+
+
+def _code_definition_data(con, repo: str, name: str, path: str = "",
+                          limit: int = 10) -> list[dict]:
+    rid = _code_repo_or_404(con, repo)
+    target = str(name or "").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="name is required")
+    limit = max(1, min(100, int(limit)))
+    path = _code_norm_path(path) if path else ""
+    variants = [(target, "s.name=? OR s.qualified_name=?"), ]
+    sql = (
+        _code_symbol_select() + "WHERE s.repo_id=? AND (s.name=? OR s.qualified_name=?) "
+    )
+    params: list = [rid, target, target]
+    if path:
+        sql += "AND f.path=? "
+        params.append(path)
+    sql += "ORDER BY s.is_exported DESC, s.id LIMIT ?"
+    params.append(limit)
+    rows = con.execute(sql, params).fetchall()
+    if not rows:
+        # Регистронезависимый fallback и хвост qualified-имени.
+        tail = target.rsplit(".", 1)[-1]
+        sql = _code_symbol_select() + (
+            "WHERE s.repo_id=? AND (LOWER(s.name)=LOWER(?) "
+            "OR LOWER(s.qualified_name)=LOWER(?) OR s.name=?) "
+        )
+        params = [rid, target, target, tail]
+        if path:
+            sql += "AND f.path=? "
+            params.append(path)
+        sql += "ORDER BY s.is_exported DESC, s.id LIMIT ?"
+        params.append(limit)
+        rows = con.execute(sql, params).fetchall()
+    out = []
+    for row in rows:
+        d = _code_symbol_dict(row)
+        code, trunc = _code_snippet(
+            d.get("content", ""), d["start_line"], d["end_line"],
+            max_lines=80, max_chars=4000,
+        )
+        d.pop("content", None)
+        d["code"] = code
+        d["truncated"] = trunc
+        out.append(d)
+    return out
+
+
+def _code_outline_data(con, repo: str, path: str = "") -> dict:
+    rid = _code_repo_or_404(con, repo)
+    clean_path = _code_norm_path(path) if path else ""
+    if not clean_path:
+        files = con.execute(
+            "SELECT f.path, f.language, f.line_count, f.content_hash, f.parse_error, "
+            "(SELECT count(*) FROM code_symbol s WHERE s.file_id=f.id) AS symbol_count "
+            "FROM code_file f WHERE f.repo_id=? ORDER BY f.path",
+            (rid,),
+        ).fetchall()
+        return {
+            "repo": repo, "files": [dict(r) for r in files], "symbols": [],
+        }
+    frow = con.execute(
+        "SELECT id, path, language, line_count, content_hash, parse_error "
+        "FROM code_file WHERE repo_id=? AND path=?",
+        (rid, clean_path),
+    ).fetchone()
+    if not frow:
+        raise HTTPException(status_code=404, detail=f"file not found: {clean_path}")
+    rows = con.execute(
+        _code_symbol_select() + "WHERE s.repo_id=? AND s.file_id=? "
+        "ORDER BY s.start_line, s.end_line DESC, s.id",
+        (rid, frow["id"]),
+    ).fetchall()
+    syms = [_code_clean_symbol(r) for r in rows]
+    return {
+        "repo": repo, "path": clean_path, "language": frow["language"],
+        "line_count": frow["line_count"], "content_hash": frow["content_hash"],
+        "parse_error": frow["parse_error"], "symbols": syms,
+    }
+
+
+def _code_symbol_by_id(con, repo: str, symbol_id: int) -> dict | None:
+    rid = _code_repo_or_404(con, repo)
+    row = con.execute(
+        _code_symbol_select() + "WHERE s.repo_id=? AND s.id=?",
+        (rid, int(symbol_id)),
+    ).fetchone()
+    if not row:
+        return None
+    d = _code_symbol_dict(row)
+    code, trunc = _code_snippet(d.get("content", ""), d["start_line"], d["end_line"])
+    d.pop("content", None)
+    d["code"] = code
+    d["truncated"] = trunc
+    return d
+
+
+def _code_find_root(con, repo: str, symbol: str = "", symbol_id: int = 0,
+                    path: str = "") -> dict:
+    rid = _code_repo_or_404(con, repo)
+    if symbol_id:
+        row = con.execute(
+            _code_symbol_select() + "WHERE s.repo_id=? AND s.id=?",
+            (rid, int(symbol_id)),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="symbol not found")
+        return _code_clean_symbol(row)
+    target = str(symbol or "").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="symbol or symbol_id is required")
+    clean_path = _code_norm_path(path) if path else ""
+    sql = (
+        _code_symbol_select() + "WHERE s.repo_id=? AND (s.name=? OR s.qualified_name=?) "
+    )
+    params: list = [rid, target, target]
+    if clean_path:
+        sql += "AND f.path=? "
+        params.append(clean_path)
+    sql += "ORDER BY s.is_exported DESC, s.id LIMIT 1"
+    row = con.execute(sql, params).fetchone()
+    if not row and not clean_path:
+        tail = target.rsplit(".", 1)[-1]
+        row = con.execute(
+            _code_symbol_select() + "WHERE s.repo_id=? AND s.name=? "
+            "ORDER BY s.is_exported DESC, s.id LIMIT 1",
+            (rid, tail),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"symbol not found: {target}")
+    return _code_clean_symbol(row)
+
+
+def _code_references_data(con, repo: str, name: str = "", symbol_id: int = 0,
+                          path: str = "", limit: int = 50) -> dict:
+    rid = _code_repo_or_404(con, repo)
+    target_ids: list[int] = []
+    target_symbols: list[dict] = []
+    if symbol_id:
+        root = _code_find_root(con, repo, symbol_id=symbol_id)
+        target_ids = [int(root["id"])]
+        target_symbols = [root]
+    else:
+        target = str(name or "").strip()
+        if not target:
+            raise HTTPException(status_code=400, detail="name or symbol_id is required")
+        rows = con.execute(
+            _code_symbol_select() + "WHERE s.repo_id=? AND (s.name=? OR s.qualified_name=?) "
+            + ("AND f.path=? " if path else "")
+            + "ORDER BY s.is_exported DESC, s.id LIMIT 20",
+            [rid, target, target] + ([_code_norm_path(path)] if path else []),
+        ).fetchall()
+        target_symbols = [_code_clean_symbol(r) for r in rows]
+        target_ids = [int(d["id"]) for d in target_symbols]
+    if not target_ids:
+        return {
+            "repo": repo, "symbol": target_symbols[0] if target_symbols else None,
+            "targets": [], "items": [], "count": 0,
+        }
+    limit = max(1, min(200, int(limit)))
+    ph = ",".join("?" * len(target_ids))
+    rows = con.execute(
+        "SELECT e.id AS edge_id, e.kind, e.line, e.confidence, e.src_file_id, "
+        "e.src_symbol_id, sf.path AS path, sf.language AS language, "
+        "ss.id AS from_symbol_id, ss.name AS from_name, "
+        "ss.qualified_name AS from_qualified_name, ss.kind AS from_kind, "
+        "ss.start_line AS from_start_line, ss.end_line AS from_end_line "
+        "FROM code_edge e JOIN code_file sf ON sf.id=e.src_file_id "
+        "LEFT JOIN code_symbol ss ON ss.id=e.src_symbol_id "
+        f"WHERE e.repo_id=? AND e.dst_symbol_id IN ({ph}) "
+        "AND e.kind IN ('calls','inherits','implements','references') "
+        "ORDER BY e.kind, sf.path, e.line, e.id LIMIT ?",
+        [rid] + target_ids + [limit],
+    ).fetchall()
+    items = []
+    for r in rows:
+        item = {
+            "edge_id": int(r["edge_id"]), "kind": r["kind"],
+            "line": int(r["line"]), "confidence": float(r["confidence"]),
+            "path": r["path"], "language": r["language"],
+            "from": None,
+        }
+        if r["from_symbol_id"]:
+            item["from"] = {
+                "id": int(r["from_symbol_id"]), "name": r["from_name"],
+                "qualified_name": r["from_qualified_name"],
+                "kind": r["from_kind"],
+                "start_line": int(r["from_start_line"]),
+                "end_line": int(r["from_end_line"]),
+                "path": r["path"],
+            }
+        items.append(item)
+    return {
+        "repo": repo, "symbol": target_symbols[0],
+        "targets": target_symbols, "items": items, "count": len(items),
+    }
+
+
+def _code_node_rows(con, ids: list[int]) -> dict[int, dict]:
+    if not ids:
+        return {}
+    ph = ",".join("?" * len(ids))
+    rows = con.execute(
+        _code_symbol_select() + f"WHERE s.id IN ({ph})", ids,
+    ).fetchall()
+    return {int(r["id"]): _code_clean_symbol(r) for r in rows}
+
+
+def _code_callgraph_data(con, repo: str, symbol: str = "", symbol_id: int = 0,
+                         path: str = "", direction: str = "both",
+                         depth: int = 2) -> dict:
+    rid = _code_repo_or_404(con, repo)
+    direction = str(direction or "both").lower()
+    if direction not in ("callers", "callees", "both"):
+        raise HTTPException(status_code=400, detail="direction: callers|callees|both")
+    depth = max(1, min(4, int(depth)))
+    root = _code_find_root(con, repo, symbol, symbol_id, path)
+    root_id = int(root["id"])
+    seen: dict[int, int] = {root_id: 0}
+    frontier = {root_id}
+    edge_rows: dict[int, object] = {}
+    for level in range(1, depth + 1):
+        if not frontier or len(seen) >= 200 or len(edge_rows) >= 500:
+            break
+        ids = list(frontier)
+        ph = ",".join("?" * len(ids))
+        queries = []
+        if direction in ("callees", "both"):
+            queries.append((
+                f"SELECT id, src_symbol_id, dst_symbol_id, kind, line, confidence "
+                f"FROM code_edge WHERE repo_id=? AND kind='calls' "
+                f"AND src_symbol_id IN ({ph}) AND dst_symbol_id<>0 "
+                f"ORDER BY id LIMIT 500",
+                [rid] + ids,
+            ))
+        if direction in ("callers", "both"):
+            queries.append((
+                f"SELECT id, src_symbol_id, dst_symbol_id, kind, line, confidence "
+                f"FROM code_edge WHERE repo_id=? AND kind='calls' "
+                f"AND dst_symbol_id IN ({ph}) AND src_symbol_id<>0 "
+                f"ORDER BY id LIMIT 500",
+                [rid] + ids,
+            ))
+        nxt = set()
+        for sql, params in queries:
+            for e in con.execute(sql, params).fetchall():
+                edge_rows[int(e["id"])] = e
+                src, dst = int(e["src_symbol_id"]), int(e["dst_symbol_id"])
+                other = dst if direction == "callees" else src if direction == "callers" else (
+                    dst if src in frontier else src)
+                if other not in seen and len(seen) < 200:
+                    seen[other] = level
+                    nxt.add(other)
+        frontier = nxt
+    nodes_map = _code_node_rows(con, list(seen))
+    nodes = []
+    for sid, dist in sorted(seen.items(), key=lambda kv: (kv[1], kv[0])):
+        d = nodes_map.get(sid)
+        if not d:
+            continue
+        d["distance"] = dist
+        d["is_root"] = sid == root_id
+        nodes.append(d)
+    names = {d["id"]: d for d in nodes}
+    edges = []
+    for e in edge_rows.values():
+        src, dst = int(e["src_symbol_id"]), int(e["dst_symbol_id"])
+        if src not in seen or dst not in seen:
+            continue
+        edges.append({
+            "id": int(e["id"]), "src": src, "dst": dst,
+            "src_name": names.get(src, {}).get("qualified_name", ""),
+            "dst_name": names.get(dst, {}).get("qualified_name", ""),
+            "kind": e["kind"], "line": int(e["line"]),
+            "confidence": float(e["confidence"]),
+        })
+    edges.sort(key=lambda e: (e["src"], e["dst"], e["line"]))
+    return {
+        "repo": repo, "root": root, "nodes": nodes, "edges": edges,
+        "direction": direction, "depth": depth,
+    }
+
+
+def _code_impact_data(con, repo: str, symbol: str = "", symbol_id: int = 0,
+                      path: str = "", depth: int = 2, limit: int = 100) -> dict:
+    rid = _code_repo_or_404(con, repo)
+    depth = max(1, min(4, int(depth)))
+    limit = max(1, min(500, int(limit)))
+    root = _code_find_root(con, repo, symbol, symbol_id, path)
+    root_id = int(root["id"])
+    seen: dict[int, int] = {root_id: 0}
+    via: dict[int, tuple[str, int]] = {}
+    frontier = {root_id}
+    for level in range(1, depth + 1):
+        if not frontier or len(seen) > limit + 1:
+            break
+        ids = list(frontier)
+        ph = ",".join("?" * len(ids))
+        rows = con.execute(
+            "SELECT src_symbol_id, dst_symbol_id, kind FROM code_edge "
+            f"WHERE repo_id=? AND dst_symbol_id IN ({ph}) AND src_symbol_id<>0 "
+            "AND kind IN ('calls','inherits','implements','references') "
+            "ORDER BY id LIMIT 5000",
+            [rid] + ids,
+        ).fetchall()
+        nxt = set()
+        for e in rows:
+            src, dst = int(e["src_symbol_id"]), int(e["dst_symbol_id"])
+            if src == root_id or src in seen:
+                continue
+            if len(seen) > limit:
+                break
+            seen[src] = level
+            via[src] = (str(e["kind"]), dst)
+            nxt.add(src)
+        frontier = nxt
+    nodes_map = _code_node_rows(con, [sid for sid in seen if sid != root_id])
+    affected = []
+    for sid, dist in sorted(seen.items(), key=lambda kv: (kv[1], kv[0])):
+        if sid == root_id:
+            continue
+        d = nodes_map.get(sid)
+        if not d:
+            continue
+        kind, parent = via.get(sid, ("", 0))
+        d["distance"] = dist
+        d["via_kind"] = kind
+        d["via_symbol_id"] = parent
+        d["direct"] = dist == 1
+        affected.append(d)
+        if len(affected) >= limit:
+            break
+    return {
+        "repo": repo, "root": root, "affected": affected,
+        "count": len(affected), "depth": depth,
+    }
+
+
+def _code_context_data(con, repo: str, query: str, budget: int = 800) -> dict:
+    budget = max(120, min(4000, int(budget)))
+    hits = _code_search_data(con, repo, query, "", 6)
+    sections: list[str] = []
+    items: list[dict] = []
+    used = ""
+    for hit in hits:
+        rid = _code_repo_or_404(con, repo)
+        row = con.execute(
+            "SELECT content FROM code_file WHERE repo_id=? AND path=?",
+            (rid, hit["path"]),
+        ).fetchone()
+        if not row:
+            continue
+        snippet, trunc = _code_snippet(
+            row["content"], hit["start_line"], hit["end_line"],
+            max_lines=80, max_chars=4500,
+        )
+        header = (
+            f"## {hit['path']}:{hit['start_line']}-{hit['end_line']} "
+            f"{hit['qualified_name']} [{hit['kind']}]\n"
+        )
+        fence = f"```{hit['language']}\n{snippet}\n```\n"
+        block = header + fence
+        if _tokens(used + block) > budget:
+            room_chars = int(budget * 3.2) - len(used) - len(header) - 24
+            if room_chars < 120:
+                break
+            cropped = snippet[:room_chars]
+            block = header + f"```{hit['language']}\n{cropped}\n…\n```\n"
+            if _tokens(used + block) > budget:
+                break
+        used += block
+        sections.append(block.rstrip())
+        items.append({
+            "id": hit["id"], "path": hit["path"], "language": hit["language"],
+            "name": hit["name"], "qualified_name": hit["qualified_name"],
+            "kind": hit["kind"], "start_line": hit["start_line"],
+            "end_line": hit["end_line"], "score": hit.get("score", 0),
+        })
+        if len(items) >= 6:
+            break
+    context = "\n\n".join(sections)
+    return {
+        "repo": repo, "query": query, "context": context,
+        "items": items, "tokens_est": _tokens(context) if context else 0,
+        "budget": budget,
+    }
+
+
+@app.post("/code/index", dependencies=[Depends(require_token)])
+async def code_index(body: CodeIndexIn):
+    repo = body.repo.strip()
+    if not CODE_REPO_RE.fullmatch(repo):
+        raise HTTPException(
+            status_code=400,
+            detail="repo: [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+    if len(body.files) > CODE_MAX_FILES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"too many files ({len(body.files)} > {CODE_MAX_FILES})")
+    files = [{"path": f.path, "text": f.text} for f in body.files]
+    total = sum(len(str(f["text"]).encode("utf-8", "replace")) for f in files)
+    if total > CODE_MAX_TOTAL_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"payload too large ({total} > {CODE_MAX_TOTAL_BYTES} bytes)")
+    res = await asyncio.to_thread(
+        _code_index_payload, repo, files, bool(body.prune), bool(body.force))
+    return res
+
+
+@app.get("/code/repos", dependencies=[Depends(require_token)])
+def code_repos():
+    con = _conn()
+    try:
+        rows = con.execute(
+            "SELECT r.name, r.description, r.created_at, r.updated_at, "
+            "(SELECT count(*) FROM code_file f WHERE f.repo_id=r.id) AS files, "
+            "(SELECT count(*) FROM code_symbol s WHERE s.repo_id=r.id) AS symbols, "
+            "(SELECT count(*) FROM code_edge e WHERE e.repo_id=r.id) AS edges "
+            "FROM code_repo r ORDER BY r.name"
+        ).fetchall()
+        return {"ok": True, "items": [dict(r) for r in rows]}
+    finally:
+        con.close()
+
+
+@app.get("/code/status", dependencies=[Depends(require_token)])
+def code_status():
+    con = _conn()
+    try:
+        by_language = [dict(r) for r in con.execute(
+            "SELECT language, count(*) AS files, sum(line_count) AS lines "
+            "FROM code_file GROUP BY language ORDER BY files DESC, language"
+        ).fetchall()]
+        by_kind = [dict(r) for r in con.execute(
+            "SELECT kind, count(*) AS count FROM code_symbol "
+            "GROUP BY kind ORDER BY count DESC, kind"
+        ).fetchall()]
+        return {
+            "ok": True,
+            "languages": sorted(CODE_EXTENSIONS.values()),
+            "repos": int(con.execute("SELECT count(*) c FROM code_repo").fetchone()["c"]),
+            "files": int(con.execute("SELECT count(*) c FROM code_file").fetchone()["c"]),
+            "symbols": int(con.execute("SELECT count(*) c FROM code_symbol").fetchone()["c"]),
+            "edges": int(con.execute("SELECT count(*) c FROM code_edge").fetchone()["c"]),
+            "by_language": by_language, "by_kind": by_kind,
+            "limits": {
+                "max_file_bytes": CODE_MAX_FILE_BYTES,
+                "max_files": CODE_MAX_FILES,
+                "max_total_bytes": CODE_MAX_TOTAL_BYTES,
+            },
+        }
+    finally:
+        con.close()
+
+
+@app.delete("/code/repo", dependencies=[Depends(require_token)])
+def code_delete_repo(name: str = Query(..., min_length=1, max_length=128)):
+    con = _conn()
+    try:
+        rid = _code_repo_or_404(con, name)
+        edges = int(con.execute(
+            "SELECT count(*) c FROM code_edge WHERE repo_id=?", (rid,)).fetchone()["c"])
+        symbols = int(con.execute(
+            "SELECT count(*) c FROM code_symbol WHERE repo_id=?", (rid,)).fetchone()["c"])
+        files = int(con.execute(
+            "SELECT count(*) c FROM code_file WHERE repo_id=?", (rid,)).fetchone()["c"])
+        con.execute("DELETE FROM code_edge WHERE repo_id=?", (rid,))
+        con.execute("DELETE FROM code_symbol WHERE repo_id=?", (rid,))
+        con.execute("DELETE FROM code_file WHERE repo_id=?", (rid,))
+        con.execute("DELETE FROM code_repo WHERE id=?", (rid,))
+        con.commit()
+        return {
+            "ok": True, "repo": name, "removed_files": files,
+            "removed_symbols": symbols, "removed_edges": edges,
+        }
+    finally:
+        con.close()
+
+
+@app.get("/code/outline", dependencies=[Depends(require_token)])
+def code_outline(repo: str = Query(..., min_length=1, max_length=128),
+                 path: str = Query("", max_length=1024)):
+    con = _conn()
+    try:
+        return _code_outline_data(con, repo, path)
+    finally:
+        con.close()
+
+
+@app.get("/code/search", dependencies=[Depends(require_token)])
+def code_search(repo: str = Query(..., min_length=1, max_length=128),
+                q: str = Query("", max_length=300),
+                kind: str = Query("", max_length=32),
+                limit: int = Query(20, ge=1, le=100)):
+    con = _conn()
+    try:
+        items = _code_search_data(con, repo, q, kind, limit)
+        return {"ok": True, "repo": repo, "query": q, "items": items,
+                "count": len(items)}
+    finally:
+        con.close()
+
+
+@app.get("/code/definition", dependencies=[Depends(require_token)])
+def code_definition(repo: str = Query(..., min_length=1, max_length=128),
+                    name: str = Query(..., min_length=1, max_length=500),
+                    path: str = Query("", max_length=1024),
+                    limit: int = Query(10, ge=1, le=100)):
+    con = _conn()
+    try:
+        items = _code_definition_data(con, repo, name, path, limit)
+        return {"ok": True, "repo": repo, "name": name, "items": items,
+                "count": len(items)}
+    finally:
+        con.close()
+
+
+@app.get("/code/symbol", dependencies=[Depends(require_token)])
+def code_symbol(id: int = Query(..., ge=1),
+                repo: str = Query(..., min_length=1, max_length=128)):
+    con = _conn()
+    try:
+        sym = _code_symbol_by_id(con, repo, id)
+        if not sym:
+            raise HTTPException(status_code=404, detail="symbol not found")
+        return {"ok": True, "repo": repo, "symbol": sym}
+    finally:
+        con.close()
+
+
+@app.get("/code/references", dependencies=[Depends(require_token)])
+def code_references(repo: str = Query(..., min_length=1, max_length=128),
+                    name: str = Query("", max_length=500),
+                    symbol_id: int = Query(0, ge=0),
+                    path: str = Query("", max_length=1024),
+                    limit: int = Query(50, ge=1, le=200)):
+    con = _conn()
+    try:
+        res = _code_references_data(con, repo, name, symbol_id, path, limit)
+        return {"ok": True, **res}
+    finally:
+        con.close()
+
+
+@app.get("/code/callgraph", dependencies=[Depends(require_token)])
+def code_callgraph(repo: str = Query(..., min_length=1, max_length=128),
+                   symbol: str = Query("", max_length=500),
+                   symbol_id: int = Query(0, ge=0),
+                   path: str = Query("", max_length=1024),
+                   direction: str = Query("both", max_length=16),
+                   depth: int = Query(2, ge=1, le=4)):
+    con = _conn()
+    try:
+        res = _code_callgraph_data(con, repo, symbol, symbol_id, path, direction, depth)
+        return {"ok": True, **res}
+    finally:
+        con.close()
+
+
+@app.get("/code/impact", dependencies=[Depends(require_token)])
+def code_impact(repo: str = Query(..., min_length=1, max_length=128),
+                symbol: str = Query("", max_length=500),
+                symbol_id: int = Query(0, ge=0),
+                path: str = Query("", max_length=1024),
+                depth: int = Query(2, ge=1, le=4),
+                limit: int = Query(100, ge=1, le=500)):
+    con = _conn()
+    try:
+        res = _code_impact_data(con, repo, symbol, symbol_id, path, depth, limit)
+        return {"ok": True, **res}
+    finally:
+        con.close()
+
+
+@app.get("/code/context", dependencies=[Depends(require_token)])
+def code_context(repo: str = Query(..., min_length=1, max_length=128),
+                 q: str = Query(..., min_length=1, max_length=300),
+                 budget: int = Query(800, ge=120, le=4000)):
+    con = _conn()
+    try:
+        res = _code_context_data(con, repo, q, budget)
+        return {"ok": True, **res}
+    finally:
+        con.close()
+
+
+# --- платформа: мультитенантность, токены и скоупы ---------------------------
+
+def _require_identity_scope(scope: str) -> Identity:
+    ident = _IDENTITY.get()
+    if ident is None or ident.role == "anonymous" or not ident.tenant:
+        raise HTTPException(status_code=401, detail="invalid or missing token")
+    if not ident.can(scope):
+        raise HTTPException(status_code=403, detail=f"token scope '{scope}' required")
+    return ident
+
+
+def _require_root_identity() -> Identity:
+    ident = _require_identity_scope("admin")
+    if not ident.is_root:
+        raise HTTPException(status_code=403, detail="root token required")
+    return ident
+
+
+def _platform_tenant_dict(row) -> dict:
+    return {
+        "slug": row["slug"], "name": row["name"], "status": row["status"],
+        "created_at": row["created_at"], "updated_at": row["updated_at"],
+    }
+
+
+def _platform_token_dict(row) -> dict:
+    role = str(row["role"] or "reader")
+    raw_scopes = [s.strip() for s in str(row["scopes"] or "").split(",") if s.strip()]
+    scopes = raw_scopes if raw_scopes else list(ROLE_SCOPES.get(role, ("read",)))
+    return {
+        "id": int(row["id"]), "tenant": row["tenant_slug"], "name": row["name"],
+        "role": role, "scopes": scopes, "prefix": row["token_prefix"],
+        "created_at": row["created_at"], "last_used_at": row["last_used_at"],
+        "expires_at": row["expires_at"], "revoked_at": row["revoked_at"],
+    }
+
+
+def _platform_expiry(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        when = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+    except Exception:
+        raise HTTPException(status_code=400, detail="expires_at must be ISO-8601")
+    when = when.astimezone(timezone.utc)
+    if when <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=400, detail="expires_at must be in the future")
+    return when.isoformat(timespec="seconds")
+
+
+@app.get("/platform/whoami", dependencies=[Depends(require_token)])
+def platform_whoami():
+    ident = _require_identity_scope("read")
+    return {
+        "tenant": ident.tenant, "role": ident.role,
+        "scopes": list(ident.scopes), "is_root": ident.is_root,
+        "legacy": ident.legacy, "token_id": ident.token_id,
+        "auth": "legacy" if ident.legacy else "token",
+    }
+
+
+@app.get("/platform/tenants", dependencies=[Depends(require_token)])
+def platform_list_tenants():
+    _require_root_identity()
+    con = _control_conn()
+    try:
+        rows = con.execute(
+            "SELECT slug, name, status, created_at, updated_at "
+            "FROM platform_tenant ORDER BY slug").fetchall()
+        return {"ok": True, "items": [_platform_tenant_dict(r) for r in rows]}
+    finally:
+        con.close()
+
+
+@app.post("/platform/tenants", dependencies=[Depends(require_token)])
+async def platform_create_tenant(body: PlatformTenantIn):
+    _require_root_identity()
+    slug = body.slug.strip()
+    if not _TENANT_SLUG_RE.fullmatch(slug) or slug == "default":
+        raise HTTPException(
+            status_code=400,
+            detail="slug: [a-z][a-z0-9_]{1,31}; 'default' зарезервирован")
+    name = body.name.strip() or slug
+    con = _control_conn()
+    try:
+        if con.execute("SELECT 1 FROM platform_tenant WHERE slug=?", (slug,)).fetchone():
+            raise HTTPException(status_code=409, detail="tenant already exists")
+        now = _now()
+        con.execute(
+            "INSERT INTO platform_tenant(slug, name, status, created_at, updated_at) "
+            "VALUES(?, ?, 'active', ?, ?)", (slug, name, now, now))
+        con.commit()
+    finally:
+        con.close()
+    try:
+        await asyncio.to_thread(_ensure_tenant_store, slug)
+    except Exception as exc:
+        con = _control_conn()
+        try:
+            con.execute("DELETE FROM platform_tenant WHERE slug=?", (slug,))
+            con.commit()
+        finally:
+            con.close()
+        raise HTTPException(
+            status_code=500,
+            detail=f"failed to initialize tenant store: {type(exc).__name__}")
+    con = _control_conn()
+    try:
+        row = con.execute(
+            "SELECT slug, name, status, created_at, updated_at "
+            "FROM platform_tenant WHERE slug=?", (slug,)).fetchone()
+        return {"ok": True, **_platform_tenant_dict(row)}
+    finally:
+        con.close()
+
+
+@app.patch("/platform/tenants/{slug}", dependencies=[Depends(require_token)])
+def platform_update_tenant(slug: str, body: PlatformTenantPatch):
+    _require_root_identity()
+    if not _TENANT_SLUG_RE.fullmatch(slug):
+        raise HTTPException(status_code=400, detail="invalid slug")
+    con = _control_conn()
+    try:
+        row = con.execute(
+            "SELECT slug, name, status, created_at, updated_at "
+            "FROM platform_tenant WHERE slug=?", (slug,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="tenant not found")
+        name = row["name"]
+        status = row["status"]
+        if body.name is not None:
+            name = body.name.strip() or row["name"]
+        if body.status is not None:
+            status = body.status.strip().lower()
+            if status not in ("active", "disabled"):
+                raise HTTPException(status_code=400, detail="status: active|disabled")
+            if slug == "default" and status != "active":
+                raise HTTPException(status_code=400, detail="default tenant cannot be disabled")
+        con.execute(
+            "UPDATE platform_tenant SET name=?, status=?, updated_at=? WHERE slug=?",
+            (name, status, _now(), slug))
+        con.commit()
+        row = con.execute(
+            "SELECT slug, name, status, created_at, updated_at "
+            "FROM platform_tenant WHERE slug=?", (slug,)).fetchone()
+        return {"ok": True, **_platform_tenant_dict(row)}
+    finally:
+        con.close()
+
+
+@app.post("/platform/tokens", dependencies=[Depends(require_token)])
+def platform_create_token(body: PlatformTokenIn):
+    ident = _require_identity_scope("admin")
+    target = (body.tenant or ident.tenant).strip()
+    if target != ident.tenant and not ident.is_root:
+        raise HTTPException(status_code=403, detail="cannot create token for another tenant")
+    role = body.role.strip().lower()
+    if role not in ROLE_SCOPES:
+        raise HTTPException(status_code=400, detail="role: reader|editor|admin")
+    allowed = set(ROLE_SCOPES[role])
+    if body.scopes is None or not body.scopes:
+        scopes: list[str] = []
+    else:
+        scopes = sorted({str(s).strip().lower() for s in body.scopes if str(s).strip()})
+        bad = [s for s in scopes if s not in allowed]
+        if not scopes or bad:
+            raise HTTPException(
+                status_code=400,
+                detail=f"scopes must be a nonempty subset of {sorted(allowed)}")
+    expires = _platform_expiry(body.expires_at)
+    con = _control_conn()
+    try:
+        trow = con.execute(
+            "SELECT status FROM platform_tenant WHERE slug=?", (target,)).fetchone()
+        if not trow:
+            raise HTTPException(status_code=404, detail="tenant not found")
+        if trow["status"] != "active":
+            raise HTTPException(status_code=400, detail="tenant is disabled")
+        raw = "ana_" + secrets.token_urlsafe(32)
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        now = _now()
+        con.execute(
+            "INSERT INTO platform_token(tenant_slug, name, token_hash, token_prefix, "
+            "role, scopes, created_at, expires_at) VALUES(?,?,?,?,?,?,?,?)",
+            (target, body.name.strip()[:200], digest, raw[:12], role,
+             ",".join(scopes), now, expires),
+        )
+        con.commit()
+        row = con.execute(
+            "SELECT id, tenant_slug, name, token_prefix, role, scopes, created_at, "
+            "last_used_at, expires_at, revoked_at FROM platform_token WHERE token_hash=?",
+            (digest,),
+        ).fetchone()
+        out = _platform_token_dict(row)
+        out["token"] = raw  # единственный раз; в БД хранится только sha256
+        return {"ok": True, **out}
+    finally:
+        con.close()
+
+
+@app.get("/platform/tokens", dependencies=[Depends(require_token)])
+def platform_list_tokens(tenant: str = Query("", max_length=32),
+                         include_revoked: bool = Query(False)):
+    ident = _require_identity_scope("admin")
+    target = tenant.strip()
+    if target and target != ident.tenant and not ident.is_root:
+        raise HTTPException(status_code=403, detail="cannot list another tenant's tokens")
+    if not target and not ident.is_root:
+        target = ident.tenant
+    sql = (
+        "SELECT id, tenant_slug, name, token_prefix, role, scopes, created_at, "
+        "last_used_at, expires_at, revoked_at FROM platform_token WHERE 1=1 "
+    )
+    params: list = []
+    if target:
+        sql += "AND tenant_slug=? "
+        params.append(target)
+    if not include_revoked:
+        sql += "AND revoked_at IS NULL "
+    sql += "ORDER BY id DESC LIMIT 500"
+    con = _control_conn()
+    try:
+        rows = con.execute(sql, params).fetchall()
+        return {"ok": True, "items": [_platform_token_dict(r) for r in rows]}
+    finally:
+        con.close()
+
+
+@app.delete("/platform/tokens/{token_id}", dependencies=[Depends(require_token)])
+def platform_revoke_token(token_id: int):
+    ident = _require_identity_scope("admin")
+    con = _control_conn()
+    try:
+        row = con.execute(
+            "SELECT id, tenant_slug, revoked_at FROM platform_token WHERE id=?",
+            (token_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="token not found")
+        if row["tenant_slug"] != ident.tenant and not ident.is_root:
+            raise HTTPException(status_code=403, detail="cannot revoke another tenant's token")
+        revoked = row["revoked_at"] or _now()
+        con.execute("UPDATE platform_token SET revoked_at=? WHERE id=?",
+                    (revoked, token_id))
+        con.commit()
+        return {"ok": True, "id": token_id, "tenant": row["tenant_slug"],
+                "revoked_at": revoked}
+    finally:
+        con.close()

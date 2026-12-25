@@ -40,10 +40,15 @@ jobs:
           server/contextd_mcp.py
           server/pg_store.py
           server/llm_consolidator.py
+          server/code_understanding.py
           server/session_ingest.py
           clients/contextd_hook.py
           scripts/migrate_sqlite_to_pg.py
           scripts/ctx.py
           examples/run_abstract_demo.py
+          sdk/python/anamnesis.py
+          sdk/python/anamnesis_connectors.py
       - name: Tests
         run: python -m pytest tests -q
+      - name: JavaScript SDK tests
+        run: node sdk/javascript/test.mjs

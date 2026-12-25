@@ -50,10 +50,20 @@ Anamnesis принимает короткие атомарные записи, �
   кандидатам, очередь с retry/backoff и аудитом, фоновый синтез выводов с
   опорой на свидетельства. По умолчанию выключено; без настройки внешних
   запросов нет.
+- **Понимание кода.** Индексация исходников, AST-разбор Python и структурный
+  разбор других языков, поиск символов с camelCase/snake_case-совместимостью,
+  определения, ссылки, граф вызовов, анализ влияния и компактный контекст в
+  бюджете токенов. Код хранится отдельно от фактов памяти.
+- **Платформа и интеграции.** Мультитенантность с физической изоляцией
+  хранилищ (файл SQLite / схема PostgreSQL на тенанта), хешированные токены
+  `ana_`, роли `reader`/`editor`/`admin` и сужаемые скоупы, root-only
+  управление тенантами, фоновые воркеры по всем активным тенантам.
 - **Два хранилища.** Production-путь — **PostgreSQL 16 + pgvector**; SQLite
   (FTS5 + sqlite-vec) остаётся автономным режимом и путём отката.
 - **Интеграции.** HTTP API, MCP-сервер, хук вставки памяти в промпт, CLI,
-  очередь `/ingest` с фоновым расчётом эмбеддингов и индексаторы истории.
+  очередь `/ingest` с фоновым расчётом эмбеддингов, индексаторы истории и
+  SDK на Python/JavaScript без зависимостей (клиенты памяти, графа, кода,
+  платформы и коннекторы `CodeRepoConnector`/`MemoryDirectoryConnector`).
 
 ## Абстрактный пример
 
@@ -121,12 +131,14 @@ OpenAI-совместимого `/v1/embeddings` необязателен: бе�
 |---|---|
 | `server/contextd.py` | HTTP API, запись, поиск, жизненный цикл, миграции схемы |
 | `server/pg_store.py` | PostgreSQL/pgvector-хранилище и SQL-поиск |
+| `server/code_understanding.py` | AST/структурный парсер кода: символы, токены, рёбра |
 | `server/llm_consolidator.py` | OpenAI-совместимый клиент, промпты и строгий разбор JSON (без доступа к БД) |
 | `server/contextd_mcp.py` | MCP-инструменты памяти для агента |
 | `clients/contextd_hook.py` | Вставка блока памяти в ход агента через `/recall_hook` |
 | `clients/ctx.sh`, `scripts/ctx.py` | CLI и история/диагностика |
 | `ingest/` | Индексаторы сессий, скилов и истории DSH |
 | `scripts/migrate_sqlite_to_pg.py` | Перенос SQLite-базы в PostgreSQL |
+| `sdk/` | Python/JS SDK без зависимостей и коннекторы кодовых репозиториев/каталогов памяти |
 
 ## Быстрый старт
 
@@ -196,6 +208,10 @@ export CONTEXTD_TOKEN='…'
 | `CONTEXTD_DB` | `/srv/contextd/context.db` | файл SQLite-базы |
 | `CONTEXTD_PG_DSN` | — | DSN PostgreSQL для режима `postgres` |
 | `CONTEXTD_TOKEN` | — | токен `X-Context-Token` / `Authorization: Bearer`; на внешнем адресе пустой токен запрещён |
+| `CONTEXTD_TENANT_DIR` | каталог рядом с `CONTEXTD_DB` | каталог SQLite-файлов именованных тенантов (`<slug>.db`) |
+| `CONTEXTD_CODE_MAX_FILE_BYTES` | `262144` | максимальный размер одного файла при индексации кода |
+| `CONTEXTD_CODE_MAX_FILES` | `2000` | максимум файлов в одном `/code/index` |
+| `CONTEXTD_CODE_MAX_TOTAL_BYTES` | `16777216` | суммарный лимит байт файлов в одном запросе |
 | `CONTEXTD_EMBED_URL` | — | URL OpenAI-совместимого `/v1/embeddings`; пусто — только лексика |
 | `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | модель и размерность векторов |
 | `CONTEXTD_BUDGET` | `800` | бюджет токенов по умолчанию |
@@ -233,8 +249,13 @@ tie-break. Остаточное отличие от SQLite в основном �
 
 ## Безопасность и эксплуатация
 
-- Все эндпоинты, кроме `/health`, требуют токен. Без токена сервис не стартует на
-  внешнем интерфейсе.
+- Все эндпоинты, кроме `/health`, `/docs`/`/openapi.json`, требуют токен или
+  платформенный `ana_`-токен. Без токена сервис не стартует на внешнем
+  интерфейсе. Управление тенантами и чужими токенами — только для root.
+- Мультитенантность — физическая изоляция хранилищ: отдельный SQLite-файл или
+  схема PostgreSQL на тенанта; авторизация всегда идёт по control-plane
+  таблицам default-хранилища. Legacy `CONTEXTD_TOKEN` остаётся root-токеном
+  default. Подробности и границы — [docs/platform.md](docs/platform.md).
 - `/health` и `/doctor` помогают мониторингу и диагностике; `/stats` — счётчики.
 - LLM-консолидация выключена без `CONTEXTD_LLM_URL` и `CONTEXTD_LLM_MODEL`.
   Ключ передаётся только провайдеру; `GET /llm/status` его не раскрывает.
@@ -255,6 +276,11 @@ tie-break. Остаточное отличие от SQLite в основном �
 - [docs/storage.md](docs/storage.md) — модель данных, TTL, ревью, версии.
 - [docs/graph-llm.md](docs/graph-llm.md) — граф знаний, обход, конфликты,
   LLM-консолидация, Dream, safety-гарантии и новые API.
+- [docs/code.md](docs/code.md) — понимание кода: парсеры, индексация, навигация,
+  MCP-инструменты и ограничения.
+- [docs/platform.md](docs/platform.md) — тенанты, токены, роли/скоупы и
+  физическая изоляция SQLite/PostgreSQL.
+- [sdk/README.md](sdk/README.md) — Python/JavaScript SDK и коннекторы.
 - [docs/ingestion.md](docs/ingestion.md) — очередь и индексаторы.
 - [docs/postgres.md](docs/postgres.md) — PostgreSQL, pgvector, миграция и FTS-замеры.
 - [docs/ops.md](docs/ops.md) — эксплуатация, бэкапы, диагностика.
@@ -267,6 +293,7 @@ tie-break. Остаточное отличие от SQLite в основном �
 ```bash
 pip install -r requirements.txt -r ingest/requirements.txt
 pytest -q
+node sdk/javascript/test.mjs
 ```
 
 Интеграционные тесты PostgreSQL запускаются только при явной отдельной тестовой БД:

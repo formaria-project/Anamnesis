@@ -6,7 +6,7 @@
   pytest -q tests/test_postgres_backend.py
 
 Без CONTEXTD_TEST_PG_DSN модуль пропускается: обычный `pytest -q` продолжает
-гонять 233 SQLite-теста без внешних сервисов.
+гонять SQLite-тесты без внешних сервисов.
 """
 import os
 
@@ -23,6 +23,8 @@ import contextd  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 TABLES = (
+    "code_edge", "code_symbol", "code_file", "code_repo",
+    "platform_token", "platform_tenant",
     "fact_vec", "fact_search", "fact_link", "consolidation_log",
     "maintenance_log", "ingest_queue", "version_chunk", "source_version",
     "llm_job", "fact_conflict", "graph_edge", "graph_node",
@@ -36,6 +38,7 @@ def api():
         con = contextd._conn()
         try:
             con.execute("TRUNCATE " + ", ".join(TABLES) + " RESTART IDENTITY")
+            contextd._seed_platform(con)
             con.commit()
         finally:
             con.close()
@@ -260,3 +263,76 @@ def test_llm_update_on_postgres_and_audit(api, monkeypatch):
     assert job["state"] == "done" and "PG версия порта" in job["result"]
     jobs = api.get("/llm/jobs").json()["items"]
     assert jobs[0]["id"] == res["job_id"] and jobs[0]["result"]["operation"] == "UPDATE"
+
+
+def test_code_understanding_and_tenant_schema_on_postgres(api):
+    src = (
+        "from helpers import load_profile\n\n"
+        "class UserService:\n"
+        "    def get_user(self, user_id):\n"
+        "        return load_profile(user_id)\n"
+    )
+    helper = "def load_profile(profile_id):\n    return {'id': profile_id}\n"
+    r = api.post("/code/index", json={"repo": "pgdemo", "files": [
+        {"path": "app.py", "text": src},
+        {"path": "helpers.py", "text": helper},
+        {"path": ".env", "text": "PG_SECRET_VALUE=1\n"},
+    ]})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["indexed"] == 2 and j["skipped"]
+    assert j["totals"]["symbols"] >= 3
+    d = api.get("/code/definition", params={"repo": "pgdemo", "name": "load_profile"}).json()
+    assert d["count"] == 1 and d["items"][0]["path"] == "helpers.py"
+    cg = api.get("/code/callgraph", params={
+        "repo": "pgdemo", "symbol": "get_user", "direction": "callees"}).json()
+    assert any(n["name"] == "load_profile" for n in cg["nodes"])
+    refs = api.get("/code/references", params={"repo": "pgdemo", "name": "load_profile"}).json()
+    assert refs["count"] >= 1 and refs["items"][0]["from"]["name"] == "get_user"
+    ctx = api.get("/code/context", params={"repo": "pgdemo", "q": "getUser"}).json()
+    assert "get_user" in ctx["context"]
+    # prune на PostgreSQL
+    r = api.post("/code/index", json={"repo": "pgdemo", "files": [
+        {"path": "app.py", "text": src}], "prune": True})
+    assert r.json()["removed"] == 1 and r.json()["unchanged"] == 1
+
+    # отдельная PG-схема тенанта; control-plane токен остаётся в default
+    assert api.post("/platform/tenants", json={"slug": "pgtenant"}).status_code == 200
+    tok = api.post("/platform/tokens", json={
+        "tenant": "pgtenant", "role": "editor", "name": "pg-dev"}).json()["token"]
+    h = {"X-Context-Token": tok}
+    who = api.get("/platform/whoami", headers=h).json()
+    assert who["tenant"] == "pgtenant" and who["is_root"] is False
+    rr = api.post("/remember", headers=h, json={
+        "text": "pgtenant private fact 771122", "topic": "tenant", "kind": "fact", "embed": False})
+    assert rr.status_code == 200, rr.text
+    assert api.get("/recall", params={"q": "pgtenant private fact 771122"}).json()["items"] == []
+    assert api.get("/recall", headers=h, params={
+        "q": "pgtenant private fact 771122"}).json()["items"]
+    rr = api.post("/code/index", headers=h, json={
+        "repo": "tenant_code", "files": [{
+            "path": "tenant.py", "text": "def tenant_fn():\n    return 1\n"}]})
+    assert rr.status_code == 200 and rr.json()["indexed"] == 1
+    default_repos = [x["name"] for x in api.get("/code/repos").json()["items"]]
+    tenant_repos = [x["name"] for x in api.get("/code/repos", headers=h).json()["items"]]
+    assert "tenant_code" not in default_repos and "pgdemo" in default_repos
+    assert tenant_repos == ["tenant_code"]
+    con = contextd._control_conn()
+    try:
+        assert con.execute(
+            "SELECT count(*) c FROM facts WHERE text LIKE '%771122%'").fetchone()["c"] == 0
+        assert con.execute(
+            "SELECT count(*) c FROM tenant_pgtenant.facts WHERE text LIKE '%771122%'"
+        ).fetchone()["c"] == 1
+        assert con.execute(
+            "SELECT count(*) c FROM tenant_pgtenant.code_symbol").fetchone()["c"] >= 1
+        assert con.execute(
+            "SELECT count(*) c FROM tenant_pgtenant.code_symbol WHERE name='tenant_fn'"
+        ).fetchone()["c"] == 1
+        assert con.execute(
+            "SELECT count(*) c FROM public.code_symbol WHERE name='tenant_fn'"
+        ).fetchone()["c"] == 0
+    finally:
+        con.close()
+    # повторный запрос с тем же tenant token видит те же данные
+    assert api.get("/stats", headers=h).json()["facts"] == 1

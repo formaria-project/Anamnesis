@@ -12,6 +12,7 @@ python3 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt -r ingest/requirements.txt
 pytest -q
+node sdk/javascript/test.mjs   # JS SDK, без npm-зависимостей
 ```
 
 Для проверки Python 3.12/3.13 используйте CI-матрицу. Боевой стенд может быть
@@ -44,10 +45,14 @@ pytest -q
 ## Тесты
 
 - Обычный прогон: `pytest -q` — SQLite-тесты, изолированные временные базы.
+- SDK: `tests/test_sdk.py`, `tests/test_sdk_connectors.py` (Python) и
+  `node sdk/javascript/test.mjs` (JavaScript, встроенный `node:test`).
+- Понимание кода и платформа: `tests/test_code_parser.py`, `tests/test_code_api.py`,
+  `tests/test_platform.py`; SDK и коннекторы не требуют внешних пакетов.
 - PostgreSQL-интеграция: только с отдельной тестовой БД и
   `CONTEXTD_BACKEND=postgres CONTEXTD_TEST_PG_DSN=...` (см. README).
 - Перед публикацией полезно проверить:
-  `python -m py_compile server/contextd.py server/contextd_mcp.py server/pg_store.py`.
+  `python -m py_compile server/contextd.py server/contextd_mcp.py server/pg_store.py server/code_understanding.py sdk/python/anamnesis.py sdk/python/anamnesis_connectors.py`.
 - Демо-набор можно проверить без записи: `python examples/run_abstract_demo.py`.
 
 ## Сообщения об ошибках

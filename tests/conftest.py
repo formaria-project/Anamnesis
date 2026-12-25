@@ -5,6 +5,7 @@ pytest РёРјРїРѕСЂС‚РёСЂСѓРµС‚ conftest СЂР°РЅСЊ�
 """
 import os
 import pathlib
+import shutil
 import sys
 import tempfile
 
@@ -49,15 +50,39 @@ def _wipe() -> None:
         con.execute("DELETE FROM graph_node")
         con.execute("DELETE FROM fact_conflict")
         con.execute("DELETE FROM llm_job")
+        con.execute("DELETE FROM code_edge")
+        con.execute("DELETE FROM code_symbol")
+        con.execute("DELETE FROM code_file")
+        con.execute("DELETE FROM code_repo")
+        con.execute("DELETE FROM platform_token")
+        if contextd.BACKEND == "postgres":
+            tenant_rows = con.execute(
+                "SELECT slug FROM platform_tenant WHERE slug<>'default'").fetchall()
+            for tr in tenant_rows:
+                schema = contextd._tenant_schema(tr["slug"])
+                con.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        con.execute("DELETE FROM platform_tenant WHERE slug<>'default'")
+        if not con.execute(
+            "SELECT 1 FROM platform_tenant WHERE slug='default'").fetchone():
+            contextd._seed_platform(con)
         con.execute("DELETE FROM meta WHERE key LIKE 'llm_dream%'")
         try:
             con.execute("DELETE FROM fact_vec")
         except Exception:
             pass
-        con.execute("INSERT INTO facts_fts(facts_fts) VALUES('rebuild')")
+        if contextd.BACKEND == "postgres":
+            try:
+                con.execute("DELETE FROM fact_search")
+            except Exception:
+                pass
+        else:
+            con.execute("INSERT INTO facts_fts(facts_fts) VALUES('rebuild')")
         con.commit()
     finally:
         con.close()
+    contextd._TENANT_READY.clear()
+    if contextd.BACKEND == "sqlite":
+        shutil.rmtree(contextd.TENANT_DIR, ignore_errors=True)
 
 
 @pytest.fixture()
