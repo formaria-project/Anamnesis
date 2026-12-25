@@ -8,7 +8,7 @@
 ### Изменено
 
 - Проект переименован в **Anamnesis**; GitHub-репозиторий —
-  `wixxct/Anamnesis`. Технические имена `contextd`/`CONTEXTD_*` сохранены для
+  `formaria-project/Anamnesis`. Технические имена `contextd`/`CONTEXTD_*` сохранены для
   совместимости (см. `docs/NAMING.md`).
 - Лицензия заменена на **GNU AGPL v3.0 или более позднюю версию**
   (`AGPL-3.0-or-later`). Полный текст — в `LICENSE`.

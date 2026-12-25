@@ -6,7 +6,8 @@
 
 ## Что переименовано
 
-- GitHub-репозиторий: `wixxct/contextd-memory` → `wixxct/Anamnesis`.
+- GitHub-репозиторий: `contextd-memory` → `Anamnesis`; текущий адрес —
+  `formaria-project/Anamnesis`.
 - Название продукта в README, примерах и лицензии.
 - Ссылки на канонический репозиторий.
 
@@ -31,4 +32,4 @@
 только в будущей мажорной версии с переходником и отдельной инструкцией.
 
 Старые URL GitHub перенаправляют на новый репозиторий; после смены имени
-локальные remote стоит обновить на `https://github.com/wixxct/Anamnesis.git`.
+локальные remote стоит обновить на `https://github.com/formaria-project/Anamnesis.git`.

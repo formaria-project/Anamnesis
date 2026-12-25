@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/anamnesis-banner.png" alt="Anamnesis — мозаичный баннер проекта" width="100%">
+</p>
+
 # Anamnesis
 
 **Долговременная память для LLM-агентов: находит нужное прошлое и укладывает его в бюджет текущего запроса.**
@@ -5,7 +9,7 @@
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](requirements.txt)
 [![Backends](https://img.shields.io/badge/storage-PostgreSQL%20%2B%20pgvector%20%7C%20SQLite-informational.svg)](docs/postgres.md)
-[![CI](https://github.com/wixxct/Anamnesis/actions/workflows/ci.yml/badge.svg)](https://github.com/wixxct/Anamnesis/actions/workflows/ci.yml)
+[![CI](https://github.com/formaria-project/Anamnesis/actions/workflows/ci.yml/badge.svg)](https://github.com/formaria-project/Anamnesis/actions/workflows/ci.yml)
 
 > Anamnesis — самохостируемый HTTP-сервис и набор клиентов для памяти AI-агентов.
 > Проект раньше назывался `contextd`; технические имена `contextd`/`CONTEXTD_*` сохранены для совместимости
