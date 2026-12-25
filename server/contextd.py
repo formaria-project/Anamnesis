@@ -4848,8 +4848,13 @@ async def _queue_worker() -> None:
                     continue
                 if not batch:
                     last = pruned_at.get(slug)
-                    if QUEUE_PRUNE_EVERY > 0 and (
-                            last is None or time.monotonic() - last >= QUEUE_PRUNE_EVERY):
+                    if last is None:
+                        # Как и в исходном воркере: первый проход — не раньше
+                        # QUEUE_PRUNE_EVERY после старта, не на первом idle-
+                        # такте (иначе фоновый prune гоняется с тестами).
+                        pruned_at[slug] = time.monotonic()
+                    elif QUEUE_PRUNE_EVERY > 0 and (
+                            time.monotonic() - last >= QUEUE_PRUNE_EVERY):
                         pruned_at[slug] = time.monotonic()
                         try:
                             n = await asyncio.to_thread(_queue_prune_pass)
