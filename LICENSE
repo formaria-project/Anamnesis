@@ -4,7 +4,9 @@ Author: formaria-project (https://github.com/formaria-project)
 Original source: https://github.com/formaria-project/Anamnesis
 
 This project is licensed under the GNU Affero General Public License,
-version 3 or later (AGPL-3.0-or-later). The full license text follows.
+version 3 or later (AGPL-3.0-or-later). The standard license text follows
+verbatim. The project attribution above and the additional terms under
+section 7 at the end of this file are part of the license notice.
 
 --------------------------------------------------------------------------------
 
@@ -672,9 +674,35 @@ For more information on this, and how to apply and follow the GNU AGPL, see
 
 ================================================================================
 
-ADDITIONAL TERM UNDER SECTION 7(b) OF THE GNU AFFERO GENERAL PUBLIC LICENSE
+ADDITIONAL TERMS UNDER SECTION 7 OF THE GNU AFFERO GENERAL PUBLIC LICENSE
 
-The copyright, author and original source notice above is a legal notice and
-author attribution. Copies and modified versions must preserve it, including
-the original source URL, in their LICENSE file. You may add your own notices
-alongside it.
+These additional terms are adopted by the copyright holders of Anamnesis
+under section 7 of the GNU Affero General Public License, version 3. They
+apply to the Program and to works based on the Program. Anamnesis remains
+licensed under AGPL-3.0-or-later together with these additional terms.
+
+1. Preservation of author attribution and original source URL (section 7(b)).
+
+   You must preserve the following notice, including the copyright line and
+   the original source URL, in the LICENSE file of copies and modified
+   versions of the Program. If the distribution has a separate NOTICE file,
+   the same notice must be included there too:
+
+       Anamnesis - Copyright (C) 2026 formaria-project and Anamnesis contributors
+       Author: formaria-project (https://github.com/formaria-project)
+       Original source: https://github.com/formaria-project/Anamnesis
+
+   You may add your own copyright notices and source URLs, but you must not
+   remove, obscure, or replace the original source URL or the copyright and
+   attribution notice above.
+
+2. Marking modified versions (section 7(c)).
+
+   Modified versions must be marked as different from the original Anamnesis
+   and must not misrepresent the origin of the material. As required by
+   section 5(a), they must carry prominent notices stating that they were
+   modified and giving a relevant date.
+
+These additional terms are to be read together with the AGPL. If any part of
+these additional terms is held unenforceable, it does not invalidate the
+remaining terms or the license.

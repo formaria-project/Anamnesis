@@ -36,8 +36,10 @@ Anamnesis — самохостируемый сервис долговремен
 - **Команды** — личные профили и общие пространства, роли и области действия,
   отдельный SQLite-файл или PostgreSQL-схема для каждого хранилища.
 - **Два бэкенда** — PostgreSQL 16 с pgvector или автономный SQLite.
-- **Интеграции** — HTTP API, MCP-сервер, Python- и JavaScript-SDK, коннекторы,
-  CLI и примеры.
+- **Наполнение** — синхронная запись, асинхронная очередь `/ingest`, коннекторы
+  документов и кода, хук автопамяти и разбор транскриптов.
+- **Интеграции** — HTTP API, MCP-сервер, Python- и JavaScript-SDK, CLI и
+  примеры.
 
 ## Быстрый старт
 
@@ -140,11 +142,22 @@ print(result["context"])
 [`sdk/README.md`](sdk/README.md). Запускаемые примеры — в
 [`examples/README.md`](examples/README.md).
 
+## Наполнение и интеграция клиента
+
+Anamnesis пуст, пока в него не запишет клиент. `/remember` и `/remember_bulk`
+сохраняют факты синхронно; `/ingest` принимает пачки и отдаёт расчёт
+эмбеддингов фоновому воркеру; коннекторы документов и кода отправляют файлы по
+HTTP. Агент может забирать память через хук `pre_llm_call`
+([`clients/contextd_hook.py`](clients/contextd_hook.py)) или stdio MCP-сервер
+([`server/contextd_mcp.py`](server/contextd_mcp.py)). Формат запросов, примеры на
+SDK и контракт интеграции — в [docs/ingestion.md](docs/ingestion.md).
+
 ## Структура проекта
 
 | Путь | Содержимое |
 |---|---|
 | `server/` | HTTP API, MCP-сервер, PostgreSQL-хранилище, MemFS, граф и LLM-модули |
+| `docs/` | Архитектура, API, поиск, хранилище и руководства по эксплуатации |
 | `sdk/python/`, `sdk/javascript/` | Python- и JavaScript-клиенты без внешних зависимостей |
 | `scripts/` | CLI-помощники и мигратор SQLite → PostgreSQL |
 | `clients/` | Минимальный recall-хук и shell-клиент |
@@ -153,6 +166,28 @@ print(result["context"])
 | `tests/` | Тесты SQLite, SDK, API и интеграции с PostgreSQL |
 
 ## Документация
+
+**Архитектура и API**
+
+- [Архитектура](docs/architecture.md) — компоненты и потоки данных.
+- [HTTP API](docs/api.md) — все эндпоинты, параметры и формат ответов.
+- [Поиск](docs/retrieval.md) — каналы, RRF, фильтры бюджета и хук.
+- [Хранилище](docs/storage.md) — схема SQLite, миграции и инварианты.
+- [Граф и LLM-консолидация](docs/graph-llm.md) — граф знаний, конфликты и опциональные LLM-задачи.
+- [Понимание кода](docs/code.md) — индекс кода, навигация и контекст.
+- [Профиль и таймлайн](docs/profile-timeline.md) — слоты профиля и события с датами.
+- [MemFS](docs/memfs.md) — Markdown-документы в базе данных.
+- [Команды](docs/teamwork.md) и [платформа](docs/platform.md) — профили, общие пространства, токены и тенанты.
+
+**Использование и эксплуатация**
+
+- [Как писать в память](docs/writing.md) — что хранить и как не сохранять секреты.
+- [Наполнение и интеграция клиента](docs/ingestion.md) — очередь, коннекторы, хук и MCP.
+- [PostgreSQL + pgvector](docs/postgres.md) — включение PostgreSQL, настройки поиска и тенанты.
+- [Эксплуатация](docs/ops.md) — установка, диагностика, бэкапы и тюнинг.
+- [Обновление](docs/update.md) — безопасное обновление и откат.
+
+**Дополнительно**
 
 - [`sdk/README.md`](sdk/README.md) — справочник Python/JavaScript SDK.
 - [`examples/README.md`](examples/README.md) — примеры работы.

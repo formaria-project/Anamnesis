@@ -94,11 +94,10 @@ def test_small_base_filter_disabled(client, monkeypatch):
 
 
 def test_prefix_off_uses_exact_wordforms(client, monkeypatch):
-    """По умолчанию MATCH — точные словоформы: без `*` и без усечённой основы.
+    """При FTS_PREFIX=False MATCH — точные словоформы: без `*` и усечённой основы.
 
-    Префиксные формы матчат в разы больше строк и переворачивают bm25: на
-    gold-200 правильный факт уезжал с 4-го места на 8–29-е. Флаг
-    `CONTEXTD_FTS_PREFIX=1` возвращает старое поведение.
+    Префиксные формы матчат больше строк и могут менять порядок bm25. Флаг
+    `CONTEXTD_FTS_PREFIX=1` возвращает префиксное поведение.
     """
     monkeypatch.setattr(contextd, "FTS_PREFIX", False)
     expr = contextd._fts_match("скиле manim-video", None)

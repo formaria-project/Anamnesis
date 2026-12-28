@@ -1,0 +1,396 @@
+# Хранилище
+
+Один файл: `/srv/contextd/context.db` в режиме WAL. Бэкап — копия файла (вместе с
+`-wal`, либо через `sqlite3 .backup`). Основной объём обычно создают `facts` и
+`fact_vec`; если не ограничивать срок жизни следовых классов (`reasoning`,
+`code`, `tool`), они могут доминировать в хранилище.
+
+## Схема
+
+```sql
+CREATE TABLE facts(
+  id INTEGER PRIMARY KEY,
+  topic TEXT NOT NULL DEFAULT 'general',
+  kind  TEXT NOT NULL DEFAULT 'fact',
+  text  TEXT NOT NULL,
+  tags  TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'manual',
+  pinned INTEGER NOT NULL DEFAULT 0,
+  priority INTEGER NOT NULL DEFAULT 50,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  hits INTEGER NOT NULL DEFAULT 0,
+  valid_from TEXT NOT NULL DEFAULT '',   -- когда запись стала верной
+  invalid_at TEXT,                        -- когда погашена (NULL = живая)
+  superseded_by INTEGER,                  -- id записи, которая её заменила
+  expires_at TEXT,                        -- когда перестаёт выдаваться (NULL = бессрочно)
+  review_after TEXT,                      -- когда показать на ревью
+  duplicate_count INTEGER NOT NULL DEFAULT 0,  -- сколько раз приезжала повторно
+  revision_count INTEGER NOT NULL DEFAULT 0,   -- какая это версия утверждения
+  ent_at TEXT,                -- когда посчитаны сущности (NULL = ещё нет)
+  source_path TEXT,           -- файл-источник чанка (часть идентичности)
+  source_line INTEGER,        -- строка начала чанка, 1-based
+  episode_id TEXT,            -- сессия или документ целиком
+  source_hash TEXT            -- хеш версии файла-источника
+);
+CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path);
+CREATE INDEX ix_facts_topic ON facts(topic);
+CREATE INDEX ix_facts_priority ON facts(priority DESC);
+
+**`source_path` — часть идентичности.** Один и тот же чанк из двух файлов
+(например, скрипт, скопированный в два каталога) — две записи, а не одна.
+Иначе второй файл получал id первого, `/source` по нему отвечал `not_indexed`,
+а путь оставался один — на первый пришедший. Запись без пути
+(ручной `/remember`, чат) дедуплицируется по тексту, как раньше.
+
+Индекс `ux_facts` пересобирается миграцией на старте, если в нём нет
+`source_path`: `CREATE UNIQUE INDEX IF NOT EXISTS` старый индекс не тронет,
+нужен явный `DROP`.
+
+-- нормализованный ключ «того же самого факта»
+CREATE TABLE fact_keys(
+  fact_id INTEGER PRIMARY KEY,
+  nkey TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX ix_fact_keys ON fact_keys(nkey);
+
+-- сущности факта: коды моделей, адреса, пути, порты, цитаты
+CREATE TABLE fact_entity(
+  fact_id INTEGER NOT NULL,
+  entity  TEXT NOT NULL,          -- нормализованный ключ, см. _enorm
+  etype   TEXT NOT NULL DEFAULT '',
+  weight  REAL NOT NULL DEFAULT 1.0,
+  PRIMARY KEY (fact_id, entity)
+) WITHOUT ROWID;
+CREATE INDEX ix_fact_entity ON fact_entity(entity);
+
+-- лексический поиск; content= значит «индексируй существующую таблицу»
+CREATE VIRTUAL TABLE facts_fts USING fts5(
+  text, topic, tags,
+  content='facts', content_rowid='id',
+  tokenize="unicode61 remove_diacritics 2"
+);
+
+-- векторы: rowid = facts.id, косинус считается в SQLite
+CREATE VIRTUAL TABLE fact_vec USING vec0(
+  fact_id INTEGER PRIMARY KEY, embedding float[1024]
+);
+```
+
+Синхронизация FTS с основной таблицей — триггеры `facts_ai` / `facts_au` / `facts_ad`.
+Ошибка в них означает тихую рассинхронизацию: `count(*)` у `facts` и `facts_fts`
+обязан совпадать, иначе поиск врёт.
+
+## Сущности
+
+`fact_entity` — не «ещё один индекс текста», а третий канал поиска рядом с FTS и
+вектором. Причина простая: FTS5 с `unicode61` делит `PSU-450` по дефису на два
+токена, поэтому запрос `PSU450` его не находит никогда, а `_stems` режет основу до
+четырёх символов и на кодах не спасает. Вектор на «PSU450» против «PSU-450» тоже
+не помогает: эмбеддер считает это разными словами.
+
+Что извлекается (`_entities`, регулярки, без моделей):
+
+| тип | пример | вес |
+|---|---|---|
+| `code` | `PRN1`, `PSU-450`, `bge_m3`, `GPU-100` | 1.0 |
+| `ip` | `192.0.2.10` (ровно 4 октета 0–255) | 1.0 |
+| `path` | `C:\Users\alice\work`, `/srv/contextd/context.db` | 1.0 |
+| `hex` | `0x1f3a`, `67383ea31c21a16d` | 1.0 |
+| `quoted` | «это дорого обходится» (2+ слова в кавычках) | 1.0 |
+| `port` | только по слову «порт/port» или из `ip:port` | 0.5 |
+| `name` | `Windows`, `Linux` | 0.0 — только пишется |
+
+Голые числа и единицы (`0.72`, `24 В`, `9212`) **не** извлекаются никогда: в
+памяти десятки тысяч «60» и «24», а идентификаторов из них — единицы. Это главный
+фильтр шума, и он важнее полноты.
+
+Нормализация ключа: NFKC (полноширинные `ＰＲＮ１` = `PRN1`) → `casefold` →
+схлопывание пробелов. Для `code` дополнительно снимаются `-`, `_`, `.`:
+`PSU-450`, `PSU450` и `pf_450` — один и тот же ключ. Для путей такое склеивание
+запрещено: `/remember_bulk` и `/remember-bulk` — разные адреса.
+
+`facts.ent_at` — отметка «сущности посчитаны», а не `NOT EXISTS` по таблице: у
+факта может быть ноль сущностей, и тогда проверка на существование оставляла бы
+его в очереди бэкфилла навсегда, заново сканируя всю базу каждый запуск.
+Бэкфилл — `POST /entity_backfill`, батчами, идемпотентно.
+
+Сущность, встречающаяся чаще 1 % базы (`ENT_MAX_DF`, по умолчанию 92), в канал
+не идёт: «sqlite» или «contextd» есть везде и ничего не различает. Порог — жёсткое
+число в SQL, а не вычисляемый вживую max-df: один запрос дешевле подзапроса.
+
+## Граф, конфликты и LLM-аудит
+
+Следующие таблицы добавлены аддитивно (одинаково в SQLite и PostgreSQL; в
+PostgreSQL — в `pg_store.py`, в SQLite — в `SCHEMA`):
+
+| Таблица | Назначение | Ключевые поля/инварианты |
+|---|---|---|
+| `graph_node` | Типизированные узлы фактов и сущностей | `key UNIQUE` (`fact:<id>` / `entity:<нормализованное имя>`), `kind`, `fact_id` (UNIQUE partial для узлов фактов) |
+| `graph_edge` | Направленные рёбра с провенансом | `UNIQUE(src_id,dst_id,kind,fact_id)`, `confidence`, `evidence`, `invalid_at` |
+| `fact_conflict` | Карточка конфликта пары фактов | `pair_key UNIQUE`, `fact_a`, `fact_b`, `status`, `source`, `confidence`, `resolution`, `resolved_at` |
+| `llm_job` | Очередь и аудит LLM-заданий | `kind`, `fact_id`, `state`, `tries`, `next_try_at`, `err`, `result` (JSON) |
+
+Инварианты графа:
+
+- у каждого живого/исторического факта, проиндексированного графом, есть узел
+  `fact:<id>`; `pending_facts` в `GET /graph/stats` — сколько ещё не
+  проиндексировано;
+- `mentions` — производные от `fact_entity`; `fact_link` между фактами
+  зеркалится в `graph_edge` с `fact_id=0`; ручные/LLM-рёбра между фактами идут
+  через тот же `_link_upsert`;
+- `/forget`, `/source/forget`, `/dedupe` и `_purge_facts` удаляют узлы/рёбра
+  исчезнувших фактов и связанные карточки конфликтов;
+- `_graph_backfill()` идемпотентно достраивает узлы/mentions и после обхода
+  зеркалит активные `fact_link`; его можно безопасно запускать повторно.
+
+`fact_conflict` не заменяет `fact_link`: связь `contradicts` — исторический
+факт обнаружения, карточка — объект со статусом/решением. Старые
+`contradicts`-связи получают карточки при старте через `_conflicts_backfill()`;
+повторный детектор не переоткрывает `resolved`/`dismissed`.
+
+`llm_job.result` хранит только валидированное решение (операция, причина,
+id кандидатов, применённые связи), а не сырой ответ провайдера; ключ API и
+URL с query в таблицу не попадают. `meta` также хранит `llm_dream_topic_cursor`
+и offset-ы ротации Dream. Подробности — [graph-llm.md](graph-llm.md).
+
+## Почему так
+
+- **`priority` в `facts`, не отдельной таблицей.** Приоритет нужен на каждом
+  ранжировании; джойн ради одного числа — лишний.
+- **`fact_keys` вместо индекса по выражению.** Ключ считается в Python (регулярки
+  на `[ran tool: …]` в SQLite не сделать), поэтому лежит рядом и индексируется
+  обычным индексом. Заодно даёт быстрый ответ «этот факт уже есть».
+- **`vec0` отдельной виртуальной таблицей.** Векторы не мешают `VACUUM` и не
+  раздувают основную таблицу; потерялись — `/reindex` досчитает.
+- **`savepoints` нет, коммит на каждую запись.** Запись в основном ручная и
+  нечастая; для пачек есть отдельные bulk-эндпоинты.
+
+## Срок жизни и ревью
+
+Три колонки отвечают на разные вопросы, и путать их нельзя:
+
+| Колонка | Вопрос | Что происходит |
+|---|---|---|
+| `invalid_at` | «это перестало быть правдой» | запись погашена новой версией, видна через `include_superseded` |
+| `expires_at` | «это устарело само по себе» | не выдаётся, но лежит в базе; `include_expired` покажет |
+| `review_after` | «это пора перепроверить» | выдаётся как обычно, но с `stale: true` |
+
+TTL ставится по `kind` (переопределяется `ttl_days` или явным `expires_at` в
+`/remember`). Значения — переменные окружения, не константы в коде:
+
+| kind | TTL | ревью |
+|---|---|---|
+| `config`, `preference` | 90 дней | 30 дней |
+| `discovery`, `pattern`, `decision` | 180 дней | 60 дней |
+| `architecture`, `bugfix`, `policy` | 365 дней | 180 дней |
+| `reasoning`, `tool`, `code` | 7 дней | — |
+| `fact`, `constraint` | бессрочно | — |
+
+`fact` и `constraint` намеренно без TTL: «сопло 0.6» и «в PG не писать пароли»
+не протухают оттого, что прошёл год. Протухание — про состояния мира
+(конфиг, версии, решения), а не про знание.
+
+`reasoning`, `tool` и `code` — следовые классы: «прогнал тест, упало», «вызвал
+тул», фрагмент кода из хода. Это не знание, а шум; из обычной выдачи они уже
+исключены. Неделя — срок, за который по свежим следам ещё разбирают, что было;
+дальше они только занимают место.
+
+Старые записи при миграции TTL **не получают**: `expires_at` остаётся NULL.
+Массовая простановка дат задним числом погасила бы разом часть памяти, которую
+никто не просил трогать. Для следовых классов это делается явно —
+`POST /expire`, по умолчанию `dry_run`. Записи при этом не удаляются: у них
+появляется срок, и дальше их не видно в выдаче, но `include_expired`,
+`/source` и `sqlite3` их вернут. `pinned` переживает срок.
+
+## Миграции
+
+`init_db()` на старте: `executescript(SCHEMA)` и затем `_migrate()`. Правило,
+которое стоит соблюдать, если добавляешь колонку:
+
+1. `SCHEMA` дополняется **только** тем, что безопасно выполнить повторно на старой
+   базе: `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`.
+2. Новая колонка — `ALTER TABLE` внутри `_migrate()`, и **индекс по ней создаётся
+   после** `ALTER TABLE`. Если положить `CREATE INDEX` в `SCHEMA`, он выполнится
+   до миграции и упадёт с `no such column`, а сервис уйдёт в
+   `Start request repeated too quickly`.
+3. После миграции — проверка инвариантов: ключ для каждого факта есть, осиротевших
+   ключей нет, `pinned` не ниже 100.
+
+`_migrate()` идемпотентна и гоняется на каждом старте — это дешевле, чем таблица
+версий схемы.
+
+## Инварианты
+
+```sql
+select (select count(*) from facts) as facts,
+       (select count(*) from facts_fts) as fts,
+       (select count(*) from fact_keys) as keys;
+-- три числа равны
+
+select count(*) from fact_keys where fact_id not in (select id from facts);
+-- 0
+
+select count(*) from fact_hash where fact_id not in (select id from facts);
+-- 0
+
+select count(*) from facts where priority not between 1 and 100;
+-- 0
+```
+
+`fact_hash` — таблица sha-дедупа, и строка в ней живёт ровно столько, сколько её
+факт: `/forget`, `/source/forget`, `/dedupe` и `_purge_facts` удаляют её вместе с
+`fact_keys`, а `_migrate()` сносит сирот на старте. Без этого `INSERT OR IGNORE`
+не мог занять место в `fact_hash` для повторно добавленного текста — sha-дедуп
+для этого текста ломался навсегда, а таблица копила строки-трупы
+(`tests/test_fact_hash.py`).
+
+`meta` — служебные key/value: `embed_model` и `embed_dim` (какой моделью считаны
+векторы; расхождение с env поднимает `embed_mismatch` и блокирует инкрементальный
+`/reindex`, см. `docs/ops.md`), плюс будущие версии схемы.
+
+Про `fact_vec` — отдельный разговор.
+
+## Векторы удалённых фактов
+
+Векторный индекс `vec0` должен удаляться вместе с фактом. Если при обновлении,
+ручном вмешательстве или ошибке остались «сироты» — векторы без строки в
+`facts`, — поиск может тратить часть `limit*2` на мёртвые записи, а файл базы
+растёт. Поэтому удаление фактов, `/dedupe` и стартовая миграция очищают
+`fact_vec` по id факта; согласованность проверяют `/doctor` и поле
+`vec_orphans` в `/health`.
+
+Если счётчик не ноль, сначала сделайте бэкап, затем пересоберите векторы:
+`POST /reindex?force=true` (полный пересчёт, метаданные модели обновятся).
+Вручную удалять строки из `fact_vec` без понимания `rowid` не стоит.
+
+## Размеры и рост
+
+Ориентиры: текст и FTS занимают единицы килобайт на запись, а вектор
+`float32` — примерно `4 × размерность` байт (для 1024 измерений это около
+4 КБ на запись). Векторы — самая тяжёлая часть; при массовом импорте или
+индексации кода считайте место и следите за числом сирот.
+
+## Бэкап и восстановление
+
+```bash
+# горячий бэкап без остановки сервиса
+sqlite3 /srv/contextd/context.db ".backup /srv/contextd/backups/ctx-$(date +%F).db"
+# восстановление
+systemctl stop contextd
+cp /srv/contextd/backups/ctx-YYYY-MM-DD.db /srv/contextd/context.db
+systemctl start contextd
+```
+
+Копирование файла на живой базе без `.backup` тоже обычно работает (WAL), но
+`.backup` не даёт поймать половину транзакции. Перед `/dedupe?apply=true`,
+`/reindex` и любым `UPDATE` пачкой — бэкап обязателен.
+
+## Код: `code_*`
+
+Понимание кода не добавляет колонок в `facts` и не смешивается с памятью.
+Четыре таблицы:
+
+- `code_repo(id, name UNIQUE, description, created_at, updated_at)`;
+- `code_file(id, repo_id, path, language, content, content_hash, size_bytes,
+  line_count, parse_error, parser, indexed_at, UNIQUE(repo_id,path))` — здесь
+  лежит полный текст файла для snippet-выдачи, поэтому бэкап теперь содержит
+  и код;
+- `code_symbol(id, repo_id, file_id, parent_id, name, qualified_name, kind,
+  start_line, end_line, signature, docstring, tokens, is_exported, ...)`;
+- `code_edge(id, repo_id, src_file_id, src_symbol_id, dst_name, dst_symbol_id,
+  kind, line, confidence, UNIQUE(...))` — `imports`, `calls`, `inherits`,
+  `implements`, `references`; `dst_symbol_id=0` означает неразрешённый вызов.
+
+Удаление репозитория (`DELETE /code/repo?name=`) удаляет его файлы, символы и
+рёбра в одной транзакции; `prune=true` удаляет отсутствующие в новом
+пейлоаде файлы. В PostgreSQL те же таблицы создаются в схеме каждого тенанта
+и в `public` для default. Подробности — [code.md](code.md).
+
+## Платформенные таблицы и тенанты
+
+Control-plane (только default):
+
+- `platform_tenant(id, slug UNIQUE, name, status, created_at, updated_at)` —
+  `default` создаётся при инициализации; остальные через API;
+- `platform_token(id, tenant_slug, name, token_hash UNIQUE, token_prefix,
+  role, scopes, created_at, last_used_at, expires_at, revoked_at)` — sha256
+  сырого `ana_`-токена; сам токен не хранится. `scopes` — CSV-подмножество
+  роли, пусто = скоупы роли. `revoked_at` — мягкий отзыв.
+
+В именованном тенанте все таблицы памяти/графа/LLM/кода — свои. SQLite:
+`TENANT_DIR/<slug>.db` (по умолчанию `tenants/` рядом с `CONTEXTD_DB`);
+PostgreSQL: схема `tenant_<slug>` с поисковым `search_path = tenant_<slug>,
+public`. Таблицы `platform_*` в тенантном хранилище — пустые копии для
+единого `SCHEMA`, авторизация их не читает. Тенант нельзя удалить, только
+`disabled`; данные при этом сохраняются.
+
+**Бэкап.** Для PostgreSQL `pg_dump` включает все схемы `tenant_*`; проверьте
+их наличие в дампе. Для SQLite копируйте/делайте `.backup` не только
+`CONTEXTD_DB`, но и все файлы `CONTEXTD_TENANT_DIR/*.db` (целостный набор —
+на остановленном сервисе или согласованно через `sqlite3 .backup` для
+каждого файла). Восстановление — вернуть файлы/схемы на место; реестр
+`platform_tenant` должен соответствовать каталогу. Тенанты создаются пустыми:
+перенос старых данных — отдельная ручная операция.
+
+## MemFS: markdown-документы в БД
+
+MemFS хранит канонический markdown и его историю в четырёх таблицах (создаются
+в SQLite `SCHEMA` и в PostgreSQL `_PG_TABLES`/`_PG_INDEXES` для `public` и
+каждой схемы тенанта):
+
+- `memfs_doc(id, path UNIQUE, kind, title, content, content_hash, rev, status,
+  created_at, updated_at)` — живое состояние документа; `status='live'` или
+  `'deleted'` (tombstone с `content=''`); `rev` — номер последней ревизии;
+  индекс `ix_memfs_doc_status`.
+- `memfs_commit(id, parent_id, created_at, source, message, tree_hash, changes)` —
+  линейная история коммитов (один на мутацию), `changes` — JSON-список
+  `{path, action, rev, content_hash, blocks}`; `parent_id` — предыдущий id.
+- `memfs_revision(id, doc_id, path, rev, content, content_hash, commit_id,
+  created_at, source, note, UNIQUE(doc_id, rev))` — полная копия содержимого
+  каждой ревизии, включая tombstone. Индексы по `path`, `commit_id`.
+- `memfs_block(doc_id, block_id, fact_id, position, retired_at,
+  PRIMARY KEY(doc_id, block_id))` — соответствие блоков markdown живым/
+  погашенным фактам. `fact_id` — обычный id `facts` (0, если факт ещё не
+  назначен); partial unique `ux_memfs_block_fact(fact_id) WHERE fact_id>0`,
+  индексы по `doc_id,position` и `fact_id`.
+
+Производные факты живут в `facts` (`source='memfs'`, `source_path=
+'memfs://<path>#<block_id>'`), поэтому обычные FTS-триггеры, `fact_keys`,
+`fact_entity`, граф и `fact_vec` работают без отдельных таблиц поиска. В
+SQLite `memfs_block` объявлена `WITHOUT ROWID`; в PostgreSQL — с
+`BIGINT GENERATED BY DEFAULT AS IDENTITY` для `id` документов/ревизий/коммитов
+и partial unique index. `memfs_doc` — живая проекция; историю даёт
+`memfs_revision`.
+
+`memfs_commit.tree_hash` — sha256 по отсортированным живым редактируемым
+документам (`path\0 sha256(content)\n`); он не включает генерируемые README/
+index/manifest и read-only проекции, которые пересчитываются при экспорте.
+Экспорт и формат — [memfs.md](memfs.md).
+
+## Профиль и таймлайн
+
+- `profile_slot(topic, sub_topic, kind, value, confidence, source,
+  source_fact_id, version, created_at, updated_at, PRIMARY KEY(topic, sub_topic))`
+  (`WITHOUT ROWID` в SQLite) — текущие значения слотов. Индексы по
+  `updated_at`, `kind`, `source_fact_id`. `confidence` — `REAL`/`DOUBLE
+  PRECISION`; `source_fact_id` ссылается на `facts.id` логически (не FK, чтобы
+  hard-delete факта не ломал профиль); очистка выполняется в `_purge_facts`,
+  `/forget`, `/dedupe` и `_cleanup_profile_timeline`.
+- `timeline_event(id, occurred_at, occurred_end, granularity, title, detail,
+  source, topic, dedupe_key, search_text, version, created_at, updated_at)` —
+  события; `occurred_end` — исключающий конец интервала; `search_text` —
+  casefold(`title + "\n" + detail`). Partial unique
+  `ux_timeline_dedupe(dedupe_key) WHERE dedupe_key<>''`; индексы по
+  `occurred_at`, `occurred_end`, `source`, `topic`.
+- `timeline_fact(event_id, fact_id, PRIMARY KEY(event_id, fact_id))` —
+  связи событий с фактами; индекс `ix_timeline_fact_fact`. При удалении факта
+  ссылки чистятся, событие остаётся.
+
+В PostgreSQL `timeline_event.id` — `BIGINT GENERATED BY DEFAULT AS IDENTITY`;
+остальные типы колонок зеркалят SQLite (`REAL` → `DOUBLE PRECISION`).
+Профиль и таймлайн не входят в FTS/векторы/граф и не имеют TTL. Таблицы
+включены в `TABLES` тестовой фикстуры PostgreSQL, поэтому `TRUNCATE` в тестах
+очищает и их; в рабочей БД они создаются идемпотентно в `init_db`/`_migrate`.
+Контракт — [profile-timeline.md](profile-timeline.md).

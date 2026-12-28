@@ -34,8 +34,10 @@ The same service works as personal memory or as shared memory for a small team.
 - **Teams** — personal profiles and shared team spaces, roles and scopes, with
   an isolated SQLite file or PostgreSQL schema per store.
 - **Two backends** — PostgreSQL 16 with pgvector, or standalone SQLite.
-- **Integrations** — HTTP API, MCP server, Python and JavaScript SDKs,
-  connectors, a CLI and examples.
+- **Ingestion** — synchronous writes, an asynchronous `/ingest` queue, document
+  and code connectors, a prompt-injection hook and session transcription.
+- **Integrations** — HTTP API, MCP server, Python and JavaScript SDKs, a CLI
+  and examples.
 
 ## Quick start
 
@@ -137,11 +139,23 @@ See [`sdk/README.md`](sdk/README.md) for the API reference, connectors, team
 spaces and platform operations. Runnable examples are in
 [`examples/README.md`](examples/README.md).
 
+## Ingestion and client integration
+
+Anamnesis is empty until a client writes to it. `/remember` and `/remember_bulk`
+store facts synchronously; `/ingest` accepts batches and lets a background worker
+compute embeddings; document and code connectors send files over HTTP. An agent
+can pull memory with the `pre_llm_call` hook
+([`clients/contextd_hook.py`](clients/contextd_hook.py)) or use the stdio MCP
+server ([`server/contextd_mcp.py`](server/contextd_mcp.py)). Request shapes,
+SDK examples and the integration contract are in
+[docs/ingestion.md](docs/ingestion.md).
+
 ## Project layout
 
 | Path | Contents |
 |---|---|
 | `server/` | HTTP API, MCP server, PostgreSQL storage, MemFS, graph and LLM helpers |
+| `docs/` | Architecture, API, retrieval, storage and operating guides |
 | `sdk/python/`, `sdk/javascript/` | Dependency-free Python and JavaScript clients |
 | `scripts/` | CLI helpers and the SQLite → PostgreSQL migrator |
 | `clients/` | Minimal recall hook and shell client |
@@ -150,6 +164,28 @@ spaces and platform operations. Runnable examples are in
 | `tests/` | SQLite, SDK, API and PostgreSQL integration tests |
 
 ## Documentation
+
+**Architecture and API**
+
+- [Architecture](docs/architecture.md) — components and data flows.
+- [HTTP API](docs/api.md) — every endpoint, parameter and response shape.
+- [Retrieval](docs/retrieval.md) — channels, RRF, budget filters and the hook.
+- [Storage](docs/storage.md) — SQLite schema, migrations and invariants.
+- [Graph and LLM consolidation](docs/graph-llm.md) — knowledge graph, conflicts and optional LLM jobs.
+- [Code understanding](docs/code.md) — code index, navigation and context.
+- [Profile and timeline](docs/profile-timeline.md) — profile slots and dated events.
+- [MemFS](docs/memfs.md) — Markdown documents stored in the database.
+- [Teams](docs/teamwork.md) and [platform](docs/platform.md) — profiles, shared spaces, tokens and tenants.
+
+**Using and operating**
+
+- [Writing memory](docs/writing.md) — what to store and how to avoid secrets.
+- [Ingestion and client integration](docs/ingestion.md) — the queue, connectors, hook and MCP.
+- [PostgreSQL + pgvector](docs/postgres.md) — enabling PostgreSQL, search settings and tenants.
+- [Operations](docs/ops.md) — install, diagnostics, backups and tuning.
+- [Updating](docs/update.md) — safe upgrade and rollback.
+
+**More**
 
 - [`sdk/README.md`](sdk/README.md) — Python/JavaScript SDK reference.
 - [`examples/README.md`](examples/README.md) — example workflows.

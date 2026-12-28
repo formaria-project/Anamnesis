@@ -58,7 +58,7 @@ jobs:
         python-version: ["3.12", "3.13"]
     services:
       postgres:
-        # Тот же major, что в проде (16.x) и с pgvector; unaccent входит
+        # Тот же major, что в примере (16.x) и с pgvector; unaccent входит
         # в стандартные contrib-модули официального образа PostgreSQL.
         image: pgvector/pgvector:pg16
         env:

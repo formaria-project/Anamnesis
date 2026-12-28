@@ -1,6 +1,6 @@
 """Интеграционные тесты PostgreSQL + pgvector бэкенда contextd.
 
-Запуск (отдельная тестовая база, не прод):
+Запуск (отдельная тестовая база, не рабочая):
   CONTEXTD_BACKEND=postgres \
   CONTEXTD_TEST_PG_DSN='postgresql://contextd:pass@127.0.0.1:5433/contextd_test' \
   pytest -q tests/test_postgres_backend.py

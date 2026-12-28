@@ -188,7 +188,7 @@ class ChatClient:
         self.api_key = (api_key or "").strip()
         self.timeout = max(1.0, float(timeout))
         self.headers = dict(headers or {})
-        # Только для тестов на httpx.MockTransport; боевой путь не задаёт.
+        # Только для тестов на httpx.MockTransport; обычный вызов транспорт не задаёт.
         self.transport = transport
 
     async def chat_json(self, messages: list[dict], max_tokens: int = 1600) -> dict:

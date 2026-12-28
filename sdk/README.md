@@ -78,7 +78,8 @@ const client = new AnamnesisClient({
 Если конструктору передан `team` (Python) / `team` в опциях (JavaScript),
 клиент добавляет `X-Context-Team: <team>` ко всем запросам: data-запросы
 работают с общим store команды, а без `team` — с личным store профиля.
-Командные пространства и роли описаны ниже.
+Подробная модель командных пространств и ограничения —
+[docs/teamwork.md](../docs/teamwork.md).
 Модуль `anamnesis.mjs` не использует Node-API и пригоден для браузера при
 включённом CORS на сервере; `connectors.mjs` работает только в Node.
 
@@ -224,6 +225,9 @@ try {
 дополняет их значениями по умолчанию — это делает сервер.
 
 ### Профиль, таймлайн, MemFS
+
+Полные контракты — [docs/profile-timeline.md](../docs/profile-timeline.md) и
+[docs/memfs.md](../docs/memfs.md).
 
 Основные операции:
 
