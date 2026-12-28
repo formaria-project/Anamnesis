@@ -20,8 +20,11 @@ Anamnesis — NOTICE (черновик)
 
 2. ОСНОВНЫЕ ЗАВИСИМОСТИ
 
-Версии — по проверочному SQLite/test-окружению (см. constraints.txt);
-uvicorn[standard] и psycopg[binary] в нём не были установлены.
+Версии — по проверочному SQLite/test-окружению (см. constraints.txt). В локальном
+CI-эквивалентном прогоне 2026-12-28 полный requirements.txt (включая
+uvicorn[standard] и psycopg[binary]) устанавливался в отдельное временное venv;
+constraints.txt по-прежнему фиксирует только 23 пина SQLite/test-контура и не
+является полным runtime lock.
 
 | Компонент | Назначение | Лицензия по метаданным/документации |
 |---|---|---|
@@ -41,9 +44,9 @@ certifi, typing-extensions, typing-inspection, annotated-types,
 annotated-doc, packaging, pluggy, iniconfig, pygments, colorama,
 opentelemetry-api — их лицензии указаны в метаданных соответствующих
 пакетов (MIT, BSD, Apache-2.0, MPL-2.0, PSF-2.0 и др.). Список транзитивных
-зависимостей uvicorn[standard] и psycopg[binary] здесь неполон: эти пакеты
-не входили в проверочное окружение, поэтому их нужно включить в NOTICE
-после установки полного runtime и фиксации lock.
+зависимостей uvicorn[standard] и psycopg[binary] здесь неполон: в проверочном
+SQLite/test-контуре и constraints.txt они не зафиксированы; для NOTICE нужен
+полный runtime lock.
 
 3. PSYCOPG И LGPL (БУДУЩИЕ БИНАРНЫЕ/КОНТЕЙНЕРНЫЕ СБОРКИ)
 

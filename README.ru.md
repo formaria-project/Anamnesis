@@ -8,43 +8,53 @@
 
 # Anamnesis
 
-[![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](requirements.txt)
-[![CI](https://github.com/formaria-project/Anamnesis/actions/workflows/ci.yml/badge.svg)](https://github.com/formaria-project/Anamnesis/actions/workflows/ci.yml)
-
 Anamnesis — самохостируемый сервис долговременной памяти для LLM-агентов. Он
-хранит факты, решения, ограничения, профили, таймлайн и историю сессий, а затем
-возвращает компактный блок контекста, который помещается в бюджет текущего
-запроса. Сервис работает и как личная память, и как общая база небольшой
-команды.
+хранит факты, решения, ограничения, профили, таймлайн, документы MemFS и
+историю сессий, а затем возвращает компактный блок контекста, который
+помещается в бюджет токенов текущего запроса. Один экземпляр обслуживает
+одного пользователя или небольшую команду; внешняя LLM не обязательна.
 
-## Возможности
+**Лицензия:** AGPL-3.0-or-later с дополнительными условиями §7 ·
+**Python:** 3.12+ · **Версия:** 0.0.1
 
-- **Гибридный поиск и контекст в бюджете.** Полнотекстовый поиск, векторное
-  сходство, сущности и опциональный графовый сигнал объединяются через
-  Reciprocal Rank Fusion. `/recall` ограничивает выдачу по темам, убирает
-  почти-дубли и ранжирует оставшееся под текущий запрос, чтобы контекст
-  поместился в бюджет.
-- **Память, которая не устаревает молча.** У фактов, решений и ограничений есть
-  типы, закрепление, TTL, сроки проверки, происхождение, версии, откат и замена
-  новыми версиями. Типизированный граф знаний добавляет карточки конфликтов;
-  профили и датированный таймлайн хранят людей и события.
-- **MemFS и понимание кода.** Markdown-документы лежат в базе вместе с
-  версиями, диффами, поиском, импортом/экспортом и производными фактами.
-  Индекс кода даёт символы, ссылки, граф вызовов, анализ влияния и контекст
-  кода в бюджете токенов.
-- **Команды и хранилище.** Личные профили и общие пространства команд работают
-  на одной модели памяти с ролями и областями действия; у каждого хранилища свой
-  SQLite-файл или PostgreSQL-схема. PostgreSQL 16 + pgvector — production-бэкенд
-  с отдельным тестовым контуром и job'ом `postgres` CI. Автономный SQLite
-  остаётся режимом по умолчанию и путём отката.
-- **Наполнение и клиенты.** Факты можно писать синхронно, отправлять пачками
-  через очередь `/ingest` или загружать документы и код через коннекторы. HTTP
-  API, stdio MCP-сервер, Python- и JavaScript-SDK, CLI и примеры закрывают
-  интеграцию с агентами и приложениями; хук `pre_llm_call` подтягивает память в
-  промпт.
+## Выберите режим
 
-## Быстрый старт
+| Режим | Кому подходит | Как устроен |
+|---|---|---|
+| **Одиночный / локальный** | один пользователь или один агент | одно хранилище и один legacy-токен `CONTEXTD_TOKEN`; SQLite по умолчанию или PostgreSQL |
+| **Командный** | несколько людей и общие пространства | личные store профилей `u_<profile>` и общие store команд `t_<team>`; заголовок `X-Context-Team` выбирает store команды на один запрос |
+
+| Бэкенд | Роль | Что даёт |
+|---|---|---|
+| **SQLite** | режим по умолчанию и путь отката | один файл (`CONTEXTD_DB`) плюс файлы тенантов в `CONTEXTD_TENANT_DIR`; векторы опционально через `sqlite-vec`; отдельный сервер не нужен |
+| **PostgreSQL 16 + pgvector** | production-бэкенд | полнотекстовый поиск на `tsvector` и векторы HNSW в `pgvector`; отдельная схема на тенант/store; нужны расширения `vector` и `unaccent` |
+
+Один запрос всегда использует ровно один store — личный или выбранный
+командный. Результаты из разных store не объединяются. Модель, роли и коды
+ошибок — в [teamwork.md](docs/teamwork.md) и [platform.md](docs/platform.md);
+сравнение бэкендов — в [postgres.md](docs/postgres.md).
+
+## Почему Anamnesis
+
+- **Один сервис без внешней векторной БД и очереди-демона.** Факты,
+  полнотекстовый поиск, векторы, граф и MemFS лежат в SQLite или PostgreSQL;
+  воркер `/ingest` работает в том же процессе. Qdrant, Redis и брокер сообщений
+  не нужны.
+- **Жёсткий бюджет токенов.** `/recall` объединяет лексический, векторный,
+  сущностный и опциональный графовый каналы через Reciprocal Rank Fusion, затем
+  применяет лимиты по темам, удаляет почти-дубли и соблюдает `budget`; ответ
+  содержит `tokens_est`, `budget` и `dropped`.
+- **Память без инвалидации кеша промпта.** Хук `pre_llm_call` добавляет
+  найденную память в пользовательское сообщение, а не в system prompt.
+- **Работа без LLM.** `CONTEXTD_LLM_URL` и `CONTEXTD_LLM_MODEL` по умолчанию не
+  заданы, внешние запросы к LLM не идут. Эмбеддинги тоже опциональны: без
+  `CONTEXTD_EMBED_URL` работают лексический и сущностный каналы.
+- **Физическая изоляция профилей и команд.** У каждого профиля и команды свой
+  SQLite-файл или PostgreSQL-схема. Скоупы токена и роль участника команды
+  проверяются на каждом запросе; ACL на отдельную запись внутри общего store
+  нет.
+
+## Быстрый старт (SQLite)
 
 Нужен Python 3.12+.
 
@@ -61,7 +71,7 @@ export CONTEXTD_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe
 uvicorn --app-dir server contextd:app --host 127.0.0.1 --port 8090
 ```
 
-В другом терминале:
+В другом терминале с тем же экспортированным `CONTEXTD_TOKEN`:
 
 ```bash
 curl -s http://127.0.0.1:8090/health
@@ -76,58 +86,124 @@ curl -s -G http://127.0.0.1:8090/recall \
 ```
 
 `/recall` возвращает `items`, собранный `context` и метрики `tokens_est`,
-`budget`, `dropped`. Интерактивная документация API доступна по адресу
-`http://127.0.0.1:8090/docs`, пока сервис запущен.
+`budget`, `dropped`. Документация OpenAPI доступна по адресам
+`http://127.0.0.1:8090/docs` и `/openapi.json`. `CONTEXTD_TOKEN` — корневой
+(legacy) токен: на публичном адресе его нужно задать, потому что пустой токен
+отключает проверку и подходит только для локального тестового экземпляра.
 
-### PostgreSQL
+## PostgreSQL 16 + pgvector
+
+PostgreSQL — production-бэкенд. Пример с `pgvector/pgvector:pg16` лежит в
+[`deploy/postgres.compose.yml`](deploy/postgres.compose.yml); порт публикуется
+только на `127.0.0.1:5433`.
 
 ```bash
 export CONTEXTD_BACKEND=postgres
 export CONTEXTD_PG_DSN='postgresql://contextd:CHANGE_ME@127.0.0.1:5433/contextd'
 export CONTEXTD_TOKEN='CHANGE_ME'
+# Запустите ту же команду uvicorn, что и выше.
 ```
 
-Пример PostgreSQL 16 + pgvector — в
-[`deploy/postgres.compose.yml`](deploy/postgres.compose.yml). Чтобы перенести
-существующую базу SQLite, сначала снимите согласованную копию, затем выполните:
+Чтобы перенести существующую базу SQLite, сначала снимите согласованную копию и
+запустите мигратор только в **пустую целевую базу**:
 
 ```bash
 CONTEXTD_PG_DSN="$CONTEXTD_PG_DSN" python scripts/migrate_sqlite_to_pg.py \
   --sqlite data/context.db
 ```
 
-Примеры systemd — в [`deploy/contextd.service`](deploy/contextd.service) и
-[`deploy/contextd.env.example`](deploy/contextd.env.example).
+Никогда не запускайте мигратор и тесты против рабочей базы. Примеры systemd — в
+[`deploy/contextd.service`](deploy/contextd.service) и
+[`deploy/contextd.env.example`](deploy/contextd.env.example); схема, настройки
+поиска и тенанты описаны в [docs/postgres.md](docs/postgres.md).
 
-## Настройка
+## Пример: записал → обновил → recall уложился в бюджет
 
-Основные переменные окружения:
+В репозитории есть синтетический пример про вымышленный проект Meridian:
+11 записей в [`examples/abstract-dataset.json`](examples/abstract-dataset.json),
+набор вопросов и команды воспроизведения — в
+[`examples/neutral-benchmark.md`](examples/neutral-benchmark.md). Одна запись
+`settings` говорит, что TTL кеша заявок равен 5 минутам; следующая запись
+обновляет его до 15 минут. Первый `POST /remember` возвращает `inserted`,
+второй — `superseded`; старое значение погашается, и `/recall` возвращает
+только актуальное.
 
-| Переменная | По умолчанию | Назначение |
-|---|---|---|
-| `CONTEXTD_BACKEND` | `sqlite` | Движок хранения: `sqlite` или `postgres` |
-| `CONTEXTD_DB` | `/srv/contextd/context.db` | Путь к базе SQLite |
-| `CONTEXTD_PG_DSN` | — | Строка подключения PostgreSQL |
-| `CONTEXTD_TOKEN` | — | Токен `X-Context-Token` / `Authorization: Bearer` |
-| `CONTEXTD_TENANT_DIR` | `<каталог CONTEXTD_DB>/tenants` | Каталог SQLite-файлов именованных тенантов |
-| `CONTEXTD_EMBED_URL` | — | OpenAI-совместимый endpoint `/v1/embeddings` |
-| `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | Модель и размерность эмбеддингов |
-| `CONTEXTD_BUDGET` | `800` | Бюджет токенов по умолчанию |
-| `CONTEXTD_GRAPH_W` | `0` | Вес графового сигнала в recall; `0` выключает его |
-| `CONTEXTD_LLM_URL`, `CONTEXTD_LLM_MODEL` | — | OpenAI-совместимый chat-endpoint и модель |
-| `CONTEXTD_LLM_API_KEY` | — | Необязательный ключ провайдера |
-| `CONTEXTD_CODE_MAX_FILE_BYTES` | `262144` | Лимит на один файл при индексации кода |
+На этом наборе, в SQLite и без эмбеддера:
 
-Полный список — в [`server/contextd.py`](server/contextd.py). Храните секреты в
-env-файле вне репозитория и ограничьте права на него. Пустой `CONTEXTD_TOKEN`
-отключает проверку токена; с ним сервис не стартует при не-loopback адресе в
-`--host` и предназначен только для тестов или локального запуска. Для
-удалённого доступа используйте TLS-reverse-proxy или приватную сеть.
+| Что получает агент | Записей | Оценка токенов |
+|---|---:|---:|
+| `GET /context` — вся активная память | 10 | 456 |
+| `GET /recall?q=какой TTL кеша заявок сейчас&budget=120&limit=1` | 1 | 33 |
 
-## SDK
+Это на 9 записей меньше (−90,0 %) и на 423 оценённых токена меньше (−92,8 %);
+устаревшее значение 5 минут отсутствует в обоих ответах. Точечный ответ:
 
-Python- и JavaScript-клиенты не имеют внешних зависимостей и используют только
-HTTP API:
+```text
+- [project-meridian/cache/settings] TTL кеша заявок Meridian составляет 15 минут.  #cache #ttl #load-test
+```
+
+Это иллюстрация экономии контекста и погашения старых версий на синтетических
+данных, а не отраслевой бенчмарк. Токены — приблизительная оценка сервера
+(`ceil(длина текста / 3.2)`); результат зависит от набора, `budget`/`limit` и
+отсутствия эмбеддера. Подробности и оговорки — в
+[examples/neutral-benchmark.md](examples/neutral-benchmark.md).
+
+## Командный режим за минуту
+
+Командный режим — тот же сервер с профилями, командами и платформенными
+токенами. Legacy-токен `CONTEXTD_TOKEN` действует как root для администрирования;
+полная модель, членство и коды ошибок — в [docs/teamwork.md](docs/teamwork.md) и
+[docs/platform.md](docs/platform.md). Токены показываются один раз — сохраните
+значение.
+
+```bash
+export ANAMNESIS_URL=http://127.0.0.1:8090
+ROOT_TOKEN="$CONTEXTD_TOKEN"   # legacy root-токен экземпляра
+
+# 1. Команда acme и её общий store t_acme.
+curl -s -X POST "$ANAMNESIS_URL/platform/teams" \
+  -H "X-Context-Token: $ROOT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"slug":"acme","name":"Acme"}'
+
+# 2. Профиль Alice, её личный store u_alice и членство editor в acme.
+curl -s -X POST "$ANAMNESIS_URL/platform/profiles" \
+  -H "X-Context-Token: $ROOT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"slug":"alice","name":"Alice","team":"acme","role":"editor"}'
+
+# 3. Токен Alice: показывается один раз, сохраните его.
+ALICE_TOKEN=$(curl -s -X POST "$ANAMNESIS_URL/platform/tokens" \
+  -H "X-Context-Token: $ROOT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"profile":"alice","name":"alice-laptop","role":"editor"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+
+# Личное пространство: без заголовка X-Context-Team.
+curl -s "$ANAMNESIS_URL/platform/whoami" -H "X-Context-Token: $ALICE_TOKEN"
+# -> profile "alice", space "personal", store "u_alice", tenant "u_alice"
+
+# Общее пространство команды: X-Context-Team выбирает его на один запрос.
+curl -s "$ANAMNESIS_URL/platform/whoami" \
+  -H "X-Context-Token: $ALICE_TOKEN" -H 'X-Context-Team: acme'
+# -> profile "alice", team "acme", space "team", store "t_acme", role "editor"
+```
+
+Один и тот же токен чередует хранилища: `/remember` без заголовка пишет в
+`u_alice`; с `X-Context-Team: acme` — в `t_acme`. Без заголовка запрос остаётся
+личным. Общий store команды видят все её участники; для другой аудитории
+заведите отдельную команду. Таблицы API, роли и ограничения — в
+[docs/teamwork.md](docs/teamwork.md) и [docs/platform.md](docs/platform.md).
+
+## Точки входа
+
+| Точка входа | Как использовать |
+|---|---|
+| **HTTP API** | `curl` или любой HTTP-клиент; OpenAPI по `/docs` и `/openapi.json`; справочник эндпоинтов — в [docs/api.md](docs/api.md) |
+| **Python / JavaScript SDK** | клиенты без внешних зависимостей в [`sdk/python/`](sdk/python) и [`sdk/javascript/`](sdk/javascript); справочник и API коннекторов — в [sdk/README.md](sdk/README.md) |
+| **Хук `pre_llm_call`** | [`clients/contextd_hook.py`](clients/contextd_hook.py) читает событие хука из stdin, вызывает `POST /recall_hook` и возвращает блок `context` для пользовательского сообщения; см. [docs/ingestion.md](docs/ingestion.md) |
+| **stdio MCP-сервер** | `python server/contextd_mcp.py`; задайте `CONTEXTD_URL`, `CONTEXTD_TOKEN` и при необходимости `CONTEXTD_TEAM`; см. [docs/ingestion.md](docs/ingestion.md) |
+| **CLI-помощники** | [`clients/ctx.sh`](clients/ctx.sh), [`scripts/ctx.py`](scripts/ctx.py) и [`scripts/ctx_memfs.py`](scripts/ctx_memfs.py); читают `~/.anamnesis.env` или переменные окружения |
+| **Пачки и коннекторы** | `POST /ingest` ставит пачки в очередь для воркера в том же процессе; `POST /source/version` публикует версионные чанки; коннекторы документов и кода есть в SDK; см. [docs/ingestion.md](docs/ingestion.md) |
+
+Минимальный клиент на Python:
 
 ```python
 import os
@@ -139,25 +215,37 @@ from anamnesis import AnamnesisClient
 
 client = AnamnesisClient("http://127.0.0.1:8090", token=os.environ["CONTEXTD_TOKEN"])
 client.remember("Очередь заказов использует доставку at-least-once.", topic="project/queue", kind="decision")
-result = client.recall("доставка очереди заказов", budget=500)
-print(result["context"])
+print(client.recall("доставка очереди заказов", budget=500)["context"])
 ```
 
-Справочник API, коннекторы, командные пространства и операции платформы — в
-[`sdk/README.md`](sdk/README.md). Запускаемые примеры — в
-[`examples/README.md`](examples/README.md); небольшой синтетический замер
-нейтрального запроса — в
-[`examples/neutral-benchmark.md`](examples/neutral-benchmark.md).
+Запускаемые примеры — в [`examples/README.md`](examples/README.md).
 
-## Наполнение и интеграция клиента
+## Настройка
 
-`/remember` и `/remember_bulk` сохраняют факты синхронно; `/ingest` принимает
-пачки и отдаёт расчёт эмбеддингов фоновому воркеру; коннекторы документов и
-кода отправляют файлы по HTTP. Агент может забирать память через хук
-`pre_llm_call`
-([`clients/contextd_hook.py`](clients/contextd_hook.py)) или stdio MCP-сервер
-([`server/contextd_mcp.py`](server/contextd_mcp.py)). Формат запросов, примеры на
-SDK и контракт интеграции — в [docs/ingestion.md](docs/ingestion.md).
+Основные переменные окружения:
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `CONTEXTD_BACKEND` | `sqlite` | Движок хранения: `sqlite` или `postgres` |
+| `CONTEXTD_DB` | `/srv/contextd/context.db` | Путь к базе SQLite (в режиме PostgreSQL игнорируется) |
+| `CONTEXTD_PG_DSN` | — | Строка подключения PostgreSQL |
+| `CONTEXTD_TOKEN` | — | Корневой/legacy-токен для `X-Context-Token` или `Authorization: Bearer`; пустой отключает проверку (только локально/в тестах) |
+| `CONTEXTD_TENANT_DIR` | `<каталог CONTEXTD_DB>/tenants` | Каталог SQLite-файлов именованных тенантов и store профилей/команд (`u_*.db`, `t_*.db`); в PostgreSQL store соответствует схема `tenant_<store>` (`tenant_u_alice`, `tenant_t_acme`), эта переменная не используется |
+| `CONTEXTD_EMBED_URL` | — | OpenAI-совместимый endpoint `/v1/embeddings`; без него эмбеддинги не считаются |
+| `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | Модель и размерность эмбеддингов |
+| `CONTEXTD_BUDGET` | `800` | Бюджет токенов по умолчанию |
+| `CONTEXTD_GRAPH_W` | `0` | Вес графового сигнала в recall; `0` выключает его |
+| `CONTEXTD_LLM_URL`, `CONTEXTD_LLM_MODEL` | — | OpenAI-совместимый chat-endpoint и модель; если оба не заданы, LLM выключена |
+| `CONTEXTD_LLM_API_KEY` | — | Необязательный ключ провайдера |
+| `CONTEXTD_CODE_MAX_FILE_BYTES` | `262144` | Лимит на один файл при индексации кода |
+
+Полный список — в [`server/contextd.py`](server/contextd.py). Храните секреты в
+env-файле вне репозитория и ограничьте права на него. Пустой `CONTEXTD_TOKEN`
+отключает проверку токена; с ним сервис не стартует при не-loopback адресе в
+`--host` и предназначен только для тестов или локального запуска. Для
+удалённого доступа используйте TLS-reverse-proxy или приватную сеть.
+LLM-консолидация и dream выключены, пока не заданы обе переменные
+`CONTEXTD_LLM_URL` и `CONTEXTD_LLM_MODEL`.
 
 ## Структура проекта
 
@@ -193,8 +281,7 @@ SDK и контракт интеграции — в [docs/ingestion.md](docs/ing
 [`sdk/README.md`](sdk/README.md), [`examples/README.md`](examples/README.md),
 [`CONTRIBUTING.md`](CONTRIBUTING.md),
 [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), [`SECURITY.md`](SECURITY.md),
-[`CHANGELOG.md`](CHANGELOG.md) и [`RELEASE_NOTES.md`](RELEASE_NOTES.md);
-запущенный сервис отдаёт OpenAPI по `/docs` и `/openapi.json`.
+[`CHANGELOG.md`](CHANGELOG.md) и [`RELEASE_NOTES.md`](RELEASE_NOTES.md).
 
 ## Разработка
 
@@ -204,18 +291,28 @@ pytest -q
 node sdk/javascript/test.mjs
 ```
 
-`pytest -q` гоняет SQLite. Для `tests/test_postgres_backend.py` нужна отдельная
-база, в имени которой есть `test`, и переменные `CONTEXTD_BACKEND=postgres` и
-`CONTEXTD_TEST_PG_DSN`:
+`pytest -q` гоняет SQLite; `tests/test_postgres_backend.py` пропускается без
+`CONTEXTD_BACKEND=postgres` и `CONTEXTD_TEST_PG_DSN`. Workflow
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) определяет два job'а:
+`test` (проверка компиляции, SQLite pytest, тесты JavaScript SDK) и `postgres`
+(пять PostgreSQL-модулей на одноразовой базе `pgvector/pgvector:pg16`).
+Локальному аналогу job'а `postgres` нужна **свежая одноразовая** база, в имени
+которой есть `test`:
 
 ```bash
-CONTEXTD_BACKEND=postgres \
-CONTEXTD_TEST_PG_DSN='postgresql://contextd:***@127.0.0.1:5433/contextd_test' \
-pytest -q tests/test_postgres_backend.py
+export CONTEXTD_BACKEND=postgres
+export CONTEXTD_PG_DSN='postgresql://contextd:***@127.0.0.1:5433/contextd_test'
+export CONTEXTD_TEST_PG_DSN="$CONTEXTD_PG_DSN"
+
+pytest -q tests/test_postgres_backend.py tests/test_profile_timeline.py \
+  tests/test_memfs.py tests/test_platform.py tests/test_teams.py
 ```
 
-Никогда не запускайте мигратор и тесты против рабочей базы.
+Никогда не запускайте мигратор и тесты против рабочей базы; пересоздавайте
+тестовую базу перед каждым PostgreSQL-прогоном.
 
 ## Лицензия
 
-AGPL-3.0-or-later с дополнительными условиями §7 — см. [LICENSE](LICENSE).
+Anamnesis распространяется по лицензии **AGPL-3.0-or-later с дополнительными
+условиями §7**. Полный текст, включая условия §7(b) и §7(c), находится в
+[LICENSE](LICENSE).

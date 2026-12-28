@@ -29,7 +29,8 @@ sha256sum "$DUMP" > "$DUMP.sha256"
 Имя контейнера `contextd-pg`, пользователь `contextd` и база `contextd` —
 пример; возьмите значения из своего `deploy/postgres.compose.yml` и
 `/etc/contextd/contextd.env`. Дамп в формате `-Fc` включает все схемы, включая
-`tenant_*`, `u_*` и `t_*`. `pg_restore --list` должен показать непустой список записей (TOC).
+`tenant_*`, в том числе store-схемы `tenant_u_*` и `tenant_t_*`.
+`pg_restore --list` должен показать непустой список записей (TOC).
 
 Для SQLite-режима используйте согласованный снимок через `Connection.backup`
 или `sqlite3 .backup`, а не копирование живого WAL-файла:

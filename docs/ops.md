@@ -346,8 +346,8 @@ tenant/role/scopes, а `/recall` — не видеть факты default. Не 
 **Бэкап с тенантами.** Для SQLite остановите запись или последовательно
 сделайте `sqlite3 "$db" ".backup '$backup'"` для `CONTEXTD_DB` и каждого
 `$CONTEXTD_TENANT_DIR/*.db` (включая личные `u_*.db` и командные `t_*.db`).
-Для PostgreSQL — `pg_dump` всей базы: схемы `tenant_*`, `u_*` и `t_*` входят в
-дамп; после restore сверьте реестры `public.platform_tenant`,
+Для PostgreSQL — `pg_dump` всей базы: схемы `tenant_*`, включая store-схемы
+`tenant_u_*` и `tenant_t_*`, входят в дамп; после restore сверьте реестры `public.platform_tenant`,
 `public.platform_team`, `public.platform_profile`, `public.platform_member` и
 наличие схем. Тестовые одноразовые схемы не должны оставаться в рабочей БД.
 Проверить список: `\dn` или тот же запрос.
@@ -457,10 +457,13 @@ PG-прогон, если имя БД из `CONTEXTD_PG_DSN`/`CONTEXTD_TEST_PG_D
 `test` (либо равно `contextd`/`postgres`): фикстура делает `TRUNCATE`.
 Одноразовую БД создавайте отдельно, например `contextd_test_<название>`, и
 удаляйте после прогона. Рабочую БД в тестах и миграторе не используйте.
-В CI GitHub Actions добавлен отдельный job `postgres` (Python 3.12/3.13,
-сервис `pgvector/pgvector:pg16`): он гоняет `tests/test_postgres_backend.py`,
-`tests/test_profile_timeline.py` и `tests/test_memfs.py` с
-`CONTEXTD_BACKEND=postgres`; SQLite job остаётся отдельным.
+В CI GitHub Actions есть отдельный job `postgres` (Python 3.12/3.13, сервис
+`pgvector/pgvector:pg16`): с `CONTEXTD_BACKEND=postgres` он гоняет
+`tests/test_postgres_backend.py`, `tests/test_profile_timeline.py`,
+`tests/test_memfs.py`, `tests/test_platform.py` и `tests/test_teams.py`;
+SQLite job остаётся отдельным. PostgreSQL-тесты рассчитаны на чистую
+одноразовую БД: при повторном запуске на той же БД оставшиеся tenant-схемы
+могут дать ложное падение — пересоздавайте БД перед прогоном.
 
 Проверка после обновления: `GET /health` (backend/факты/векторы),
 `GET /doctor`, `GET /profile`, `GET /timeline`, `GET /memfs/tree`,

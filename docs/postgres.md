@@ -74,7 +74,11 @@ Anamnesis умеет работать с двумя хранилищами. Post
   `contextd_search_normalize(raw)`: `lower` → `unaccent` → замена
   не-буквенно-цифровых серий пробелами. Она требует расширения `unaccent`;
   `init_pg` пытается создать его при старте. Если у роли нет права `CREATE`,
-  установите расширение заранее от администратора БД.
+  установите расширение заранее от администратора БД. Класс `[[:alnum:]]`
+  зависит от `LC_CTYPE` базы: для кириллицы и других не-ASCII букв нужна
+  UTF-8-совместимая локаль (например, `en_US.UTF-8`/`C.UTF-8` в Linux или
+  `Russian_Russia.utf8` в Windows); при `C`-локали кириллица выпадает из
+  нормализованного документа и индекса.
 - `fact_vec(fact_id, embedding vector(1024))` с HNSW-индексом
   `vector_l2_ops`. Вставка и поиск используют L2; в recall расстояние
   переводится в score `1 - distance`.
@@ -160,8 +164,9 @@ docker exec -i contextd-pg pg_restore -U contextd -d contextd --clean --if-exist
   < /srv/contextd/backups/pg-YYYY-MM-DD.dump
 ```
 
-Дамп включает все схемы, в том числе `tenant_*`, `u_*` и `t_*`. Для PITR
-используйте архив WAL и `pgBackRest`; для регулярного бэкапа достаточно
+Дамп включает все схемы, в том числе `tenant_*` (включая store-схемы
+`tenant_u_*` и `tenant_t_*`). Для PITR используйте архив WAL и `pgBackRest`;
+для регулярного бэкапа достаточно
 `pg_dump` с копией на другой диск. После восстановления убедитесь, что
 расширение `vector` установлено, а `search_path` тенантов не переопределён
 неожиданно в `ALTER ROLE`/`ALTER DATABASE`.

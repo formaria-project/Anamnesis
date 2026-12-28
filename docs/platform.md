@@ -14,6 +14,7 @@ Anamnesis поддерживает несколько независимых п�
 |---|---|---|
 | `default` | файл `CONTEXTD_DB` | схема `public` |
 | `acme` | `CONTEXTD_TENANT_DIR/acme.db` (по умолчанию `<каталог CONTEXTD_DB>/tenants`) | схема `tenant_acme` |
+| store профиля `u_alice` / команды `t_acme` | `CONTEXTD_TENANT_DIR/u_alice.db` / `t_acme.db` | схемы `tenant_u_alice` / `tenant_t_acme` |
 
 Правила:
 
@@ -212,11 +213,11 @@ Python SDK предоставляет методы `whoami()`, `list_tenants()`,
 - PostgreSQL: для тенантов создаются отдельные схемы, но расширение `vector`
   и общие функции создаются в БД как обычно. Бэкап `pg_dump` включает все
   схемы; при восстановлении проверьте список `tenant_*`.
-- SQLite-бэкап теперь должен включать не только `CONTEXTD_DB`, но и
+- SQLite-бэкап должен включать не только `CONTEXTD_DB`, но и
   `CONTEXTD_TENANT_DIR/*.db` (включая `u_*.db`/`t_*.db`; или использовать
   онлайн-бэкап через API/`VACUUM INTO` для каждого файла). PostgreSQL:
-  `pg_dump` всей базы включает схемы `u_*`/`t_*`. В `docs/ops.md` приведён
-  чек-лист.
+  `pg_dump` всей базы включает схемы `tenant_*`, в том числе store-схемы
+  `tenant_u_*`/`tenant_t_*`. В `docs/ops.md` приведён чек-лист.
 
 Проверка: `pytest tests/test_platform.py tests/test_teams.py` (SQLite и
 физическая изоляция; `test_teams.py` также в PostgreSQL job CI),

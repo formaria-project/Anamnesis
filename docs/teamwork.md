@@ -247,10 +247,10 @@ MCP-сервер и hook-клиент читают `CONTEXTD_TEAM`: если п�
   команде» нет: личные и общие данные не смешиваются.
 - Профиль/команда отключаются через `PATCH ... {"status":"disabled"}`; данные
   сохраняются. Включение возвращает доступ. Удаления через API нет.
-- **Бэкап SQLite** теперь включает не только `CONTEXTD_DB`, но и
-  `CONTEXTD_TENANT_DIR/*.db`, в том числе файлы `u_*.db` и `t_*.db`.
-  **PostgreSQL**: `pg_dump` всей базы включает схемы `u_*`/`t_*` и
-  control-plane таблицы в `public`. После restore сверьте `platform_team`,
+- **Бэкап SQLite** включает не только `CONTEXTD_DB`, но и все файлы
+  `CONTEXTD_TENANT_DIR/*.db`, в том числе `u_*.db` и `t_*.db`.
+  **PostgreSQL**: `pg_dump` всей базы включает схемы store-тенантов
+  `tenant_u_*`/`tenant_t_*` и control-plane таблицы в `public`. После restore сверьте `platform_team`,
   `platform_profile`, `platform_member`, `platform_tenant`, `platform_token`.
 - SQLite подходит для одиночной установки и небольших команд; для нескольких
   активных людей рекомендуется PostgreSQL. В любом режиме один экземпляр
