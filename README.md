@@ -19,27 +19,27 @@ The same service works as personal memory or as shared memory for a small team.
 
 ## Features
 
-- **Hybrid retrieval** — full-text search, vector similarity, entity and
-  optional graph signals are merged with Reciprocal Rank Fusion.
-- **Token-budgeted context** — `/recall` returns clean, ranked context for a
-  prompt, with per-topic caps, near-duplicate removal and priority.
-- **Memory lifecycle** — record kinds, pinning, TTL, review, provenance,
-  version history, rollback and superseding.
-- **Structured memory** — a typed knowledge graph with conflict cards, profile
-  slots and a dated timeline.
-- **MemFS** — canonical Markdown documents stored in the database, with
-  revisions, diff, search, import/export and derived facts.
-- **Code understanding** — symbol indexing, references, call graphs, impact
-  analysis and token-budgeted code context.
-- **Teams** — personal profiles and shared team spaces, roles and scopes, with
-  an isolated SQLite file or PostgreSQL schema per store.
-- **Two backends** — PostgreSQL 16 with pgvector is the production backend,
-  tested separately and in the `postgres` CI job; standalone SQLite remains
-  the default and rollback path.
-- **Ingestion** — synchronous writes, an asynchronous `/ingest` queue, document
-  and code connectors, a prompt-injection hook and session transcription.
-- **Integrations** — HTTP API, MCP server, Python and JavaScript SDKs, a CLI
-  and examples.
+- **Hybrid retrieval with a token budget.** Full-text search, vector similarity,
+  entity lookup and an optional graph signal are merged with Reciprocal Rank
+  Fusion. `/recall` applies per-topic caps, removes near-duplicates and ranks
+  the rest for the current prompt, so the assembled context fits the budget.
+- **Memory that ages well.** Facts, decisions and constraints carry kinds,
+  pinning, TTL, review dates, provenance, version history, rollback and
+  superseding. A typed knowledge graph adds conflict cards; profiles and a dated
+  timeline record people and events.
+- **MemFS and code understanding.** Markdown documents live in the database
+  with revisions, diffs, search, import/export and derived facts. The code index
+  provides symbols, references, call graphs, impact analysis and token-budgeted
+  code context.
+- **Teams and storage.** Personal profiles and shared team spaces share one
+  memory model with roles and scopes; each store gets its own SQLite file or
+  PostgreSQL schema. PostgreSQL 16 + pgvector is the production backend, with a
+  separate test suite and a `postgres` CI job. Standalone SQLite remains the
+  default and rollback path.
+- **Ingestion and clients.** Write facts synchronously, send batches through the
+  `/ingest` queue, or feed documents and code through connectors. The HTTP API,
+  stdio MCP server, Python and JavaScript SDKs, CLI and examples cover agent and
+  application integration; the `pre_llm_call` hook pulls memory into a prompt.
 
 ## Quick start
 
@@ -102,7 +102,7 @@ The main environment variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `CONTEXTD_BACKEND` | `sqlite` | `sqlite` or `postgres` |
+| `CONTEXTD_BACKEND` | `sqlite` | Storage backend: `sqlite` or `postgres` |
 | `CONTEXTD_DB` | `/srv/contextd/context.db` | SQLite database path |
 | `CONTEXTD_PG_DSN` | — | PostgreSQL connection string |
 | `CONTEXTD_TOKEN` | — | `X-Context-Token` / `Authorization: Bearer` token |
@@ -145,10 +145,10 @@ neutral memory query is in
 
 ## Ingestion and client integration
 
-Anamnesis is empty until a client writes to it. `/remember` and `/remember_bulk`
-store facts synchronously; `/ingest` accepts batches and lets a background worker
-compute embeddings; document and code connectors send files over HTTP. An agent
-can pull memory with the `pre_llm_call` hook
+`/remember` and `/remember_bulk` store facts synchronously; `/ingest` accepts
+batches and lets a background worker compute embeddings; document and code
+connectors send files over HTTP. An agent can pull memory with the
+`pre_llm_call` hook
 ([`clients/contextd_hook.py`](clients/contextd_hook.py)) or use the stdio MCP
 server ([`server/contextd_mcp.py`](server/contextd_mcp.py)). Request shapes,
 SDK examples and the integration contract are in
@@ -169,37 +169,25 @@ SDK examples and the integration contract are in
 
 ## Documentation
 
-The 15 guides in `docs/`:
+Start with [architecture](docs/architecture.md) for components and data flows,
+[HTTP API](docs/api.md) for endpoints and response shapes,
+[retrieval](docs/retrieval.md) for channels and RRF, [storage](docs/storage.md)
+for the SQLite schema and migrations, and
+[PostgreSQL + pgvector](docs/postgres.md) for the other backend, search settings
+and tenants.
 
-**Architecture and API**
+The rest of the guides cover [graph and LLM consolidation](docs/graph-llm.md),
+[code understanding](docs/code.md), [profiles and timeline](docs/profile-timeline.md),
+[MemFS](docs/memfs.md), [teams](docs/teamwork.md) and
+[platform](docs/platform.md). For day-to-day work, see
+[writing memory](docs/writing.md), [ingestion and client integration](docs/ingestion.md),
+[operations](docs/ops.md) and [updating](docs/update.md).
 
-- [Architecture](docs/architecture.md) — components and data flows.
-- [HTTP API](docs/api.md) — every endpoint, parameter and response shape.
-- [Retrieval](docs/retrieval.md) — channels, RRF, budget filters and the hook.
-- [Storage](docs/storage.md) — SQLite schema, migrations and invariants.
-- [Graph and LLM consolidation](docs/graph-llm.md) — knowledge graph, conflicts and optional LLM jobs.
-- [Code understanding](docs/code.md) — code index, navigation and context.
-- [Profile and timeline](docs/profile-timeline.md) — profile slots and dated events.
-- [MemFS](docs/memfs.md) — Markdown documents stored in the database.
-- [Teams](docs/teamwork.md) and [platform](docs/platform.md) — profiles, shared spaces, tokens and tenants.
-
-**Using and operating**
-
-- [Writing memory](docs/writing.md) — what to store and how to avoid secrets.
-- [Ingestion and client integration](docs/ingestion.md) — the queue, connectors, hook and MCP.
-- [PostgreSQL + pgvector](docs/postgres.md) — enabling PostgreSQL, search settings and tenants.
-- [Operations](docs/ops.md) — install, diagnostics, backups and tuning.
-- [Updating](docs/update.md) — safe upgrade and rollback.
-
-**More**
-
-- [`sdk/README.md`](sdk/README.md) — Python/JavaScript SDK reference.
-- [`examples/README.md`](examples/README.md) — example workflows and the neutral benchmark.
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — development and review rules.
-- [`SECURITY.md`](SECURITY.md) — vulnerability reporting and security model.
-- [`CHANGELOG.md`](CHANGELOG.md) — release notes.
-- [`RELEASE_NOTES.md`](RELEASE_NOTES.md) — notes for version 0.0.1.
-- `/docs` and `/openapi.json` — the running service's OpenAPI documentation.
+SDK reference, examples and project policies live in
+[`sdk/README.md`](sdk/README.md), [`examples/README.md`](examples/README.md),
+[`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md),
+[`CHANGELOG.md`](CHANGELOG.md) and [`RELEASE_NOTES.md`](RELEASE_NOTES.md); the
+running service exposes OpenAPI at `/docs` and `/openapi.json`.
 
 ## Development
 
@@ -209,14 +197,9 @@ pytest -q
 node sdk/javascript/test.mjs
 ```
 
-The default `pytest -q` run covers SQLite; the PostgreSQL module is skipped
-unless a separate test DSN is supplied. PostgreSQL is the production backend
-and is tested separately on a disposable database and in the `postgres` CI
-job. A skipped PostgreSQL module in that local run is not a statement that
-PostgreSQL is untested.
-
-PostgreSQL integration tests require a separate database whose name contains
-`test`:
+`pytest -q` covers SQLite. `tests/test_postgres_backend.py` needs a separate test
+database whose name contains `test`, plus `CONTEXTD_BACKEND=postgres` and
+`CONTEXTD_TEST_PG_DSN`:
 
 ```bash
 CONTEXTD_BACKEND=postgres \

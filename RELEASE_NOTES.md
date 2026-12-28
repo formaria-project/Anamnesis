@@ -28,10 +28,8 @@
   (Python 3.12.14). PostgreSQL-интеграционный модуль в этом прогоне
   пропущен (`CONTEXTD_BACKEND=postgres` и `CONTEXTD_TEST_PG_DSN` не заданы);
   второй пропуск — symlink-тест, недоступный в Windows-окружении.
-- PostgreSQL 16 + pgvector — production-бэкенд Anamnesis: он используется
-  в эксплуатации и проверяется отдельным PostgreSQL-контуром на одноразовой
-  тестовой БД и job'ом `postgres` CI. Отсутствие PostgreSQL-прогона в
-  локальной SQLite-проверке выше не означает, что бэкенд не проверялся.
+- PostgreSQL 16 + pgvector — production-бэкенд проекта; проверяется отдельным
+  PostgreSQL-контуром на одноразовой тестовой БД и job'ом `postgres` CI.
 - CI нового публичного репозитория ещё не запускался: workflow с job'ами
   `test` и `postgres` входит в релиз, его первый прогон — после push.
 - JavaScript SDK: **47/47** тестов (Node.js 24).
