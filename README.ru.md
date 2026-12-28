@@ -140,7 +140,9 @@ print(result["context"])
 
 Справочник API, коннекторы, командные пространства и операции платформы — в
 [`sdk/README.md`](sdk/README.md). Запускаемые примеры — в
-[`examples/README.md`](examples/README.md).
+[`examples/README.md`](examples/README.md); небольшой синтетический замер
+нейтрального запроса — в
+[`examples/neutral-benchmark.md`](examples/neutral-benchmark.md).
 
 ## Наполнение и интеграция клиента
 
@@ -190,10 +192,11 @@ SDK и контракт интеграции — в [docs/ingestion.md](docs/ing
 **Дополнительно**
 
 - [`sdk/README.md`](sdk/README.md) — справочник Python/JavaScript SDK.
-- [`examples/README.md`](examples/README.md) — примеры работы.
+- [`examples/README.md`](examples/README.md) — примеры работы и нейтральный замер.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — правила разработки и ревью.
 - [`SECURITY.md`](SECURITY.md) — сообщения об уязвимостях и модель безопасности.
 - [`CHANGELOG.md`](CHANGELOG.md) — история изменений.
+- [`RELEASE_NOTES.md`](RELEASE_NOTES.md) — заметки о версии 0.0.1.
 - `/docs` и `/openapi.json` — OpenAPI-документация запущенного сервиса.
 
 ## Разработка

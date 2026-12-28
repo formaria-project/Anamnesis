@@ -1,0 +1,296 @@
+{
+  "generated_at": "2026-12-28T08:33:20+00:00",
+  "dataset": "meridian",
+  "query": "какой TTL кеша заявок сейчас",
+  "health": {
+    "backend": "sqlite",
+    "vectors": false,
+    "sqlite_vec": true,
+    "facts": 11
+  },
+  "write_actions": {
+    "inserted": 10,
+    "superseded": 1
+  },
+  "summary": {
+    "raw_dataset": {
+      "records": 11,
+      "text_chars": 1120,
+      "tokens_est": 350
+    },
+    "context": {
+      "records": 10,
+      "tokens_est": 456
+    },
+    "focused_recall": {
+      "records": 1,
+      "tokens_est": 33,
+      "budget": 120
+    },
+    "records_saved": 9,
+    "tokens_saved": 423,
+    "records_saved_pct": 90.0,
+    "tokens_saved_pct": 92.8,
+    "current_ttl_present": true,
+    "stale_ttl_absent_from_recall": true,
+    "stale_ttl_absent_from_context": true,
+    "expected_topic_found": true
+  },
+  "queries": [
+    {
+      "name": "handoff-queue",
+      "q": "как устроена доставка заказов Meridian и что должен делать обработчик при повторе",
+      "budget": 500,
+      "limit": 5,
+      "tokens_est": 292,
+      "items": [
+        {
+          "id": 2,
+          "topic": "project-meridian/queue",
+          "kind": "decision",
+          "text": "Очередь заказов Meridian гарантирует доставку at-least-once; обработчик обязан быть идемпотентным по номеру заявки."
+        },
+        {
+          "id": 3,
+          "topic": "project-meridian/queue",
+          "kind": "fact",
+          "text": "Очередь заказов Meridian хранит сообщения до подтверждения обработчиком; повторная доставка является штатным поведением."
+        },
+        {
+          "id": 6,
+          "topic": "project-meridian/incidents",
+          "kind": "fact",
+          "text": "Инцидент INC-204: обработчик строил ключ идемпотентности только из тела заказа и повторно списал оплату при повторной доставке."
+        },
+        {
+          "id": 7,
+          "topic": "project-meridian/incidents",
+          "kind": "constraint",
+          "text": "После INC-204 ключ идемпотентности Meridian включает номер заявки и тип операции; наличие ключа проверяется до любых побочных действий."
+        },
+        {
+          "id": 8,
+          "topic": "project-meridian/reporting",
+          "kind": "constraint",
+          "text": "Отчёты Meridian по умолчанию строятся в UTC; локальное время разрешено только как отдельная колонка с явным часовым поясом."
+        }
+      ],
+      "expected_topics": [
+        "project-meridian/queue",
+        "project-meridian/incidents"
+      ],
+      "expected_topic_found": true,
+      "matched": true,
+      "channels": {
+        "fts": 10,
+        "vector": 0,
+        "entity": 0,
+        "rare": 10,
+        "graph": 0
+      },
+      "dropped": {
+        "dup": 0,
+        "topic": 0,
+        "layer": 0,
+        "budget": 0,
+        "cands": 10
+      }
+    },
+    {
+      "name": "current-cache-setting",
+      "q": "какой сейчас TTL кеша заявок Meridian",
+      "budget": 300,
+      "limit": 3,
+      "tokens_est": 140,
+      "items": [
+        {
+          "id": 5,
+          "topic": "project-meridian/cache",
+          "kind": "settings",
+          "text": "TTL кеша заявок Meridian составляет 15 минут."
+        },
+        {
+          "id": 7,
+          "topic": "project-meridian/incidents",
+          "kind": "constraint",
+          "text": "После INC-204 ключ идемпотентности Meridian включает номер заявки и тип операции; наличие ключа проверяется до любых побочных действий."
+        },
+        {
+          "id": 1,
+          "topic": "project-meridian/constraints",
+          "kind": "constraint",
+          "text": "Номера заявок Meridian не переиспользуются после отмены или завершения."
+        }
+      ],
+      "expected_topics": [
+        "project-meridian/cache"
+      ],
+      "expected_topic_found": true,
+      "matched": true,
+      "channels": {
+        "fts": 10,
+        "vector": 0,
+        "entity": 0,
+        "rare": 10,
+        "graph": 0
+      },
+      "dropped": {
+        "dup": 0,
+        "topic": 0,
+        "layer": 0,
+        "budget": 0,
+        "cands": 10
+      }
+    },
+    {
+      "name": "focused-current-ttl",
+      "q": "какой TTL кеша заявок сейчас",
+      "budget": 120,
+      "limit": 1,
+      "tokens_est": 33,
+      "items": [
+        {
+          "id": 5,
+          "topic": "project-meridian/cache",
+          "kind": "settings",
+          "text": "TTL кеша заявок Meridian составляет 15 минут."
+        }
+      ],
+      "expected_topics": [
+        "project-meridian/cache"
+      ],
+      "expected_topic_found": true,
+      "matched": true,
+      "channels": {
+        "fts": 4,
+        "vector": 0,
+        "entity": 0,
+        "rare": 2,
+        "graph": 0
+      },
+      "dropped": {
+        "dup": 0,
+        "topic": 0,
+        "layer": 0,
+        "budget": 0,
+        "cands": 4
+      }
+    },
+    {
+      "name": "incident-lesson",
+      "q": "что произошло в INC-204 и какое правило появилось после этого",
+      "budget": 450,
+      "limit": 5,
+      "tokens_est": 277,
+      "items": [
+        {
+          "id": 7,
+          "topic": "project-meridian/incidents",
+          "kind": "constraint",
+          "text": "После INC-204 ключ идемпотентности Meridian включает номер заявки и тип операции; наличие ключа проверяется до любых побочных действий."
+        },
+        {
+          "id": 1,
+          "topic": "project-meridian/constraints",
+          "kind": "constraint",
+          "text": "Номера заявок Meridian не переиспользуются после отмены или завершения."
+        },
+        {
+          "id": 6,
+          "topic": "project-meridian/incidents",
+          "kind": "fact",
+          "text": "Инцидент INC-204: обработчик строил ключ идемпотентности только из тела заказа и повторно списал оплату при повторной доставке."
+        },
+        {
+          "id": 8,
+          "topic": "project-meridian/reporting",
+          "kind": "constraint",
+          "text": "Отчёты Meridian по умолчанию строятся в UTC; локальное время разрешено только как отдельная колонка с явным часовым поясом."
+        },
+        {
+          "id": 10,
+          "topic": "project-meridian/ops",
+          "kind": "constraint",
+          "text": "Резервная копия Meridian должна восстанавливаться в отдельную базу и проверяться запросом контрольной суммы."
+        }
+      ],
+      "expected_topics": [
+        "project-meridian/incidents"
+      ],
+      "expected_topic_found": true,
+      "matched": true,
+      "channels": {
+        "fts": 8,
+        "vector": 0,
+        "entity": 2,
+        "rare": 2,
+        "graph": 0
+      },
+      "dropped": {
+        "dup": 0,
+        "topic": 0,
+        "layer": 0,
+        "budget": 0,
+        "cands": 8
+      }
+    },
+    {
+      "name": "reporting-rules",
+      "q": "какие правила нужно помнить при построении отчёта Meridian",
+      "budget": 400,
+      "limit": 5,
+      "tokens_est": 252,
+      "items": [
+        {
+          "id": 9,
+          "topic": "project-meridian/reporting",
+          "kind": "fact",
+          "text": "Для воспроизводимости отчёта Meridian фиксируют границу периода, версию схемы и идентификатор снимка данных."
+        },
+        {
+          "id": 5,
+          "topic": "project-meridian/cache",
+          "kind": "settings",
+          "text": "TTL кеша заявок Meridian составляет 15 минут."
+        },
+        {
+          "id": 8,
+          "topic": "project-meridian/reporting",
+          "kind": "constraint",
+          "text": "Отчёты Meridian по умолчанию строятся в UTC; локальное время разрешено только как отдельная колонка с явным часовым поясом."
+        },
+        {
+          "id": 1,
+          "topic": "project-meridian/constraints",
+          "kind": "constraint",
+          "text": "Номера заявок Meridian не переиспользуются после отмены или завершения."
+        },
+        {
+          "id": 7,
+          "topic": "project-meridian/incidents",
+          "kind": "constraint",
+          "text": "После INC-204 ключ идемпотентности Meridian включает номер заявки и тип операции; наличие ключа проверяется до любых побочных действий."
+        }
+      ],
+      "expected_topics": [
+        "project-meridian/reporting"
+      ],
+      "expected_topic_found": true,
+      "matched": true,
+      "channels": {
+        "fts": 10,
+        "vector": 0,
+        "entity": 0,
+        "rare": 10,
+        "graph": 0
+      },
+      "dropped": {
+        "dup": 0,
+        "topic": 0,
+        "layer": 0,
+        "budget": 0,
+        "cands": 10
+      }
+    }
+  ]
+}

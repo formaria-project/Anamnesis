@@ -42,6 +42,9 @@ node sdk/javascript/test.mjs
 - PostgreSQL: только с отдельной тестовой базой и переменной
   `CONTEXTD_TEST_PG_DSN`; см. раздел «Разработка» в README.
 - Демо: `python examples/run_abstract_demo.py`.
+- Нейтральный замер: `python examples/run_neutral_benchmark.py` (сухой прогон);
+  запись — только в одноразовый тестовый экземпляр, см.
+  `examples/neutral-benchmark.md`.
 
 ## Сообщения об ошибках
 

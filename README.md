@@ -137,7 +137,9 @@ print(result["context"])
 
 See [`sdk/README.md`](sdk/README.md) for the API reference, connectors, team
 spaces and platform operations. Runnable examples are in
-[`examples/README.md`](examples/README.md).
+[`examples/README.md`](examples/README.md); a small synthetic comparison of a
+neutral memory query is in
+[`examples/neutral-benchmark.md`](examples/neutral-benchmark.md).
 
 ## Ingestion and client integration
 
@@ -188,10 +190,11 @@ SDK examples and the integration contract are in
 **More**
 
 - [`sdk/README.md`](sdk/README.md) — Python/JavaScript SDK reference.
-- [`examples/README.md`](examples/README.md) — example workflows.
+- [`examples/README.md`](examples/README.md) — example workflows and the neutral benchmark.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development and review rules.
 - [`SECURITY.md`](SECURITY.md) — vulnerability reporting and security model.
 - [`CHANGELOG.md`](CHANGELOG.md) — release notes.
+- [`RELEASE_NOTES.md`](RELEASE_NOTES.md) — notes for version 0.0.1.
 - `/docs` and `/openapi.json` — the running service's OpenAPI documentation.
 
 ## Development
