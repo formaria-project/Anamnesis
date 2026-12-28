@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install deps
+        run: pip install -r requirements.txt
+      - name: Compile check
+        run: >-
+          python -m py_compile
+          server/contextd.py
+          server/contextd_mcp.py
+          server/pg_store.py
+          server/memfs.py
+          server/llm_consolidator.py
+          server/code_understanding.py
+          server/session_ingest.py
+          clients/contextd_hook.py
+          scripts/migrate_sqlite_to_pg.py
+          scripts/ctx.py
+          scripts/ctx_memfs.py
+          examples/run_abstract_demo.py
+          sdk/python/anamnesis.py
+          sdk/python/anamnesis_connectors.py
+      - name: Tests
+        run: python -m pytest tests -q
+      - name: JavaScript SDK tests
+        run: node sdk/javascript/test.mjs
+
+  postgres:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    services:
+      postgres:
+        # Тот же major, что в проде (16.x) и с pgvector; unaccent входит
+        # в стандартные contrib-модули официального образа PostgreSQL.
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: contextd
+          POSTGRES_PASSWORD: contextd_ci
+          POSTGRES_DB: contextd_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U contextd -d contextd_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      CONTEXTD_BACKEND: postgres
+      CONTEXTD_PG_DSN: postgresql://contextd:contextd_ci@127.0.0.1:5432/contextd_test
+      CONTEXTD_TEST_PG_DSN: postgresql://contextd:contextd_ci@127.0.0.1:5432/contextd_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install deps
+        run: pip install -r requirements.txt
+      - name: PostgreSQL + pgvector integration tests
+        run: >-
+          python -m pytest -q
+          tests/test_postgres_backend.py
+          tests/test_profile_timeline.py
+          tests/test_memfs.py
+          tests/test_platform.py
+          tests/test_teams.py

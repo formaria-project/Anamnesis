@@ -1,0 +1,118 @@
+{
+  "name": "meridian",
+  "description": "Вымышленный проект Meridian. Все имена, числа и инциденты синтетические; пример показывает формат записей, а не реальную память.",
+  "namespace": "project-meridian",
+  "records": [
+    {
+      "text": "Номера заявок Meridian не переиспользуются после отмены или завершения.",
+      "topic": "project-meridian/constraints",
+      "kind": "constraint",
+      "tags": "ids lifecycle",
+      "priority": 60
+    },
+    {
+      "text": "Очередь заказов Meridian гарантирует доставку at-least-once; обработчик обязан быть идемпотентным по номеру заявки.",
+      "topic": "project-meridian/queue",
+      "kind": "decision",
+      "tags": "queue reliability",
+      "priority": 70
+    },
+    {
+      "text": "Очередь заказов Meridian хранит сообщения до подтверждения обработчиком; повторная доставка является штатным поведением.",
+      "topic": "project-meridian/queue",
+      "kind": "fact",
+      "tags": "queue delivery",
+      "priority": 55
+    },
+    {
+      "text": "TTL кеша заявок Meridian составляет 5 минут.",
+      "topic": "project-meridian/cache",
+      "kind": "settings",
+      "tags": "cache ttl",
+      "priority": 50
+    },
+    {
+      "text": "TTL кеша заявок Meridian составляет 15 минут.",
+      "topic": "project-meridian/cache",
+      "kind": "settings",
+      "tags": "cache ttl load-test",
+      "priority": 70
+    },
+    {
+      "text": "Инцидент INC-204: обработчик строил ключ идемпотентности только из тела заказа и повторно списал оплату при повторной доставке.",
+      "topic": "project-meridian/incidents",
+      "kind": "fact",
+      "tags": "incident idempotency payment",
+      "priority": 60
+    },
+    {
+      "text": "После INC-204 ключ идемпотентности Meridian включает номер заявки и тип операции; наличие ключа проверяется до любых побочных действий.",
+      "topic": "project-meridian/incidents",
+      "kind": "constraint",
+      "tags": "incident prevention idempotency",
+      "priority": 90
+    },
+    {
+      "text": "Отчёты Meridian по умолчанию строятся в UTC; локальное время разрешено только как отдельная колонка с явным часовым поясом.",
+      "topic": "project-meridian/reporting",
+      "kind": "constraint",
+      "tags": "reporting timezone",
+      "priority": 75
+    },
+    {
+      "text": "Для воспроизводимости отчёта Meridian фиксируют границу периода, версию схемы и идентификатор снимка данных.",
+      "topic": "project-meridian/reporting",
+      "kind": "fact",
+      "tags": "reporting reproducibility",
+      "priority": 60
+    },
+    {
+      "text": "Резервная копия Meridian должна восстанавливаться в отдельную базу и проверяться запросом контрольной суммы.",
+      "topic": "project-meridian/ops",
+      "kind": "constraint",
+      "tags": "backup recovery",
+      "priority": 70
+    },
+    {
+      "text": "Владелец решения по очереди заказов Meridian — команда Core; изменение гарантии доставки требует повторного ревью.",
+      "topic": "project-meridian/ownership",
+      "kind": "decision",
+      "tags": "queue ownership",
+      "priority": 55
+    }
+  ],
+  "queries": [
+    {
+      "name": "handoff-queue",
+      "q": "как устроена доставка заказов Meridian и что должен делать обработчик при повторе",
+      "budget": 500,
+      "limit": 5,
+      "expect_topics": ["project-meridian/queue", "project-meridian/incidents"],
+      "why": "Передача смены: новый агент узнаёт решение про at-least-once и ограничение про идемпотентность."
+    },
+    {
+      "name": "current-cache-setting",
+      "q": "какой сейчас TTL кеша заявок Meridian",
+      "budget": 300,
+      "limit": 3,
+      "expect_topics": ["project-meridian/cache"],
+      "why": "Актуальная настройка после обновления; старое значение не должно восприниматься как текущее."
+    },
+    {
+      "name": "incident-lesson",
+      "q": "что произошло в INC-204 и какое правило появилось после этого",
+      "budget": 450,
+      "limit": 5,
+      "expect_topics": ["project-meridian/incidents"],
+      "why": "Разбор инцидента: факт и preventive constraint связаны общей сущностью INC-204."
+    },
+    {
+      "name": "reporting-rules",
+      "q": "какие правила нужно помнить при построении отчёта Meridian",
+      "budget": 400,
+      "limit": 5,
+      "expect_topics": ["project-meridian/reporting"],
+      "why": "Ограничения и проверенный факт поднимаются вместе, чтобы агент не придумывал формат заново."
+    }
+  ]
+}

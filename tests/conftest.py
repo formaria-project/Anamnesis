@@ -1,0 +1,114 @@
+"""РћР±С‰Р°СЏ РѕР±РІСЏР·РєР° С‚РµСЃС‚РѕРІ: РёР·РѕР»РёСЂРѕРІР°РЅРЅР°СЏ Р‘Р”, РїРѕРґРЅСЏС‚РѕРµ РїСЂРёР»РѕР¶РµРЅРёРµ, С‡РёСЃС‚С‹Р№ СЃС‚Р°СЂС‚.
+
+РњРѕРґСѓР»СЊ С‡РёС‚Р°РµС‚ РѕРєСЂСѓР¶РµРЅРёРµ РЅР° РёРјРїРѕСЂС‚Рµ, РїРѕСЌС‚РѕРјСѓ РїРµСЂРµРјРµРЅРЅС‹Рµ РІС‹СЃС‚Р°РІР»СЏСЋС‚СЃСЏ Р·РґРµСЃСЊ вЂ”
+pytest РёРјРїРѕСЂС‚РёСЂСѓРµС‚ conftest СЂР°РЅСЊС€Рµ С‚РµСЃС‚РѕРІС‹С… РјРѕРґСѓР»РµР№.
+"""
+import os
+import pathlib
+import shutil
+import sys
+import tempfile
+
+_ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_ROOT / "server"))
+
+_TMP = tempfile.mkdtemp(prefix="contextd-test-")
+os.environ["CONTEXTD_DB"] = os.path.join(_TMP, "context.db")
+os.environ["CONTEXTD_TOKEN"] = ""
+os.environ.pop("CONTEXTD_EMBED_URL", None)
+# PostgreSQL integration tests opt in explicitly:
+#   CONTEXTD_BACKEND=postgres CONTEXTD_TEST_PG_DSN=... pytest tests/test_postgres_backend.py
+if os.environ.get("CONTEXTD_BACKEND") == "postgres":
+    os.environ.setdefault("CONTEXTD_PG_DSN", os.environ.get("CONTEXTD_TEST_PG_DSN", ""))
+    from urllib.parse import unquote, urlsplit
+    _pg_name = unquote(urlsplit(os.environ.get("CONTEXTD_PG_DSN", "")).path).lstrip("/")
+    if _pg_name in ("", "contextd", "postgres") or "test" not in _pg_name:
+        raise RuntimeError(
+            "refusing destructive PostgreSQL tests: database name must contain "
+            f"'test' (got {_pg_name!r}); use CONTEXTD_TEST_PG_DSN")
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+import contextd  # noqa: E402
+
+
+def _wipe() -> None:
+    con = contextd._conn()
+    try:
+        con.execute("DELETE FROM timeline_fact")
+        con.execute("DELETE FROM timeline_event")
+        con.execute("DELETE FROM profile_slot")
+        con.execute("DELETE FROM memfs_block")
+        con.execute("DELETE FROM memfs_revision")
+        con.execute("DELETE FROM memfs_commit")
+        con.execute("DELETE FROM memfs_doc")
+        con.execute("DELETE FROM facts")
+        con.execute("DELETE FROM fact_keys")
+        con.execute("DELETE FROM fact_entity")
+        con.execute("DELETE FROM fact_hash")
+        con.execute("DELETE FROM ingest_queue")
+        # История версий живёт отдельными таблицами: без чистки тест истории
+        # видит версии предыдущего теста и «путается» в id и статусах.
+        con.execute("DELETE FROM source_version")
+        con.execute("DELETE FROM version_chunk")
+        con.execute("DELETE FROM meta WHERE key LIKE 'rollback:%'")
+        # Связи и журналы этапа 4: без чистки тест видит чужие решения.
+        con.execute("DELETE FROM fact_link")
+        con.execute("DELETE FROM consolidation_log")
+        con.execute("DELETE FROM maintenance_log")
+        # Граф, конфликты и LLM-аудит: иначе id/узлы предыдущего теста
+        # попадают в выборки следующего (особенно в статистику графа).
+        con.execute("DELETE FROM graph_edge")
+        con.execute("DELETE FROM graph_node")
+        con.execute("DELETE FROM fact_conflict")
+        con.execute("DELETE FROM llm_job")
+        con.execute("DELETE FROM code_edge")
+        con.execute("DELETE FROM code_symbol")
+        con.execute("DELETE FROM code_file")
+        con.execute("DELETE FROM code_repo")
+        con.execute("DELETE FROM platform_member")
+        con.execute("DELETE FROM platform_profile")
+        con.execute("DELETE FROM platform_team")
+        con.execute("DELETE FROM platform_token")
+        if contextd.BACKEND == "postgres":
+            tenant_rows = con.execute(
+                "SELECT slug FROM platform_tenant WHERE slug<>'default'").fetchall()
+            for tr in tenant_rows:
+                schema = contextd._tenant_schema(tr["slug"])
+                con.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        con.execute("DELETE FROM platform_tenant WHERE slug<>'default'")
+        if not con.execute(
+            "SELECT 1 FROM platform_tenant WHERE slug='default'").fetchone():
+            contextd._seed_platform(con)
+        con.execute("DELETE FROM meta WHERE key LIKE 'llm_dream%'")
+        con.execute("DELETE FROM meta WHERE key LIKE 'memfs:%'")
+        try:
+            con.execute("DELETE FROM fact_vec")
+        except Exception:
+            pass
+        if contextd.BACKEND == "postgres":
+            try:
+                con.execute("DELETE FROM fact_search")
+            except Exception:
+                pass
+        else:
+            con.execute("INSERT INTO facts_fts(facts_fts) VALUES('rebuild')")
+        con.commit()
+    finally:
+        con.close()
+    contextd._TENANT_READY.clear()
+    if contextd.BACKEND == "sqlite":
+        shutil.rmtree(contextd.TENANT_DIR, ignore_errors=True)
+
+
+@pytest.fixture()
+def client():
+    with TestClient(contextd.app) as c:
+        _wipe()
+        yield c
+
+
+@pytest.fixture()
+def mod():
+    return contextd
