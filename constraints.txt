@@ -1,15 +1,19 @@
-# Anamnesis — ограничения версий Python для проверенного SQLite/test-контура.
+# Anamnesis — ограничения версий Python для проверенного локального
+# SQLite/test-контура.
 #
 # Снимок: 2026-12-28, Python 3.12.14. Зафиксированы версии пакетов, на которых
 # локально получено «559 passed, 2 skipped».
 # Пример использования: pip install -r requirements.txt -c constraints.txt
 #
 # Это НЕ полный lock всего runtime:
-# - uvicorn[standard] и psycopg[binary] отсутствуют в проверочном окружении
-#   (uvicorn — ModuleNotFoundError; PostgreSQL-тесты пропущены без DSN),
-#   поэтому их версии здесь намеренно не угадываются;
-# - для CI, PostgreSQL и будущих контейнерных сборок нужен отдельный полный
-#   lock, снятый в чистом окружении с установленными requirements.txt.
+# - uvicorn[standard] и psycopg[binary] не были установлены в локальном
+#   проверочном окружении (uvicorn — ModuleNotFoundError; PostgreSQL-модуль
+#   пропущен: не заданы CONTEXTD_BACKEND=postgres и CONTEXTD_TEST_PG_DSN),
+#   поэтому их версии здесь намеренно не угадываются; это ограничение
+#   окружения, а не оценка PostgreSQL;
+# - PostgreSQL 16 + pgvector — production-бэкенд проекта; для CI, PostgreSQL и
+#   будущих контейнерных сборок нужен отдельный полный lock, снятый в чистом
+#   окружении с установленными requirements.txt.
 
 annotated-doc==0.0.7
 annotated-types==0.8.0

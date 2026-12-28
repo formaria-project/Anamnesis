@@ -24,10 +24,16 @@
 
 ## Проверка
 
-- Python: **559 passed, 2 skipped** на SQLite (Python 3.12.14). Пропущен
-  PostgreSQL-интеграционный модуль (`CONTEXTD_BACKEND=postgres` и
-  `CONTEXTD_TEST_PG_DSN` не заданы), а также symlink-тест, недоступный
-  в Windows-окружении.
+- Python: **559 passed, 2 skipped** в локальном SQLite-прогоне
+  (Python 3.12.14). PostgreSQL-интеграционный модуль в этом прогоне
+  пропущен (`CONTEXTD_BACKEND=postgres` и `CONTEXTD_TEST_PG_DSN` не заданы);
+  второй пропуск — symlink-тест, недоступный в Windows-окружении.
+- PostgreSQL 16 + pgvector — production-бэкенд Anamnesis: он используется
+  в эксплуатации и проверяется отдельным PostgreSQL-контуром на одноразовой
+  тестовой БД и job'ом `postgres` CI. Отсутствие PostgreSQL-прогона в
+  локальной SQLite-проверке выше не означает, что бэкенд не проверялся.
+- CI нового публичного репозитория ещё не запускался: workflow с job'ами
+  `test` и `postgres` входит в релиз, его первый прогон — после push.
 - JavaScript SDK: **47/47** тестов (Node.js 24).
 - Компиляция Python-модулей: без ошибок.
 - Относительные ссылки в Markdown проверены (136 ссылок); битых нет.

@@ -140,8 +140,9 @@ journalctl -u contextd | grep recall_hook | tail -5   # n, длина запро
 | GitHub Actions: `.github/workflows/ci.yml` | SQLite- и PostgreSQL-тесты на Python 3.12 и 3.13, JS SDK | обязательная проверка для pull request и `main` |
 
 CI проверяет SQLite- и PostgreSQL-тесты на Python 3.12 и 3.13 и отдельно JS SDK.
-Для локального прогона достаточно `pytest`; PostgreSQL-тесты требуют
-`CONTEXTD_TEST_PG_DSN` и отдельной тестовой базы.
+PostgreSQL — production-бэкенд; обычный локальный `pytest` — это SQLite-прогон.
+PostgreSQL-тесты требуют `CONTEXTD_BACKEND=postgres`, `CONTEXTD_TEST_PG_DSN` и
+отдельной одноразовой тестовой базы.
 
 ## Консолидация, проход и связи
 

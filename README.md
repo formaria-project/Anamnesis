@@ -33,7 +33,9 @@ The same service works as personal memory or as shared memory for a small team.
   analysis and token-budgeted code context.
 - **Teams** — personal profiles and shared team spaces, roles and scopes, with
   an isolated SQLite file or PostgreSQL schema per store.
-- **Two backends** — PostgreSQL 16 with pgvector, or standalone SQLite.
+- **Two backends** — PostgreSQL 16 with pgvector is the production backend,
+  tested separately and in the `postgres` CI job; standalone SQLite remains
+  the default and rollback path.
 - **Ingestion** — synchronous writes, an asynchronous `/ingest` queue, document
   and code connectors, a prompt-injection hook and session transcription.
 - **Integrations** — HTTP API, MCP server, Python and JavaScript SDKs, a CLI
@@ -206,6 +208,12 @@ pip install -r requirements.txt
 pytest -q
 node sdk/javascript/test.mjs
 ```
+
+The default `pytest -q` run covers SQLite; the PostgreSQL module is skipped
+unless a separate test DSN is supplied. PostgreSQL is the production backend
+and is tested separately on a disposable database and in the `postgres` CI
+job. A skipped PostgreSQL module in that local run is not a statement that
+PostgreSQL is untested.
 
 PostgreSQL integration tests require a separate database whose name contains
 `test`:
