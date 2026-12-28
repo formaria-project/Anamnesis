@@ -310,6 +310,31 @@ pytest -q tests/test_postgres_backend.py tests/test_profile_timeline.py \
 Never run the migrator or tests against a production database; recreate the
 test database for every PostgreSQL run.
 
+## Support the project
+
+Anamnesis is developed as an open, self-hosted project. If it is useful to you,
+you can support its development through **DonationAlerts** (for supporters in
+Russia):
+
+[![Donate via DonationAlerts](https://img.shields.io/badge/Donate%20via-DonationAlerts-FF5F5F?style=for-the-badge)](https://www.donationalerts.com/r/wixxct)
+
+The repository also contains [`.github/FUNDING.yml`](.github/FUNDING.yml), which
+enables GitHub's Sponsor button with the same link.
+
+### Crypto donations
+
+You can also support the project with cryptocurrency:
+
+| Network | Assets | Address |
+|---|---|---|
+| Bitcoin mainnet | BTC | `bc1qu56n5uy5zkp7vehn7jhfvx75krq8857352w6dz` |
+| Ethereum mainnet | ETH, ERC-20 | `0x29db02501FbED2FBc424E4145aD7935b98DEEd02` |
+| Tron mainnet | TRX, TRC-20 | `TCygtA2c4v1fVbGaesFPX3LrAtYmyzLPBh` |
+
+Please send only the specified asset on the matching network: transfers in
+another network or an incompatible token standard may be lost. Check the address
+before sending. Thank you for your support.
+
 ## License
 
 Anamnesis is released under **AGPL-3.0-or-later with the additional terms under
