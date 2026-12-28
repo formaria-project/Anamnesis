@@ -1,7 +1,8 @@
 # Участие в разработке Anamnesis
 
 Спасибо за интерес к проекту. Отправляя изменение, вы подтверждаете, что имеете
-право его внести.
+право его внести. Участвуя в проекте, соблюдайте
+[Кодекс поведения](CODE_OF_CONDUCT.md).
 
 ## Окружение
 
@@ -41,8 +42,8 @@ node sdk/javascript/test.mjs
 - Обычный прогон: `pytest -q` — SQLite-тесты на временных базах.
 - SDK: `tests/test_sdk.py`, `tests/test_sdk_connectors.py` и
   `node sdk/javascript/test.mjs`.
-- PostgreSQL: только с отдельной тестовой базой и переменной
-  `CONTEXTD_TEST_PG_DSN`; см. раздел «Разработка» в README.
+- PostgreSQL: только с отдельной тестовой базой, `CONTEXTD_BACKEND=postgres` и
+  переменной `CONTEXTD_TEST_PG_DSN`; см. раздел «Разработка» в README.
 - Демо: `python examples/run_abstract_demo.py`.
 - Нейтральный замер: `python examples/run_neutral_benchmark.py` (сухой прогон);
   запись — только в одноразовый тестовый экземпляр, см.

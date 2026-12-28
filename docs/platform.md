@@ -12,8 +12,8 @@ Anamnesis поддерживает несколько независимых п�
 
 | Тенант | SQLite | PostgreSQL |
 |---|---|---|
-| `default` | файл `CONTEXTD_DB` (как раньше) | схема `public` |
-| `acme` | `CONTEXTD_TENANT_DIR/acme.db` (по умолчанию `tenants/` рядом с БД) | схема `tenant_acme` |
+| `default` | файл `CONTEXTD_DB` | схема `public` |
+| `acme` | `CONTEXTD_TENANT_DIR/acme.db` (по умолчанию `<каталог CONTEXTD_DB>/tenants`) | схема `tenant_acme` |
 
 Правила:
 
@@ -57,8 +57,8 @@ HTTP-запрос получает `Identity.tenant`; `_conn()` открывае
 
 Два способа:
 
-1. **Legacy-токен** `CONTEXTD_TOKEN` (env/файл секрета). Как и раньше, даёт
-   роль `admin`, `is_root=true` и тенанта `default`. Пустой `TOKEN` — это
+1. **Legacy-токен** `CONTEXTD_TOKEN` (env/файл секрета). Даёт роль `admin`,
+   `is_root=true` и тенанта `default`. Пустой `TOKEN` — это
    исторический тестовый/локальный режим: доступ без заголовка (и с
    произвольным не-`ana_` заголовком) считается root-доступом default.
    Внешний bind с пустым токеном запрещён проверкой `_check_exposure`.
@@ -71,8 +71,8 @@ HTTP-запрос получает `Identity.tenant`; `_conn()` открывае
    legacy-режиме с пустым `TOKEN`. Legacy-токен при наличии `ana_`-токена
    продолжает работать как root default.
 
-Токен передаётся в `X-Context-Token` (или `X-Api-Key`/`Authorization: Bearer`,
-как и раньше). Не передавайте его в query string и логи.
+Токен передаётся в `X-Context-Token` или `Authorization: Bearer`. Не передавайте
+его в query string и логи.
 
 ### Профили и команды
 

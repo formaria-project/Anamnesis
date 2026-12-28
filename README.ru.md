@@ -109,7 +109,7 @@ CONTEXTD_PG_DSN="$CONTEXTD_PG_DSN" python scripts/migrate_sqlite_to_pg.py \
 | `CONTEXTD_DB` | `/srv/contextd/context.db` | Путь к базе SQLite |
 | `CONTEXTD_PG_DSN` | — | Строка подключения PostgreSQL |
 | `CONTEXTD_TOKEN` | — | Токен `X-Context-Token` / `Authorization: Bearer` |
-| `CONTEXTD_TENANT_DIR` | рядом с `CONTEXTD_DB` | SQLite-файлы именованных тенантов |
+| `CONTEXTD_TENANT_DIR` | `<каталог CONTEXTD_DB>/tenants` | Каталог SQLite-файлов именованных тенантов |
 | `CONTEXTD_EMBED_URL` | — | OpenAI-совместимый endpoint `/v1/embeddings` |
 | `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | Модель и размерность эмбеддингов |
 | `CONTEXTD_BUDGET` | `800` | Бюджет токенов по умолчанию |
@@ -119,8 +119,10 @@ CONTEXTD_PG_DSN="$CONTEXTD_PG_DSN" python scripts/migrate_sqlite_to_pg.py \
 | `CONTEXTD_CODE_MAX_FILE_BYTES` | `262144` | Лимит на один файл при индексации кода |
 
 Полный список — в [`server/contextd.py`](server/contextd.py). Храните секреты в
-env-файле вне репозитория и ограничьте права на него. Для удалённого доступа
-используйте TLS-reverse-proxy или приватную сеть.
+env-файле вне репозитория и ограничьте права на него. Пустой `CONTEXTD_TOKEN`
+отключает проверку токена; с ним сервис не стартует при не-loopback адресе в
+`--host` и предназначен только для тестов или локального запуска. Для
+удалённого доступа используйте TLS-reverse-proxy или приватную сеть.
 
 ## SDK
 
@@ -189,7 +191,8 @@ SDK и контракт интеграции — в [docs/ingestion.md](docs/ing
 
 Справочник SDK, примеры и правила проекта — в
 [`sdk/README.md`](sdk/README.md), [`examples/README.md`](examples/README.md),
-[`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md),
+[`CONTRIBUTING.md`](CONTRIBUTING.md),
+[`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), [`SECURITY.md`](SECURITY.md),
 [`CHANGELOG.md`](CHANGELOG.md) и [`RELEASE_NOTES.md`](RELEASE_NOTES.md);
 запущенный сервис отдаёт OpenAPI по `/docs` и `/openapi.json`.
 
@@ -215,4 +218,4 @@ pytest -q tests/test_postgres_backend.py
 
 ## Лицензия
 
-AGPL-3.0-or-later — см. [LICENSE](LICENSE).
+AGPL-3.0-or-later с дополнительными условиями §7 — см. [LICENSE](LICENSE).

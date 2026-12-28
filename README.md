@@ -106,7 +106,7 @@ The main environment variables:
 | `CONTEXTD_DB` | `/srv/contextd/context.db` | SQLite database path |
 | `CONTEXTD_PG_DSN` | — | PostgreSQL connection string |
 | `CONTEXTD_TOKEN` | — | `X-Context-Token` / `Authorization: Bearer` token |
-| `CONTEXTD_TENANT_DIR` | next to `CONTEXTD_DB` | SQLite files for named tenants |
+| `CONTEXTD_TENANT_DIR` | `<CONTEXTD_DB directory>/tenants` | Directory for named tenants' SQLite files |
 | `CONTEXTD_EMBED_URL` | — | OpenAI-compatible `/v1/embeddings` endpoint |
 | `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | Embedding model and dimension |
 | `CONTEXTD_BUDGET` | `800` | Default token budget |
@@ -117,6 +117,8 @@ The main environment variables:
 
 The full list is in [`server/contextd.py`](server/contextd.py). Keep secrets in
 an environment file outside the repository and set restrictive permissions.
+An empty `CONTEXTD_TOKEN` disables token checks; the service then refuses to
+start with a non-loopback `--host` and is intended only for tests or local use.
 For remote access, use a TLS-terminating reverse proxy or a private network.
 
 ## SDK
@@ -185,9 +187,10 @@ The rest of the guides cover [graph and LLM consolidation](docs/graph-llm.md),
 
 SDK reference, examples and project policies live in
 [`sdk/README.md`](sdk/README.md), [`examples/README.md`](examples/README.md),
-[`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md),
-[`CHANGELOG.md`](CHANGELOG.md) and [`RELEASE_NOTES.md`](RELEASE_NOTES.md); the
-running service exposes OpenAPI at `/docs` and `/openapi.json`.
+[`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md),
+[`SECURITY.md`](SECURITY.md), [`CHANGELOG.md`](CHANGELOG.md) and
+[`RELEASE_NOTES.md`](RELEASE_NOTES.md); the running service exposes OpenAPI at
+`/docs` and `/openapi.json`.
 
 ## Development
 
@@ -211,4 +214,4 @@ Never run the migrator or tests against a production database.
 
 ## License
 
-AGPL-3.0-or-later — see [LICENSE](LICENSE).
+AGPL-3.0-or-later with the additional terms under §7 — see [LICENSE](LICENSE).
