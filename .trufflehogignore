@@ -1,0 +1,3 @@
+(^|[\\/])tests[\\/]test_code_api\.py$
+(^|[\\/])tests[\\/]test_sdk_connectors\.py$
+(^|[\\/])sdk[\\/]javascript[\\/]test\.mjs$

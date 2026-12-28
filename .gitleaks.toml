@@ -1,0 +1,20 @@
+# Gitleaks v8 configuration for Anamnesis.
+#
+# Only synthetic credential-shaped strings inside three test files are
+# allowlisted. These tests deliberately construct .env/.pem/.npmrc-like
+# content to verify that the connectors and the code API skip secret paths.
+# Do not add application, config, lock, documentation, or production paths
+# to this allowlist; review these entries again if the test files change.
+
+title = "Anamnesis gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic secret-shaped fixtures in connector/code API tests"
+paths = [
+  '''^tests/test_code_api\.py$''',
+  '''^tests/test_sdk_connectors\.py$''',
+  '''^sdk/javascript/test\.mjs$''',
+]

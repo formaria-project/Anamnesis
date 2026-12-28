@@ -1,0 +1,36 @@
+# Anamnesis — ограничения версий Python для проверенного SQLite/test-контура.
+#
+# Снимок: 2026-12-28, Python 3.12.14. Зафиксированы версии пакетов, на которых
+# локально получено «559 passed, 2 skipped».
+# Пример использования: pip install -r requirements.txt -c constraints.txt
+#
+# Это НЕ полный lock всего runtime:
+# - uvicorn[standard] и psycopg[binary] отсутствуют в проверочном окружении
+#   (uvicorn — ModuleNotFoundError; PostgreSQL-тесты пропущены без DSN),
+#   поэтому их версии здесь намеренно не угадываются;
+# - для CI, PostgreSQL и будущих контейнерных сборок нужен отдельный полный
+#   lock, снятый в чистом окружении с установленными requirements.txt.
+
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.11.20
+colorama==0.4.6
+fastapi==0.168.4
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.29.0
+idna==3.22
+iniconfig==2.3.1
+opentelemetry-api==1.46.2
+packaging==26.4
+pluggy==1.7.0
+pydantic==2.14.4
+pydantic-core==2.50.5
+pygments==2.21.1
+pytest==9.2.0
+pytest-asyncio==1.5.0
+sqlite-vec==0.1.9
+starlette==1.11.2
+typing-extensions==4.16.0
+typing-inspection==0.4.5
