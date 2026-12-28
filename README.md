@@ -167,6 +167,8 @@ SDK examples and the integration contract are in
 
 ## Documentation
 
+The 15 guides in `docs/`:
+
 **Architecture and API**
 
 - [Architecture](docs/architecture.md) — components and data flows.

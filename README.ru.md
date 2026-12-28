@@ -102,18 +102,18 @@ CONTEXTD_PG_DSN="$CONTEXTD_PG_DSN" python scripts/migrate_sqlite_to_pg.py \
 
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
-| `CONTEXTD_BACKEND` | `sqlite` | `sqlite` или `postgres` |
-| `CONTEXTD_DB` | `/srv/contextd/context.db` | путь к базе SQLite |
-| `CONTEXTD_PG_DSN` | — | строка подключения PostgreSQL |
-| `CONTEXTD_TOKEN` | — | токен `X-Context-Token` / `Authorization: Bearer` |
+| `CONTEXTD_BACKEND` | `sqlite` | Движок хранения: `sqlite` или `postgres` |
+| `CONTEXTD_DB` | `/srv/contextd/context.db` | Путь к базе SQLite |
+| `CONTEXTD_PG_DSN` | — | Строка подключения PostgreSQL |
+| `CONTEXTD_TOKEN` | — | Токен `X-Context-Token` / `Authorization: Bearer` |
 | `CONTEXTD_TENANT_DIR` | рядом с `CONTEXTD_DB` | SQLite-файлы именованных тенантов |
 | `CONTEXTD_EMBED_URL` | — | OpenAI-совместимый endpoint `/v1/embeddings` |
-| `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | модель и размерность эмбеддингов |
-| `CONTEXTD_BUDGET` | `800` | бюджет токенов по умолчанию |
-| `CONTEXTD_GRAPH_W` | `0` | вес графового сигнала в recall; `0` выключает его |
+| `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | Модель и размерность эмбеддингов |
+| `CONTEXTD_BUDGET` | `800` | Бюджет токенов по умолчанию |
+| `CONTEXTD_GRAPH_W` | `0` | Вес графового сигнала в recall; `0` выключает его |
 | `CONTEXTD_LLM_URL`, `CONTEXTD_LLM_MODEL` | — | OpenAI-совместимый chat-endpoint и модель |
-| `CONTEXTD_LLM_API_KEY` | — | необязательный ключ провайдера |
-| `CONTEXTD_CODE_MAX_FILE_BYTES` | `262144` | лимит на один файл при индексации кода |
+| `CONTEXTD_LLM_API_KEY` | — | Необязательный ключ провайдера |
+| `CONTEXTD_CODE_MAX_FILE_BYTES` | `262144` | Лимит на один файл при индексации кода |
 
 Полный список — в [`server/contextd.py`](server/contextd.py). Храните секреты в
 env-файле вне репозитория и ограничьте права на него. Для удалённого доступа
@@ -168,6 +168,8 @@ SDK и контракт интеграции — в [docs/ingestion.md](docs/ing
 | `tests/` | Тесты SQLite, SDK, API и интеграции с PostgreSQL |
 
 ## Документация
+
+15 руководств в `docs/`:
 
 **Архитектура и API**
 
