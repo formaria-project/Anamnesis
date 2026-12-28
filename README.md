@@ -318,9 +318,6 @@ Russia):
 
 [![Donate via DonationAlerts](https://img.shields.io/badge/Donate%20via-DonationAlerts-FF5F5F?style=for-the-badge)](https://www.donationalerts.com/r/wixxct)
 
-The repository also contains [`.github/FUNDING.yml`](.github/FUNDING.yml), which
-enables GitHub's Sponsor button with the same link.
-
 ### Crypto donations
 
 You can also support the project with cryptocurrency:
