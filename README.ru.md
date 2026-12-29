@@ -202,6 +202,7 @@ curl -s "$ANAMNESIS_URL/platform/whoami" \
 | **stdio MCP-сервер** | `python server/contextd_mcp.py`; задайте `CONTEXTD_URL`, `CONTEXTD_TOKEN` и при необходимости `CONTEXTD_TEAM`; см. [docs/ingestion.md](docs/ingestion.md) |
 | **CLI-помощники** | [`clients/ctx.sh`](clients/ctx.sh), [`scripts/ctx.py`](scripts/ctx.py) и [`scripts/ctx_memfs.py`](scripts/ctx_memfs.py); читают `~/.anamnesis.env` или переменные окружения |
 | **Пачки и коннекторы** | `POST /ingest` ставит пачки в очередь для воркера в том же процессе; `POST /source/version` публикует версионные чанки; коннекторы документов и кода есть в SDK; см. [docs/ingestion.md](docs/ingestion.md) |
+| **DSH-плагин автозаписи** | [`clients/dsh/ctxagent-auto-ingest/`](clients/dsh/ctxagent-auto-ingest/README.md): Host-плагин DeepSeek Harness ждёт завершённый `turn/end` и отправляет новые реплики сессии в `POST /ingest`; общий контракт для других клиентов — в [docs/api.md](docs/api.md#клиентский-плагин-запись-после-завершения-ответа) |
 
 Минимальный клиент на Python:
 
@@ -255,7 +256,7 @@ LLM-консолидация и dream выключены, пока не зада
 | `docs/` | Архитектура, API, поиск, хранилище и руководства по эксплуатации |
 | `sdk/python/`, `sdk/javascript/` | Python- и JavaScript-клиенты без внешних зависимостей |
 | `scripts/` | CLI-помощники и мигратор SQLite → PostgreSQL |
-| `clients/` | Минимальный recall-хук и shell-клиент |
+| `clients/` | Минимальный recall-хук, shell-клиент и DSH-плагин автозаписи |
 | `deploy/` | Примеры systemd, env-файла и PostgreSQL compose |
 | `examples/` | Синтетические примеры работы с памятью |
 | `tests/` | Тесты SQLite, SDK, API и интеграции с PostgreSQL |

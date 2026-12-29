@@ -202,6 +202,7 @@ to separate audiences, create another team. API tables, roles and limits are in
 | **stdio MCP server** | `python server/contextd_mcp.py`; set `CONTEXTD_URL`, `CONTEXTD_TOKEN` and optionally `CONTEXTD_TEAM`; see [docs/ingestion.md](docs/ingestion.md) |
 | **CLI helpers** | [`clients/ctx.sh`](clients/ctx.sh), [`scripts/ctx.py`](scripts/ctx.py) and [`scripts/ctx_memfs.py`](scripts/ctx_memfs.py); read `~/.anamnesis.env` or environment variables |
 | **Batch and connectors** | `POST /ingest` queues batches for the in-process worker; `POST /source/version` publishes versioned chunks; document and code connectors live in the SDKs; see [docs/ingestion.md](docs/ingestion.md) |
+| **DSH auto-ingest plugin** | [`clients/dsh/ctxagent-auto-ingest/`](clients/dsh/ctxagent-auto-ingest/README.md): a DSH Host plugin that waits for a completed `turn/end` and sends the new session messages to `POST /ingest`; the generic client-plugin contract is in [docs/api.md](docs/api.md#клиентский-плагин-запись-после-завершения-ответа) |
 
 A minimal Python client:
 
@@ -255,7 +256,7 @@ LLM consolidation and dream are disabled until both `CONTEXTD_LLM_URL` and
 | `docs/` | Architecture, API, retrieval, storage and operating guides |
 | `sdk/python/`, `sdk/javascript/` | Dependency-free Python and JavaScript clients |
 | `scripts/` | CLI helpers and the SQLite → PostgreSQL migrator |
-| `clients/` | Minimal recall hook and shell client |
+| `clients/` | Minimal recall hook, shell client and DSH auto-ingest plugin |
 | `deploy/` | systemd, environment and PostgreSQL compose examples |
 | `examples/` | Synthetic memory examples |
 | `tests/` | SQLite, SDK, API and PostgreSQL integration tests |

@@ -9,6 +9,8 @@ __pycache__/
 .env.*
 !.env.example
 *.log
+dsh_sessions.state.json
+dsh_sessions.state.json.tmp
 node_modules/
 .DS_Store
 Thumbs.db

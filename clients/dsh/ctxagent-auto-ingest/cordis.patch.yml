@@ -1,0 +1,9 @@
+# DSH → Anamnesis: запись завершённых ответов агента в память.
+# Срабатывает на durable-событии turn/end (reason.kind = completed), не по
+# таймеру. runCmd по умолчанию — соседний ingest/run.cmd (Windows) или run.sh.
+- insert:
+    - id: ctxagent-auto-ingest
+      name: '@anamnesis/ctxagent-auto-ingest'
+      config:
+        enabled: true
+        # runCmd: C:\path\to\custom-ingest\run.cmd

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Anamnesis auto-ingest (DSH)",
+    "description": "After the assistant completes a turn, incrementally sends the new DSH session messages to Anamnesis memory. No timer or polling.",
+    "detail": "docs/DETAIL.md"
+  }
+}

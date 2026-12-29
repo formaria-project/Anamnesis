@@ -49,6 +49,8 @@ jobs:
         run: python -m pytest tests -q
       - name: JavaScript SDK tests
         run: node sdk/javascript/test.mjs
+      - name: DSH auto-ingest plugin tests
+        run: node --test clients/dsh/ctxagent-auto-ingest/test/auto-ingest.test.mjs
 
   postgres:
     runs-on: ubuntu-latest
