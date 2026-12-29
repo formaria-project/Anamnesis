@@ -25,6 +25,57 @@ def test_health_reports_embedder(client):
     assert h["embed_dim"] == contextd.EMBED_DIM, h
 
 
+def test_doctor_reports_process_wide_embedder(client):
+    r = client.get("/doctor")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    check = next(c for c in body["checks"] if c["name"] == "embed_scope")
+    assert check["critical"] is False, check
+    assert check["ok"] is True, check
+    assert f"{contextd.EMBED_MODEL}/{contextd.EMBED_DIM}" in check["detail"], check
+    assert "процесс" in check["detail"] and "store" in check["detail"], check
+
+
+def test_second_store_keeps_own_meta_but_shares_process_embedder(client):
+    r = client.post("/platform/profiles", json={"slug": "embedcheck", "name": "Embed check"})
+    assert r.status_code == 200, r.text
+    store = r.json()["tenant"]
+    assert store == "u_embedcheck", r.json()
+
+    rows = {}
+    for slug in ("default", store):
+        con = contextd._conn_for_tenant(slug)
+        try:
+            rows[slug] = {k: contextd._meta_get(con, k)
+                          for k in ("embed_model", "embed_dim")}
+        finally:
+            con.close()
+    assert rows["default"] == rows[store], rows
+    assert rows[store] == {"embed_model": contextd.EMBED_MODEL,
+                           "embed_dim": str(contextd.EMBED_DIM)}, rows
+
+
+def test_doctor_shows_store_embedder_without_affecting_healthy(client):
+    r = client.post("/platform/profiles", json={"slug": "embedold", "name": "Embed old"})
+    assert r.status_code == 200, r.text
+    con = contextd._conn_for_tenant("u_embedold")
+    try:
+        con.execute("UPDATE meta SET value='old-model' WHERE key='embed_model'")
+        con.commit()
+    finally:
+        con.close()
+    tok = client.post("/platform/tokens", json={
+        "profile": "embedold", "role": "admin", "name": "embedold-admin"})
+    assert tok.status_code == 200, tok.text
+    body = client.get("/doctor", headers={
+        "X-Context-Token": tok.json()["token"]}).json()
+    check = next(c for c in body["checks"] if c["name"] == "embed_scope")
+    assert check["ok"] is False and check["critical"] is False, check
+    assert "old-model" in check["detail"], check
+    assert body["healthy"] is True, [
+        c for c in body["checks"] if c["critical"] and not c["ok"]]
+
+
 def test_startup_records_embedder_once(client):
     con = contextd._conn()
     try:

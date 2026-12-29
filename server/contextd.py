@@ -8429,6 +8429,21 @@ def doctor():
             add("embeddings", not EMBED_MISMATCH and not _vec_error,
                 f"модель {EMBED_MODEL}/{EMBED_DIM}, mismatch={EMBED_MISMATCH}",
                 "POST /reindex?force=true пересчитает векторы новой моделью")
+        # EMBED_* — настройка процесса, а не store: другой модели в соседнем
+        # store быть не может. Модель при этом записана в meta каждого store;
+        # показываем запись текущего store, чтобы расхождение было видно и там,
+        # где глобальный mismatch (он считается по default) ничего не заметил.
+        store_model = _meta_get(con, "embed_model")
+        store_dim = _meta_get(con, "embed_dim")
+        same_model = ((not store_model or store_model == EMBED_MODEL)
+                      and (not store_dim or store_dim == str(EMBED_DIM)))
+        add("embed_scope", same_model,
+            f"env {EMBED_MODEL}/{EMBED_DIM} — одна на процесс и все store; "
+            f"в этом store записано {store_model or '—'}/{store_dim or '—'}",
+            "другая модель для отдельного store не поддерживается: нужен второй "
+            "экземпляр Anamnesis со своими env и БД; после смены модели в этом "
+            "store — POST /reindex?force=true",
+            False)
 
         by_path: dict[str, set] = {}
         for row in con.execute(
