@@ -10,8 +10,9 @@ There are no schema migrations or new dependencies.
 ## What's new
 
 - **Topic-scoped memory.** Duplicate and near-duplicate detection now works
-  only inside the same store, topic and kind. The same wording in another topic
-  is a separate fact.
+  only inside the same store, topic and kind. The same wording in another
+  topic or with another kind is a separate fact; the manual `/dedupe` cleanup
+  follows the same rule.
 - **Correct historical TTL.** `GET /recall?as_of=T` evaluates `expires_at` at
   the snapshot date `T`, not against today. A decision that was valid on `T`
   remains visible in that snapshot after it has expired in ordinary queries.
@@ -27,18 +28,20 @@ There are no schema migrations or new dependencies.
   is longer. Clients that reuse the returned id for later operations should
   take the id from the response. When the incoming wording is a shorter or
   equal subset, it confirms the existing record and returns its id unchanged.
-- Remembering the same or a near-duplicate text under a different topic no
-  longer returns the record from another topic; it inserts a new fact.
+- Remembering the same or a near-duplicate text under a different topic or
+  kind no longer returns the record from another topic or kind; it inserts a
+  new fact.
 
 ### Fixed
 
 - TTL no longer removes a record from an `as_of` snapshot on a date when the
   record was still valid. `include_expired=true` bypasses only the TTL check.
-- Background dedupe no longer merges records with different wording.
+- Background dedupe no longer merges records with different wording, and
+  reports only merges it actually performs.
 
 ## Verification
 
-- Python SQLite: **571 tests collected, 569 passed, 2 skipped** on Windows
+- Python SQLite: **576 tests collected, 574 passed, 2 skipped** on Windows
   with Python 3.12.14. The skips are the PostgreSQL module (not enabled in the
   SQLite run) and a symlink test unavailable on Windows.
 - PostgreSQL 16 + pgvector: **33 passed** on a separate temporary test

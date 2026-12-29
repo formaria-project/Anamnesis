@@ -8,12 +8,15 @@
 
 ### Changed
 - Deduplication and near-duplicate matching are scoped to the same store,
-  `topic` and `kind`. The same or a similar text in another topic is inserted
-  as a separate fact.
+  `topic` and `kind`. The same or a similar text in another topic or with
+  another kind is inserted as a separate fact.
+- `POST /dedupe` groups by normalized key within the same topic and kind;
+  records from different topics or kinds are never merged.
 - A longer near-duplicate wording within the same topic is stored as a new
   record; the previous text remains in history (`invalid_at`,
   `superseded_by`). `merged` returns the new record id.
-- Background dedupe does not merge records with different wording.
+- Background dedupe does not merge records with different wording and counts
+  only merges it actually performs.
 
 ### Fixed
 - TTL no longer hides a record from an `as_of` snapshot on a date when it

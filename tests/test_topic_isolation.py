@@ -146,3 +146,102 @@ def test_merged_old_version_is_available_via_history(client, mod):
     assert old["text"] == short
     assert old["invalid_at"]
     assert old["superseded_by"] == b["id"]
+
+
+def test_exact_same_text_different_kind_same_topic_is_new_fact(client, mod):
+    text = "Правило лимита: одновременно выполняется не больше восьми задач"
+    a = _post(client, text, "project/queue", kind="fact")
+    b = _post(client, text, "project/queue", kind="decision")
+
+    assert b["action"] == "inserted", b
+    assert b["id"] != a["id"]
+    rows = sorted(_rows(mod, text), key=lambda r: r["kind"])
+    assert [r["kind"] for r in rows] == ["decision", "fact"]
+    assert all(not r["invalid_at"] for r in rows)
+
+
+def test_same_sha_different_kind_same_topic_is_new_fact(client, mod):
+    text = "Чанк с одинаковым sha, но другим kind в той же теме — отдельный факт"
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    item = contextd.RememberIn(text=text, topic="project/a", kind="skill")
+    a = asyncio.run(contextd._remember_one(item, sha=digest))
+    item_b = contextd.RememberIn(text=text, topic="project/a", kind="policy")
+    b = asyncio.run(contextd._remember_one(item_b, sha=digest))
+
+    assert b["action"] == "inserted", b
+    assert b["id"] != a["id"]
+    rows = sorted(_rows(mod, text), key=lambda r: r["kind"])
+    assert [r["kind"] for r in rows] == ["policy", "skill"]
+
+
+def test_merge_duplicate_pair_refuses_cross_topic_or_kind(client, mod):
+    text = "Одинаковый текст для проверки служебного слияния пар"
+    a = _post(client, text, "project/a", kind="fact")
+    b = _post(client, text, "project/b", kind="fact")
+    c = _post(client, text, "project/a", kind="decision")
+    con = mod._conn()
+    try:
+        assert mod._merge_duplicate_pair(con, a["id"], b["id"], mod._now()) is False
+        assert mod._merge_duplicate_pair(con, a["id"], c["id"], mod._now()) is False
+        con.commit()
+    finally:
+        con.close()
+    rows = _id_rows(mod, [a["id"], b["id"], c["id"]])
+    assert len(rows) == 3
+    assert all(not r["invalid_at"] for r in rows.values())
+
+
+def test_dedupe_endpoint_does_not_merge_across_topics(client, mod):
+    text = "Одинаковый текст для ручной уборки в двух темах"
+    a = _post(client, text, "project/alpha", kind="fact", embed=False)
+    b = _post(client, text, "project/beta", kind="fact", embed=False)
+    assert a["id"] != b["id"]
+
+    dry = client.post("/dedupe", params={"apply": False, "garbage": False})
+    assert dry.status_code == 200, dry.text
+    body = dry.json()
+    assert body["would_delete"] == 0, body
+    assert a["id"] not in body["sample"] and b["id"] not in body["sample"], body
+
+    applied = client.post("/dedupe", params={"apply": True, "garbage": False})
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["deleted"] == 0, applied.json()
+    rows = _id_rows(mod, [a["id"], b["id"]])
+    assert set(rows) == {a["id"], b["id"]}
+    assert sorted(r["topic"] for r in rows.values()) == ["project/alpha", "project/beta"]
+
+
+def test_maintenance_does_not_merge_different_wording(client, mod, monkeypatch):
+    monkeypatch.setattr(mod, "_vec_ready", True)
+
+    def _one_hot(i):
+        v = [0.0] * mod.EMBED_DIM
+        v[i] = 1.0
+        return v
+
+    async def fake_embed(text):
+        return _one_hot(0) if "Лимит" in text else _one_hot(1)
+
+    monkeypatch.setattr(mod, "_embed", fake_embed)
+    first = "Лимит одновременных задач в очереди обработки заказов равен 8 единицам"
+    second = "Воркеры обрабатывают не более 8 сообщений в минуту при пиковой нагрузке"
+    a = _post(client, first, "infra", kind="decision")
+    b = _post(client, second, "infra", kind="decision")
+    assert a.get("id") and b.get("id") and a["id"] != b["id"], (a, b)
+
+    other = {a["id"]: b["id"], b["id"]: a["id"]}
+    texts = {a["id"]: first, b["id"]: second}
+
+    def fake_neighbors(con, vec, kind, limit=6, exclude_id=0):
+        fid = other.get(int(exclude_id))
+        if fid is None:
+            return []
+        return [{"id": fid, "text": texts[fid], "topic": "infra", "cos": 0.99}]
+
+    monkeypatch.setattr(mod, "_vec_neighbors", fake_neighbors)
+    r = client.post("/maintenance/run", params={"dry_run": False})
+    assert r.status_code == 200, r.text
+    assert r.json()["actions"]["merged"] == 0, r.json()
+    rows = _id_rows(mod, [a["id"], b["id"]])
+    assert all(not row["invalid_at"] for row in rows.values())
+    assert rows[a["id"]]["text"] == first and rows[b["id"]]["text"] == second

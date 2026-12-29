@@ -3090,7 +3090,7 @@ def _expire_overdue(con: sqlite3.Connection, now_iso: str, limit: int = 2000) ->
 
 
 def _merge_duplicate_pair(con: sqlite3.Connection, keep_id: int, drop_id: int,
-                          now_iso: str) -> None:
+                          now_iso: str) -> bool:
     """Слить точную пару дублей: одинаковая формулировка, вторая гаснет.
 
     Разные формулировки не склеиваем: это либо версия (её делает _remember_one
@@ -3098,15 +3098,19 @@ def _merge_duplicate_pair(con: sqlite3.Connection, keep_id: int, drop_id: int,
     не имеет права перезаписывать текст живой записи.
     """
     rows = {int(r["id"]): dict(r) for r in con.execute(
-        "SELECT id, text, tags, hits, pinned, duplicate_count, source FROM facts "
+        "SELECT id, text, tags, hits, pinned, duplicate_count, source, topic, kind "
+        "FROM facts "
         "WHERE id IN (?,?)", (int(keep_id), int(drop_id)))}
     if len(rows) != 2:
-        return
+        return False
     if any((r.get("source") or "") == "memfs" for r in rows.values()):
-        return
+        return False
     keep, drop = rows[int(keep_id)], rows[int(drop_id)]
+    if ((keep.get("topic") or "") != (drop.get("topic") or "")
+            or (keep.get("kind") or "") != (drop.get("kind") or "")):
+        return False
     if (keep.get("text") or "") != (drop.get("text") or ""):
-        return
+        return False
     text = keep["text"]
     tags = " ".join(dict.fromkeys(((keep["tags"] or "") + " " +
                                    (drop["tags"] or "")).split()))
@@ -3120,6 +3124,7 @@ def _merge_duplicate_pair(con: sqlite3.Connection, keep_id: int, drop_id: int,
                 "WHERE id=? AND invalid_at IS NULL", (now_iso, int(keep_id), int(drop_id)))
     _link_upsert(con, int(keep_id), int(drop_id), "duplicate_of", 1.0,
                  "слито фоновым проходом")
+    return True
 
 
 def _maintenance_run(dry_run: bool = False) -> dict:
@@ -3159,12 +3164,18 @@ def _maintenance_run(dry_run: bool = False) -> dict:
                     continue
                 if _numbers_of(cand["text"]) != _numbers_of(row["text"]):
                     continue
+                # Формулировки не перезаписываем: фоновый проход сливает
+                # только точные тексты. Разные слова — версия или
+                # самостоятельное утверждение, его не трогаем.
+                if (cand["text"] or "") != (row["text"] or ""):
+                    continue
                 keep, drop = sorted((fid, int(cand["id"])))
-                if not dry_run:
-                    _merge_duplicate_pair(con, keep, drop, now)
+                if dry_run:
+                    actions["merged"] += 1
+                elif _merge_duplicate_pair(con, keep, drop, now):
                     _log_consolidation(con, "maintenance-merge", keep, drop,
                                        cand["cos"], "дубль по смыслу и числам")
-                actions["merged"] += 1
+                    actions["merged"] += 1
                 break
         actions["pairs_checked"] = len(rows)
 
@@ -3362,8 +3373,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             hit = con.execute(
                 "SELECT h.fact_id, x.source_path FROM fact_hash h "
                 "JOIN facts x ON x.id=h.fact_id WHERE h.sha=? AND x.source<>'memfs' "
-                "AND x.topic=? AND (x.source_path='' OR x.source_path=?)",
-                (sha, topic, src),
+                "AND x.topic=? AND x.kind=? AND (x.source_path='' OR x.source_path=?)",
+                (sha, topic, kind, src),
             ).fetchone()
             if hit:
                 _fill_provenance(con, hit["fact_id"], item)
@@ -3394,7 +3405,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             cands = con.execute(
                 "SELECT k.fact_id, x.source_path FROM fact_keys k "
                 "JOIN facts x ON x.id=k.fact_id WHERE k.nkey=? AND x.topic=? "
-                "AND x.source<>'memfs' ORDER BY x.id", (nk, topic)
+                "AND x.kind=? AND x.source<>'memfs' ORDER BY x.id", (nk, topic, kind)
             ).fetchall()
             hit = None
             if cands:
@@ -9359,9 +9370,10 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
     """Разовая уборка того, что уже накопилось.
 
     Группирует факты по нормализованному ключу (тот же текст без обёртки
-    «U:»/«>» и без «[ran tool: …]») и оставляет одну запись из группы —
-    самую длинную, при равенстве самую старую. С garbage=true дополнительно
-    сносит записи, состоящие из вызовов тулов и оборванных ходов.
+    «U:»/«>» и без «[ran tool: …]») в пределах темы и kind и оставляет одну
+    запись из группы — самую длинную, при равенстве самую старую.
+    С garbage=true дополнительно сносит записи, состоящие из вызовов тулов
+    и оборванных ходов.
     """
     con = _conn()
     groups, victims = [], []
@@ -9369,10 +9381,12 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
         ids_sql = ("string_agg(CAST(fact_id AS TEXT), ',' ORDER BY fact_id)"
                    if BACKEND == "postgres" else "group_concat(fact_id)")
         groups = con.execute(
-            f"SELECT k.nkey, count(*) c, {ids_sql.replace('fact_id', 'k.fact_id')} ids "
+            f"SELECT k.nkey, f.topic, f.kind, count(*) c, "
+            f"{ids_sql.replace('fact_id', 'k.fact_id')} ids "
             "FROM fact_keys k JOIN facts f ON f.id=k.fact_id "
             "WHERE f.source<>'memfs' "
-            "GROUP BY k.nkey HAVING count(*) > 1 ORDER BY count(*) DESC LIMIT ?", (limit,)
+            "GROUP BY k.nkey, f.topic, f.kind HAVING count(*) > 1 "
+            "ORDER BY count(*) DESC LIMIT ?", (limit,)
         ).fetchall()
         for g in groups:
             ids = [int(x) for x in str(g["ids"]).split(",") if x]
