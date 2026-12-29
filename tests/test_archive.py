@@ -1000,7 +1000,7 @@ def test_memfs_guards_for_archive_restore_and_forget_dry_run(client):
     assert row is not None and row["archived_at"] == ""
 
 
-@pytest.mark.skipif(contextd.BACKEND != "sqlite",
+@pytest.mark.skipif(anamnesis.BACKEND != "sqlite",
                     reason="SQLite-only schema migration test")
 def test_migration_adds_archived_at_and_partial_unique_index(tmp_path, mod):
     db = tmp_path / "pre-archive.db"
