@@ -85,9 +85,10 @@ memory-integrity fixes.
 - Python SQLite: **602 tests collected, 600 passed, 2 skipped** on Windows with
   Python 3.12.14. The skips are the PostgreSQL module (not enabled in the
   SQLite run) and a symlink test unavailable on Windows.
-- PostgreSQL 16 + pgvector: **56 passed** on a separate temporary test
-  database, including archive/restore workflows and migration from a
-  pre-archive schema. The production database was not modified.
+- PostgreSQL 16 + pgvector: **56 passed, 1 skipped** on a separate temporary
+  test database, including archive/restore workflows and migration from a
+  pre-archive schema. The skip is the SQLite-only schema migration test; the
+  production database was not modified.
 - JavaScript SDK: **47/47** tests passed (Node.js 24).
 - DSH auto-ingest plugin: **7/7** tests passed.
 - Python compilation: no errors.
