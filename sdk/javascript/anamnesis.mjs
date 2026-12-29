@@ -32,7 +32,7 @@
  * snake_case-алиасы (`graph_search`, `code_index`, `remember_bulk`, ...).
  */
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 
 export const DEFAULT_TIMEOUT_MS = 30000;
 
@@ -1297,6 +1297,7 @@ export class AnamnesisClient {
 // snake_case-алиасы, совпадающие с именами методов Python SDK.
 const SNAKE_ALIASES = {
   remember_bulk: "rememberBulk",
+  fact_history: "factHistory",
   context_response: "contextResponse",
   graph_search: "graphSearch",
   graph_node: "graphNode",

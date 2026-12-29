@@ -621,7 +621,7 @@ test("team header and team/profile platform methods", async () => {
 
 test("snake_case aliases cover Python SDK method names", async () => {
   const aliases = [
-    "remember_bulk", "context_response", "graph_search", "graph_node",
+    "remember_bulk", "fact_history", "context_response", "graph_search", "graph_node",
     "graph_neighbors", "graph_path", "graph_facts", "graph_stats",
     "code_index", "code_repos", "code_status", "code_outline", "code_search",
     "code_definition", "code_references", "code_callgraph", "code_impact",
@@ -635,6 +635,7 @@ test("snake_case aliases cover Python SDK method names", async () => {
     ...Array.from({ length: 9 }, () => ok({ ok: true })),
   );
   for (const alias of aliases) assert.equal(typeof client[alias], "function", alias);
+  assert.equal(client.fact_history, client.factHistory);
   for (const name of ["remember", "recall", "context", "forget", "stats", "health",
     "conflicts", "whoami"]) {
     assert.equal(typeof client[name], "function", name);

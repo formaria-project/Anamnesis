@@ -6959,8 +6959,8 @@ def source_verify(path: str = Query(..., min_length=3, max_length=512),
 
 _FACT_HISTORY_COLUMNS = (
     "id, topic, kind, text, tags, source, pinned, priority, created_at, "
-    "updated_at, valid_from, invalid_at, superseded_by, expires_at, "
-    "review_after, verified_at, duplicate_count, revision_count, "
+    "updated_at, hits, valid_from, invalid_at, superseded_by, expires_at, "
+    "review_after, verified_at, duplicate_count, revision_count, ent_at, "
     "source_path, source_line, episode_id, source_hash, archived_at"
 )
 
@@ -6984,59 +6984,83 @@ def _fact_history_row(con, fact_id: int) -> dict | None:
 
 
 def _fact_history_lineage(con, fact_id: int):
-    """Вся связная линия версий факта по связям ``superseded_by``.
+    """Вся связная линия версий факта.
 
-    ``superseded_by`` направлен от старой записи к заменившей её. Идём вперёд
-    до актуального конца и назад по всем предшественникам, поэтому запрос по
-    любой версии возвращает одну и ту же линию. Это граф, а не обязательно
-    цепочка: одна новая запись может заменить несколько старых (например,
-    после LLM-консолидации); такие ветви сохраняются в ``parents``/``children``.
+    Рёбра берутся из указателя ``facts.superseded_by`` (старая → новая) и
+    действующих связей ``fact_link(kind='supersedes')`` (src заменяет dst,
+    то есть ребро dst → src). Второй источник сохраняет линию после
+    повторного ``/remember`` старого текста: при реактивации указатель
+    сбрасывается, а явная связь остаётся. Обход идёт в обе стороны, поэтому
+    запрос по любой версии возвращает всю компоненту. Это граф, а не
+    обязательно цепочка: одна новая запись может заменить несколько старых
+    (например, после LLM-консолидации); ветви сохраняются в
+    ``parents``/``children``.
     """
     start = _fact_history_row(con, int(fact_id))
     if start is None:
         return None
     nodes = {int(start["id"]): start}
-
-    # Вперёд — к последующим версиям (защита от битой ссылки и цикла).
-    cur = start
-    while cur.get("superseded_by"):
-        nxt_id = int(cur["superseded_by"])
-        if nxt_id in nodes:
-            break
-        nxt = _fact_history_row(con, nxt_id)
-        if nxt is None:
-            break
-        nodes[nxt_id] = nxt
-        cur = nxt
-
-    # Назад — ко всем записям, которые были заменены найденными версиями.
-    frontier = set(nodes)
+    link_edges: set[tuple[int, int]] = set()
+    frontier = {int(start["id"])}
     while frontier:
         ids = sorted(frontier)
-        found: list[dict] = []
+        candidates: set[int] = set()
+        for rid in ids:
+            target = nodes[rid].get("superseded_by")
+            if target is not None:
+                candidates.add(int(target))
         for i in range(0, len(ids), 400):
             chunk = ids[i:i + 400]
             marks = ",".join("?" * len(chunk))
-            found.extend(dict(r) for r in con.execute(
-                f"SELECT {_FACT_HISTORY_COLUMNS} FROM facts "
-                f"WHERE superseded_by IN ({marks})", tuple(chunk)))
-        frontier = set()
-        for row in found:
-            rid = int(row["id"])
-            if rid not in nodes:
-                nodes[rid] = row
-                frontier.add(rid)
+            for row in con.execute(
+                    f"SELECT id FROM facts WHERE superseded_by IN ({marks})",
+                    tuple(chunk)):
+                candidates.add(int(row["id"]))
+            for row in con.execute(
+                    "SELECT dst_id, src_id FROM fact_link WHERE kind='supersedes' "
+                    f"AND invalid_at IS NULL AND dst_id IN ({marks})",
+                    tuple(chunk)):
+                pair = (int(row["src_id"]), int(row["dst_id"]))
+                link_edges.add(pair)
+                candidates.update(pair)
+            for row in con.execute(
+                    "SELECT dst_id, src_id FROM fact_link WHERE kind='supersedes' "
+                    f"AND invalid_at IS NULL AND src_id IN ({marks})",
+                    tuple(chunk)):
+                pair = (int(row["src_id"]), int(row["dst_id"]))
+                link_edges.add(pair)
+                candidates.update(pair)
+        new_ids = sorted(candidates - set(nodes))
+        next_frontier: set[int] = set()
+        for i in range(0, len(new_ids), 400):
+            chunk = new_ids[i:i + 400]
+            marks = ",".join("?" * len(chunk))
+            for row in con.execute(
+                    f"SELECT {_FACT_HISTORY_COLUMNS} FROM facts "
+                    f"WHERE id IN ({marks})", tuple(chunk)):
+                rowd = dict(row)
+                rid = int(rowd["id"])
+                if rid not in nodes:
+                    nodes[rid] = rowd
+                    next_frontier.add(rid)
+        frontier = next_frontier
 
     parents = {rid: [] for rid in nodes}
     children = {rid: [] for rid in nodes}
+    edges: set[tuple[int, int]] = set()
     for rid, row in nodes.items():
         target = row.get("superseded_by")
         if target is None:
             continue
         target = int(target)
         if target in nodes and target != rid:
-            parents[target].append(rid)
-            children[rid].append(target)
+            edges.add((rid, target))
+    for src, dst in link_edges:
+        if src in nodes and dst in nodes and src != dst:
+            edges.add((dst, src))
+    for parent, child in edges:
+        children[parent].append(child)
+        parents[child].append(parent)
     return nodes, parents, children
 
 
@@ -7061,20 +7085,6 @@ def _fact_history_order(nodes: dict, parents: dict, children: dict) -> list[int]
         seen = set(order)
         order.extend(sorted((rid for rid in nodes if rid not in seen), key=key))
     return order
-
-
-def _fact_history_head(start_id: int, nodes: dict) -> int:
-    cur = int(start_id)
-    seen = {cur}
-    while True:
-        row = nodes.get(cur)
-        if row is None or not row.get("superseded_by"):
-            return cur
-        nxt = int(row["superseded_by"])
-        if nxt not in nodes or nxt in seen:
-            return cur
-        seen.add(nxt)
-        cur = nxt
 
 
 def _fact_history_change(parent: dict, child: dict, context_lines: int) -> dict:
@@ -7108,10 +7118,15 @@ def _fact_history_payload(con, fact_id: int, context_lines: int = 2) -> dict | N
     versions = []
     for rid in order:
         row = nodes[rid]
+        state = _fact_history_state(row)
+        if state == "superseded" and not children[rid]:
+            # Преемник удалён (/forget) или ссылка повреждена: показывать
+            # state=superseded без детей в ответе нельзя.
+            state = "inactive" if row.get("invalid_at") else "active"
         versions.append({
             **row,
             "id": int(rid),
-            "state": _fact_history_state(row),
+            "state": state,
             "parents": sorted(parents[rid], key=lambda x: (pos[x], x)),
             "children": sorted(children[rid], key=lambda x: (pos[x], x)),
         })
@@ -7123,7 +7138,9 @@ def _fact_history_payload(con, fact_id: int, context_lines: int = 2) -> dict | N
     return {
         "ok": True,
         "fact_id": int(fact_id),
-        "head_id": _fact_history_head(int(fact_id), nodes),
+        # Последняя вершина топологического порядка — терминальная версия;
+        # для корректной линии она не зависит от того, с какого id начат обход.
+        "head_id": int(order[-1]),
         "count": len(versions),
         "order": "oldest_first",
         "versions": versions,
@@ -7139,6 +7156,8 @@ def fact_history(fact_id: int, context_lines: int = Query(2, ge=0, le=10)):
     до неё, и то, чем она была заменена. Версии упорядочены от старой к новой;
     на каждую связь «предшественник → наследник» отдаётся unified diff.
     """
+    if fact_id < 1 or fact_id > 9223372036854775807:
+        raise HTTPException(status_code=404, detail="факт не найден")
     con = _conn()
     try:
         payload = _fact_history_payload(con, int(fact_id), int(context_lines))

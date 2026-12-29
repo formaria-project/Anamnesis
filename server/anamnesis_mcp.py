@@ -637,7 +637,7 @@ def handle(req: dict):
             "result": {
                 "protocolVersion": PROTOCOL,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "anamnesis", "version": "0.1.0"},
+                "serverInfo": {"name": "anamnesis", "version": "0.2.0"},
             },
         }
     if method in ("notifications/initialized", "initialized"):

@@ -15,7 +15,7 @@ token budget. One instance can serve a single user or a small team; an external
 LLM is optional.
 
 **License:** AGPL-3.0-or-later with the additional terms under §7 ·
-**Python:** 3.12+ · **Version:** 0.1.0
+**Python:** 3.12+ · **Version:** 0.2.0
 
 ## Choose your mode
 

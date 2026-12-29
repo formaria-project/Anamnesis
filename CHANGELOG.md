@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.0 — 2026-12-29
+
+### Added
+- Fact version history: `GET /fact/{fact_id}/history` returns every version
+  connected to a fact through `superseded_by` and active explicit
+  `fact_link(kind='supersedes')` edges, in both directions from any version
+  id. Versions are ordered oldest first and include their stored fields,
+  state (`active`, `superseded`, `inactive`, `archived`) and
+  `parents`/`children` ids. `changes` contains one unified diff per
+  replacement with `added`/`removed` line counts; `context_lines` (0–10)
+  controls diff context. Branched lineages, archived versions and inactive
+  versions without an available successor are included; an unknown id
+  returns `404`. The endpoint is read-only and adds no schema migration.
+  Explicit supersedes links keep an older version connected to its
+  replacement after the older text is remembered again and reactivated.
+- Python SDK helper `fact_history(fact_id, context_lines=2)` and JavaScript
+  SDK helper `factHistory(factId, contextLines = 2)` with the `fact_history`
+  snake_case alias.
+
+This release includes all changes from 0.1.0, 0.0.3 and 0.0.2.
+
 ## 0.1.0 — 2026-12-29
 
 ### Changed

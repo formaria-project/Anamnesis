@@ -61,10 +61,55 @@ def test_merged_fact_lineage_and_diff(client):
         assert ch["added"] == 1 and ch["removed"] == 1
         assert ch["lines"][0].startswith("--- ")
         assert ch["lines"][1].startswith("+++ ")
-        assert any(line.startswith("-") and "возвратов" not in line
-                   for line in ch["lines"])
-        assert any(line.startswith("+") and "возвратов" in line
-                   for line in ch["lines"])
+        assert f"-{SHORT}" in ch["lines"]
+        assert f"+{LONG}" in ch["lines"]
+
+
+def test_lineage_survives_re_remember_of_old_text(client):
+    topic = "fact-history/reactivated"
+    a = _remember(client, text=SHORT, topic=topic, kind="fact")
+    b = _remember(client, text=LONG, topic=topic, kind="fact")
+    assert b["action"] == "merged" and b["id"] != a["id"]
+
+    # Повторный remember старого текста реактивирует a и сбрасывает
+    # superseded_by, но явная связь b --supersedes--> a остаётся.
+    again = _remember(client, text=SHORT, topic=topic, kind="fact")
+    assert again["id"] == a["id"] and again["action"] == "duplicate"
+
+    h = _history(client, a["id"])
+    assert [v["id"] for v in h["versions"]] == [a["id"], b["id"]]
+    assert h["head_id"] == b["id"]
+    assert [v["state"] for v in h["versions"]] == ["active", "active"]
+    assert h["versions"][0]["children"] == [b["id"]]
+    assert h["versions"][1]["parents"] == [a["id"]]
+    assert len(h["changes"]) == 1
+    assert h["changes"][0]["from_id"] == a["id"]
+    assert h["changes"][0]["to_id"] == b["id"]
+
+
+def test_history_diff_counts_header_like_content(client):
+    topic = "fact-history/diff"
+    a = _remember(client, text="Первый текст для diff", topic=topic, kind="fact")
+    b = _remember(client, text="Второй текст для diff", topic=topic, kind="fact")
+    old_text = "head\n--- old marker\n+++ old marker\n@@ old marker\ntail"
+    new_text = "head\n--- new marker\n+++ new marker\n@@ new marker\ntail"
+    con = anamnesis._conn()
+    try:
+        con.execute("UPDATE facts SET text=? WHERE id=?", (old_text, a["id"]))
+        con.execute("UPDATE facts SET text=? WHERE id=?", (new_text, b["id"]))
+        con.execute(
+            "UPDATE facts SET invalid_at=?, superseded_by=? WHERE id=?",
+            ("2026-01-02T03:04:05+00:00", b["id"], a["id"]))
+        con.commit()
+    finally:
+        con.close()
+
+    h = _history(client, a["id"], context_lines=0)
+    ch = h["changes"][0]
+    assert ch["added"] == 3 and ch["removed"] == 3, ch
+    for line in ("---- old marker", "-+++ old marker", "-@@ old marker",
+                 "+--- new marker", "++++ new marker", "+@@ new marker"):
+        assert line in ch["lines"], ch["lines"]
 
 
 def test_three_version_chain(client):
@@ -160,3 +205,25 @@ def test_history_404_for_unknown_fact(client):
     r = client.get("/fact/999999/history")
     assert r.status_code == 404, r.text
     assert r.json()["detail"] == "факт не найден"
+
+
+def test_history_dangling_link_after_forget(client):
+    topic = "fact-history/dangling"
+    a = _remember(client, text=SHORT, topic=topic, kind="fact")
+    b = _remember(client, text=LONG, topic=topic, kind="fact")
+    assert b["action"] == "merged" and b["id"] != a["id"]
+    r = client.delete("/forget", params={"id": b["id"]})
+    assert r.status_code == 200, r.text
+
+    h = _history(client, a["id"])
+    assert h["count"] == 1 and h["head_id"] == a["id"]
+    assert h["versions"][0]["id"] == a["id"]
+    assert h["versions"][0]["state"] == "inactive"
+    assert h["versions"][0]["children"] == [] and h["changes"] == []
+
+
+def test_history_out_of_range_id(client):
+    for bad in (0, -1, 10 ** 30):
+        r = client.get(f"/fact/{bad}/history")
+        assert r.status_code == 404, (bad, r.status_code, r.text)
+        assert r.json()["detail"] == "факт не найден"
