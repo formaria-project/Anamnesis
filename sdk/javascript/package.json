@@ -1,6 +1,6 @@
 {
   "name": "@anamnesis/sdk",
-  "version": "0.0.3",
+  "version": "0.1.0",
   "description": "Минималистичный JavaScript SDK и коннекторы для HTTP API Anamnesis без зависимостей",
   "type": "module",
   "main": "./anamnesis.mjs",

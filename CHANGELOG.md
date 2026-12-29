@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.0 — 2026-12-29
+
+### Changed
+- **Breaking:** configuration, startup commands, service units, deployment
+  examples and default paths use the Anamnesis namespace. Environment
+  variables use the `ANAMNESIS_*` prefix; the server module is
+  `server/anamnesis.py` (started as `anamnesis:app`), the MCP server is
+  `server/anamnesis_mcp.py`, the hook is `clients/anamnesis_hook.py`, the
+  systemd unit is `deploy/anamnesis.service`, the PostgreSQL container example
+  is `anamnesis-pg`, and default paths are `/srv/anamnesis`, `/etc/anamnesis`
+  and `/opt/anamnesis`. No compatibility aliases are provided; update
+  environment files, scripts and deployment units before starting this
+  version.
+- **Breaking (from 0.0.2):** `merged` returns the new record id when a longer
+  near-duplicate wording is stored; identical or similar text in another topic
+  or kind is a new record, and `POST /dedupe` groups by topic and kind.
+- PostgreSQL search schema version is `4`. Startup creates
+  `anamnesis_search_normalize` and `anamnesis_search_sync`, recreates
+  `facts_search_*` triggers and rebuilds `fact_search` in public and tenant
+  schemas. Existing data is retained.
+- `docs/update.md`, deployment examples, READMEs, SDKs, hooks and guides use
+  the new names and defaults.
+- The HTTP headers `X-Context-Token` and `X-Context-Team` are unchanged.
+
 ## 0.0.3 — 2026-12-29
 
 ### Added
