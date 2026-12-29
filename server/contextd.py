@@ -165,10 +165,18 @@ CREATE TABLE IF NOT EXISTS facts(
   episode_id TEXT NOT NULL DEFAULT '',
   -- Хеш версии источника: правка файла приносит новый, старые чанки гаснут,
   -- а не удаляются. Пусто — версия источника неизвестна (ручная запись, чат).
-  source_hash TEXT NOT NULL DEFAULT ''
+  source_hash TEXT NOT NULL DEFAULT '',
+  -- Обратимый архив: пусто — запись активна, непустая метка (ISO-время) —
+  -- запись скрыта из обычной выдачи, но остаётся в базе до /restore или
+  -- жёсткого /forget. Архивная запись не участвует в дедупликации.
+  archived_at TEXT NOT NULL DEFAULT ''
 );
+-- Уникальность — только среди активных записей: архивная строка не должна
+-- мешать новой активной записи с тем же текстом (иначе /remember пришлось бы
+-- «воскрешать» архив, а это необратимо для пользователя). Архивные дубли
+-- между собой разрешены; /restore проверяет конфликт с активной записью.
 CREATE UNIQUE INDEX IF NOT EXISTS ux_facts
-  ON facts(topic, kind, text, source_path);
+  ON facts(topic, kind, text, source_path) WHERE archived_at = '';
 CREATE INDEX IF NOT EXISTS ix_facts_topic ON facts(topic);
 CREATE TABLE IF NOT EXISTS fact_keys(
   fact_id INTEGER PRIMARY KEY,
@@ -1045,9 +1053,14 @@ def _version_at(con: sqlite3.Connection, path: str, as_of: str) -> dict | None:
 
 
 def _version_chunks(con: sqlite3.Connection, version_id: int) -> list[dict]:
-    """Чанки версии (включая погашенные) в порядке строк файла."""
+    """Чанки версии (включая погашенные) в порядке строк файла.
+
+    Архивные чанки входят в историческую версию: файл когда-то их содержал.
+    Флаг archived_at нужен /rollback, чтобы не «воскрешать» их молча.
+    """
     return [dict(r) for r in con.execute(
-        "SELECT f.id, f.source_line, f.text, f.invalid_at, f.valid_from, f.kind "
+        "SELECT f.id, f.source_line, f.text, f.invalid_at, f.valid_from, f.kind, "
+        "f.archived_at "
         "FROM version_chunk vc JOIN facts f ON f.id=vc.fact_id "
         "WHERE vc.version_id=? ORDER BY f.source_line, f.id", (int(version_id),))]
 
@@ -1469,7 +1482,8 @@ def backfill_entities(batch: int = 500, max_batches: int = 0) -> dict:
     try:
         while True:
             rows = con.execute(
-                "SELECT id, text FROM facts WHERE ent_at IS NULL ORDER BY id LIMIT ?",
+                "SELECT id, text FROM facts WHERE ent_at IS NULL "
+                "AND archived_at='' ORDER BY id LIMIT ?",
                 (batch,)).fetchall()
             if not rows:
                 break
@@ -1480,7 +1494,9 @@ def backfill_entities(batch: int = 500, max_batches: int = 0) -> dict:
             batches += 1
             if max_batches and batches >= max_batches:
                 break
-        left = con.execute("SELECT count(*) FROM facts WHERE ent_at IS NULL").fetchone()[0]
+        left = con.execute(
+            "SELECT count(*) FROM facts WHERE ent_at IS NULL "
+            "AND archived_at=''").fetchone()[0]
     finally:
         con.close()
     return {"indexed": n, "batches": batches, "left": left}
@@ -1601,6 +1617,14 @@ def _queue_prune(con: sqlite3.Connection, days: int | None = None) -> int:
 def _migrate(con: sqlite3.Connection) -> None:
     """Доводит рабочую базу до текущей схемы. Идемпотентно, на каждом старте."""
     cols = {r[1] for r in con.execute("PRAGMA table_info(facts)")}
+    # Обратимый архив (WP-4). Колонка нужна уже в начале миграции: на неё
+    # опирается отбор review-бэкфилла ниже. Пустая у всех старых записей —
+    # архив задним числом не включаем, старые факты остаются активными.
+    if "archived_at" not in cols:
+        con.execute("ALTER TABLE facts ADD COLUMN archived_at TEXT NOT NULL DEFAULT ''")
+        con.commit()
+        cols.add("archived_at")
+        print("contextd: миграция — facts.archived_at (архив)", flush=True)
     if "priority" not in cols:
         con.execute("ALTER TABLE facts ADD COLUMN priority INTEGER NOT NULL DEFAULT 50")
         for kind, prio in PRIORITY_BY_KIND.items():
@@ -1650,7 +1674,8 @@ def _migrate(con: sqlite3.Connection) -> None:
     trace_marks = ",".join("?" * len(TRACE_KINDS))
     rows = con.execute(
         "SELECT id, kind, coalesce(nullif(updated_at,''), created_at) AS base "
-        "FROM facts WHERE invalid_at IS NULL AND coalesce(review_after,'')='' "
+        "FROM facts WHERE invalid_at IS NULL AND archived_at='' "
+        "AND coalesce(review_after,'')='' "
         f"AND kind NOT IN ({trace_marks})", tuple(sorted(TRACE_KINDS))
     ).fetchall()
     if rows:
@@ -1692,18 +1717,25 @@ def _migrate(con: sqlite3.Connection) -> None:
             print(f"contextd: миграция — facts.{name} (провенанс)", flush=True)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_episode ON facts(episode_id) "
                 "WHERE episode_id <> ''")
+    # Обратимый архив (WP-4): индекс по признаку архива.
+    con.execute("CREATE INDEX IF NOT EXISTS ix_facts_archived ON facts(archived_at)")
     # Индекс уникальности до провенанса не различал файлы: одинаковый текст из
     # двух скилов схлопывался в одну запись, и второй путь терялся. Пересобираем
     # — на старой базе это единственный способ, `CREATE IF NOT EXISTS` старый
     # индекс не тронет. Колонка source_path к этому месту уже добавлена.
+    # Уникальность теперь частичная (только archived_at=''): архивная запись не
+    # блокирует новую активную с тем же ключом. Старый полный индекс без
+    # archived_at в определении пересобираем явным DROP.
     row = con.execute(
         "SELECT sql FROM sqlite_master WHERE type='index' AND name='ux_facts'"
     ).fetchone()
-    if row and "source_path" not in (row[0] or ""):
+    idx_sql = (row[0] or "") if row else ""
+    if row and ("source_path" not in idx_sql or "archived_at" not in idx_sql):
         con.execute("DROP INDEX ux_facts")
-        con.execute("CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path)")
+        con.execute("CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path) "
+                    "WHERE archived_at = ''")
         con.commit()
-        print("contextd: миграция — ux_facts учитывает source_path", flush=True)
+        print("contextd: миграция — ux_facts учитывает source_path и архив", flush=True)
     con.execute("CREATE TABLE IF NOT EXISTS fact_entity(fact_id INTEGER NOT NULL, "
                 "entity TEXT NOT NULL, etype TEXT NOT NULL DEFAULT '', "
                 "weight REAL NOT NULL DEFAULT 1.0, PRIMARY KEY(fact_id, entity)) WITHOUT ROWID")
@@ -3078,7 +3110,7 @@ def _expire_overdue(con: sqlite3.Connection, now_iso: str, limit: int = 2000) ->
     """Погасить записи, у которых срок жизни истёк (не удаляя их из базы)."""
     rows = con.execute(
         "SELECT id FROM facts WHERE invalid_at IS NULL AND pinned=0 "
-        "AND source<>'memfs' "
+        "AND source<>'memfs' AND archived_at='' "
         "AND coalesce(expires_at,'')<>'' AND expires_at<=? LIMIT ?",
         (now_iso, int(limit))).fetchall()
     ids = [int(r["id"]) for r in rows]
@@ -3090,36 +3122,46 @@ def _expire_overdue(con: sqlite3.Connection, now_iso: str, limit: int = 2000) ->
 
 
 def _merge_duplicate_pair(con: sqlite3.Connection, keep_id: int, drop_id: int,
-                          now_iso: str) -> None:
+                          now_iso: str) -> bool:
     """Слить точную пару дублей: одинаковая формулировка, вторая гаснет.
 
     Разные формулировки не склеиваем: это либо версия (её делает _remember_one
     через superseded), либо два самостоятельных утверждения. Фоновый проход
     не имеет права перезаписывать текст живой записи.
+
+    Возвращает True, только если слияние реально выполнено. Архивные и
+    memfs-записи не трогаем (False): архив — защищённое пользователем
+    состояние, а не кандидат на уборку.
     """
     rows = {int(r["id"]): dict(r) for r in con.execute(
-        "SELECT id, text, tags, hits, pinned, duplicate_count, source FROM facts "
+        "SELECT id, text, tags, hits, pinned, duplicate_count, source, archived_at "
+        "FROM facts "
         "WHERE id IN (?,?)", (int(keep_id), int(drop_id)))}
     if len(rows) != 2:
-        return
-    if any((r.get("source") or "") == "memfs" for r in rows.values()):
-        return
+        return False
+    if any((r.get("source") or "") == "memfs"
+           or (r.get("archived_at") or "") for r in rows.values()):
+        return False
     keep, drop = rows[int(keep_id)], rows[int(drop_id)]
     if (keep.get("text") or "") != (drop.get("text") or ""):
-        return
+        return False
     text = keep["text"]
     tags = " ".join(dict.fromkeys(((keep["tags"] or "") + " " +
                                    (drop["tags"] or "")).split()))
-    con.execute(
+    cur = con.execute(
         "UPDATE facts SET text=?, tags=?, hits=?, pinned=?, "
         "duplicate_count=duplicate_count+?, updated_at=?, verified_at=? WHERE id=?",
         (text, tags, int(keep["hits"] or 0) + int(drop["hits"] or 0),
          1 if (keep["pinned"] or drop["pinned"]) else 0,
          int(drop["duplicate_count"] or 0) + 1, now_iso, now_iso, int(keep_id)))
+    if cur.rowcount != 1:
+        return False
     con.execute("UPDATE facts SET invalid_at=?, superseded_by=? "
-                "WHERE id=? AND invalid_at IS NULL", (now_iso, int(keep_id), int(drop_id)))
+                "WHERE id=? AND invalid_at IS NULL AND archived_at=''",
+                (now_iso, int(keep_id), int(drop_id)))
     _link_upsert(con, int(keep_id), int(drop_id), "duplicate_of", 1.0,
                  "слито фоновым проходом")
+    return True
 
 
 def _maintenance_run(dry_run: bool = False) -> dict:
@@ -3134,7 +3176,8 @@ def _maintenance_run(dry_run: bool = False) -> dict:
         marks = ",".join("?" * len(CONSOLIDATE_KINDS))
         rows = con.execute(
             f"SELECT id, text, topic, kind FROM facts WHERE invalid_at IS NULL "
-            f"AND source<>'memfs' AND pinned=0 AND kind IN ({marks}) "
+            f"AND source<>'memfs' AND archived_at='' AND pinned=0 "
+            f"AND kind IN ({marks}) "
             f"ORDER BY id DESC LIMIT ?",
             (*sorted(CONSOLIDATE_KINDS), CONTEXTD_MAINT_PAIRS)).fetchall()
         for row in rows:
@@ -3159,9 +3202,16 @@ def _maintenance_run(dry_run: bool = False) -> dict:
                     continue
                 if _numbers_of(cand["text"]) != _numbers_of(row["text"]):
                     continue
+                # Раньше merged++ считал любую близкую пару, даже если тексты
+                # разные и _merge_duplicate_pair отказывался их склеивать.
+                # Фоновый проход не имеет права «сливать» разные формулировки:
+                # это либо версия, либо два самостоятельных утверждения.
+                if (cand["text"] or "") != (row["text"] or ""):
+                    continue
                 keep, drop = sorted((fid, int(cand["id"])))
                 if not dry_run:
-                    _merge_duplicate_pair(con, keep, drop, now)
+                    if not _merge_duplicate_pair(con, keep, drop, now):
+                        continue
                     _log_consolidation(con, "maintenance-merge", keep, drop,
                                        cand["cos"], "дубль по смыслу и числам")
                 actions["merged"] += 1
@@ -3170,6 +3220,7 @@ def _maintenance_run(dry_run: bool = False) -> dict:
 
         overdue = con.execute(
             "SELECT count(*) c FROM facts WHERE invalid_at IS NULL AND pinned=0 "
+            "AND archived_at='' "
             "AND coalesce(expires_at,'')<>'' AND expires_at<=?", (now,)).fetchone()["c"]
         if dry_run:
             actions["would_expire"] = overdue
@@ -3304,6 +3355,30 @@ def _fill_provenance(con, fid: int, item: "RememberIn") -> None:
     )
 
 
+def _bind_hash(con: sqlite3.Connection, sha: str, fid: int, kind: str, ts: str) -> None:
+    """Привязать sha к активному факту, не отдавая его архивной записи.
+
+    Раньше ``ON CONFLICT DO NOTHING`` оставлял sha за прежним фактом навсегда:
+    если тот ушёл в архив, sha-дедуп нового активного текста переставал
+    работать. Перепривязываем, только если строка указывает на отсутствующий
+    или архивный факт; живую запись не трогаем.
+    """
+    if not sha:
+        return
+    row = con.execute(
+        "SELECT h.fact_id, x.archived_at FROM fact_hash h "
+        "LEFT JOIN facts x ON x.id=h.fact_id WHERE h.sha=?", (sha,)).fetchone()
+    if row is None:
+        con.execute(
+            "INSERT INTO fact_hash(sha,fact_id,kind,created_at) VALUES(?,?,?,?) "
+            "ON CONFLICT DO NOTHING", (sha, fid, kind, ts))
+        return
+    if row["archived_at"] is None or (row["archived_at"] or ""):
+        con.execute(
+            "UPDATE fact_hash SET fact_id=?, kind=?, created_at=? WHERE sha=?",
+            (fid, kind, ts, sha))
+
+
 async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                         embed: bool = True, pre_vec: list | None = None) -> dict:
     text = " ".join(item.text.split())
@@ -3362,8 +3437,9 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             hit = con.execute(
                 "SELECT h.fact_id, x.source_path FROM fact_hash h "
                 "JOIN facts x ON x.id=h.fact_id WHERE h.sha=? AND x.source<>'memfs' "
-                "AND x.topic=? AND (x.source_path='' OR x.source_path=?)",
-                (sha, topic, src),
+                "AND x.topic=? AND x.kind=? AND x.archived_at='' "
+                "AND (x.source_path='' OR x.source_path=?)",
+                (sha, topic, kind, src),
             ).fetchone()
             if hit:
                 _fill_provenance(con, hit["fact_id"], item)
@@ -3394,7 +3470,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             cands = con.execute(
                 "SELECT k.fact_id, x.source_path FROM fact_keys k "
                 "JOIN facts x ON x.id=k.fact_id WHERE k.nkey=? AND x.topic=? "
-                "AND x.source<>'memfs' ORDER BY x.id", (nk, topic)
+                "AND x.kind=? AND x.source<>'memfs' AND x.archived_at='' "
+                "ORDER BY x.id", (nk, topic, kind)
             ).fetchall()
             hit = None
             if cands:
@@ -3430,11 +3507,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                 _fill_provenance(con, fid, item)
                 con.commit()
                 if sha:
-                    con.execute(
-                        "INSERT INTO fact_hash(sha,fact_id,kind,created_at) VALUES(?,?,?,?) "
-                        "ON CONFLICT DO NOTHING",
-                        (sha, fid, kind, ts),
-                    )
+                    _bind_hash(con, sha, fid, kind, ts)
                     con.commit()
                 return {"id": fid, "action": "duplicate"}
 
@@ -3459,6 +3532,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     _log_consolidation(con, "semantic-duplicate", old_id, old_id,
                                        semantic["score"],
                                        "одно утверждение другими словами")
+                    _bind_hash(con, sha, old_id, kind, ts)
                     con.commit()
                     return {"id": old_id, "action": "semantic-duplicate"}
 
@@ -3500,6 +3574,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                             "UPDATE facts SET invalid_at=NULL, superseded_by=NULL, "
                             "valid_from=?, revision_count=revision_count+1 "
                             "WHERE id=? AND invalid_at IS NOT NULL", (ts, old_id))
+                        _bind_hash(con, sha, old_id, kind, ts)
                         con.commit()
                         return {"id": old_id, "action": "merged", "priority": prio}
                     # Новый текст длиннее: versioned merge. Старую строку не
@@ -3527,9 +3602,9 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
 
             if fid is None:
                 conflict_target = (
-                    "(topic,kind,(md5(text)),source_path)"
+                    "(topic,kind,(md5(text)),source_path) WHERE archived_at=''"
                     if BACKEND == "postgres"
-                    else "(topic,kind,text,source_path)"
+                    else "(topic,kind,text,source_path) WHERE archived_at=''"
                 )
                 cur = con.execute(
                     "INSERT INTO facts(topic,kind,text,tags,source,pinned,priority,"
@@ -3619,11 +3694,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                         )
                     con.commit()
         if sha and fid:
-            con.execute(
-                "INSERT INTO fact_hash(sha,fact_id,kind,created_at) VALUES(?,?,?,?) "
-                "ON CONFLICT DO NOTHING",
-                (sha, fid, kind, ts),
-            )
+            _bind_hash(con, sha, fid, kind, ts)
             con.commit()
     finally:
         con.close()
@@ -3676,6 +3747,7 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str, topic: str,
                 "WHERE fs.document @@ to_tsquery('simple', ?) AND f.kind = ? "
                 "AND f.topic = ? "
                 "AND f.text <> ? AND f.invalid_at IS NULL AND f.source<>'memfs' "
+                "AND f.archived_at='' "
                 "ORDER BY ts_rank_cd(fs.document, to_tsquery('simple', ?)) DESC LIMIT 8",
                 (tq, kind, topic, text, tq),
             ).fetchall()
@@ -3689,7 +3761,7 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str, topic: str,
                 "JOIN facts f ON f.id = facts_fts.rowid "
                 "WHERE facts_fts MATCH ? AND f.kind = ? AND f.topic = ? "
                 "AND f.text <> ? AND f.invalid_at IS NULL "
-                "AND f.source<>'memfs' "
+                "AND f.source<>'memfs' AND f.archived_at='' "
                 "ORDER BY rank LIMIT 8",
                 (query, kind, topic, text),
             ).fetchall()
@@ -3739,10 +3811,11 @@ def _vec_neighbors(con: sqlite3.Connection, vec: list[float], kind: str,
         if fid == int(exclude_id):
             continue
         fact = con.execute(
-            "SELECT id, text, topic, kind, invalid_at, source FROM facts WHERE id=?",
+            "SELECT id, text, topic, kind, invalid_at, source, archived_at FROM facts "
+            "WHERE id=?",
             (fid,)).fetchone()
         if (fact is None or fact["invalid_at"] or fact["kind"] != kind
-                or (fact["source"] or "") == "memfs"):
+                or (fact["source"] or "") == "memfs" or (fact["archived_at"] or "")):
             continue
         # vec0 без метрики — это L2; векторы эмбеддера единичные, поэтому
         # cos = 1 - d²/2. Формула `1 - d` давала заниженную близость и глушила
@@ -3833,6 +3906,7 @@ def _link_auto(con: sqlite3.Connection, fid: int, text: str, topic: str = "") ->
             f"SELECT fe.fact_id, count(*) c FROM fact_entity fe "
             f"JOIN facts f ON f.id=fe.fact_id "
             f"WHERE fe.entity IN ({marks}) AND fe.fact_id<>? AND f.invalid_at IS NULL "
+            f"AND f.archived_at='' "
             f"AND f.kind IN (?,?,?,?) AND f.topic=? "
             f"AND (SELECT count(*) FROM fact_entity x WHERE x.entity=fe.entity) <= ? "
             f"GROUP BY fe.fact_id HAVING count(*)>=2 ORDER BY count(*) DESC LIMIT 3",
@@ -3998,7 +4072,7 @@ def _graph_backfill(batch: int = GRAPH_BACKFILL_BATCH, max_batches: int = 0) -> 
             rows = con.execute(
                 "SELECT f.id, f.text, f.ent_at FROM facts f "
                 "LEFT JOIN graph_node gn ON gn.fact_id=f.id WHERE gn.id IS NULL "
-                "AND f.kind NOT IN (?,?,?) ORDER BY f.id LIMIT ?",
+                "AND f.archived_at='' AND f.kind NOT IN (?,?,?) ORDER BY f.id LIMIT ?",
                 (*sorted(TRACE_KINDS), int(batch))).fetchall()
             if not rows:
                 break
@@ -4013,7 +4087,7 @@ def _graph_backfill(batch: int = GRAPH_BACKFILL_BATCH, max_batches: int = 0) -> 
                 break
         left = con.execute(
             "SELECT count(*) c FROM facts f LEFT JOIN graph_node gn ON gn.fact_id=f.id "
-            "WHERE gn.id IS NULL AND f.kind NOT IN (?,?,?)",
+            "WHERE gn.id IS NULL AND f.archived_at='' AND f.kind NOT IN (?,?,?)",
             tuple(sorted(TRACE_KINDS))).fetchone()["c"]
         # Старые fact_link должны попасть в граф так же, как новые. Делаем это
         # после обхода фактов, идемпотентно; при left>0 следующий батч повторит.
@@ -4073,7 +4147,7 @@ def _graph_walk(con: sqlite3.Connection, seeds: list[int], hops: int,
         cm = ",".join("?" * len(candidate))
         info_sql = (
             f"SELECT n.id, n.fact_id, CASE WHEN n.fact_id IS NULL THEN 1 "
-            f"WHEN f.invalid_at IS NULL THEN 1 ELSE 0 END AS live "
+            f"WHEN f.invalid_at IS NULL AND f.archived_at='' THEN 1 ELSE 0 END AS live "
             f"FROM graph_node n LEFT JOIN facts f ON f.id=n.fact_id "
             f"WHERE n.id IN ({cm})")
         live = {int(r["id"]): bool(r["live"]) for r in con.execute(
@@ -4099,7 +4173,7 @@ def _graph_node_info(con: sqlite3.Connection, ids: list[int]) -> dict[int, dict]
     out = {}
     for r in con.execute(
             f"SELECT n.*, CASE WHEN n.fact_id IS NULL THEN 1 "
-            f"WHEN f.invalid_at IS NULL THEN 1 ELSE 0 END AS live "
+            f"WHEN f.invalid_at IS NULL AND f.archived_at='' THEN 1 ELSE 0 END AS live "
             f"FROM graph_node n LEFT JOIN facts f ON f.id=n.fact_id "
             f"WHERE n.id IN ({marks})", tuple(ids)):
         d = dict(r)
@@ -4284,7 +4358,8 @@ def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
     topic = fact.get("topic") or ""
     for r in con.execute(
             f"SELECT id, topic, kind, text FROM facts WHERE invalid_at IS NULL "
-            f"AND source<>'memfs' AND kind IN ({marks}) AND id<>? AND topic=? "
+            f"AND source<>'memfs' AND archived_at='' AND kind IN ({marks}) "
+            f"AND id<>? AND topic=? "
             f"ORDER BY updated_at DESC, id DESC LIMIT ?",
             (*kinds, int(fact_id), topic, int(limit))):
         add(r, "topic")
@@ -4296,6 +4371,7 @@ def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
                 "FROM fact_entity a JOIN fact_entity b ON b.entity=a.entity "
                 "AND b.fact_id<>a.fact_id JOIN facts f ON f.id=b.fact_id "
                 f"WHERE a.fact_id=? AND f.invalid_at IS NULL AND f.source<>'memfs' "
+                f"AND f.archived_at='' "
                 f"AND f.kind IN ({marks}) "
                 "GROUP BY f.id, f.topic, f.kind, f.text "
                 "ORDER BY shared DESC, f.id DESC LIMIT ?",
@@ -4307,7 +4383,8 @@ def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
             "SELECT f.id, f.topic, f.kind, f.text FROM fact_link l "
             "JOIN facts f ON f.id=CASE WHEN l.src_id=? THEN l.dst_id ELSE l.src_id END "
             f"WHERE (l.src_id=? OR l.dst_id=?) AND l.invalid_at IS NULL "
-            f"AND f.invalid_at IS NULL AND f.source<>'memfs' AND f.kind IN ({marks}) "
+            f"AND f.invalid_at IS NULL AND f.source<>'memfs' AND f.archived_at='' "
+            f"AND f.kind IN ({marks}) "
             f"ORDER BY l.confidence DESC, l.id DESC LIMIT ?",
             (int(fact_id), int(fact_id), int(fact_id), *kinds, int(limit))):
         add(r, "link")
@@ -4320,7 +4397,8 @@ def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
                     con, vec, fact.get("kind") or "fact",
                     limit=max(4, int(limit) // 2), exclude_id=int(fact_id)):
                 r = con.execute("SELECT id, topic, kind, text FROM facts WHERE id=? "
-                                "AND invalid_at IS NULL AND source<>'memfs'",
+                                "AND invalid_at IS NULL AND source<>'memfs' "
+                                "AND archived_at=''",
                                 (int(cand["id"]),)).fetchone()
                 if r is not None and (r["kind"] or "") in CONSOLIDATE_KINDS:
                     add(r, "vector")
@@ -4365,6 +4443,9 @@ async def _llm_consolidate_fact(fact_id: int, dry_run: bool = False) -> dict:
         if row is None:
             return {"status": "skipped", "reason": "факт не найден", "applied": False}
         fact = dict(row)
+        if (fact.get("archived_at") or ""):
+            return {"status": "skipped", "reason": "факт в архиве",
+                    "applied": False}
         if fact.get("invalid_at"):
             return {"status": "skipped", "reason": "факт уже погашен", "applied": False}
         if (fact.get("kind") or "") not in CONSOLIDATE_KINDS:
@@ -4425,7 +4506,7 @@ async def _llm_consolidate_fact(fact_id: int, dry_run: bool = False) -> dict:
     try:
         with _lock:
             fresh = con.execute("SELECT * FROM facts WHERE id=?", (int(fact_id),)).fetchone()
-            if fresh is None or fresh["invalid_at"]:
+            if fresh is None or fresh["invalid_at"] or fresh["archived_at"]:
                 return {**base, "status": "skipped", "operation": operation,
                         "effective_operation": "NOOP", "confidence": round(confidence, 3),
                         "reason": "факт изменился во время вызова LLM", "applied": False}
@@ -4434,7 +4515,8 @@ async def _llm_consolidate_fact(fact_id: int, dry_run: bool = False) -> dict:
             if valid:
                 cm = ",".join("?" * len(valid))
                 live = {int(r["id"]) for r in con.execute(
-                    f"SELECT id FROM facts WHERE id IN ({cm}) AND invalid_at IS NULL",
+                    f"SELECT id FROM facts WHERE id IN ({cm}) AND invalid_at IS NULL "
+                    "AND archived_at=''",
                     tuple(sorted(valid)))}
             targets = [x for x in targets if x in live]
             keep_ids = [x for x in keep_ids if x in live]
@@ -4581,9 +4663,11 @@ def _llm_enqueue_fact(fact_id: int) -> int:
         return 0
     con = _conn()
     try:
-        row = con.execute("SELECT id, kind, source, invalid_at FROM facts WHERE id=?",
+        row = con.execute("SELECT id, kind, source, invalid_at, archived_at FROM facts "
+                          "WHERE id=?",
                           (int(fact_id),)).fetchone()
-        if (row is None or row["invalid_at"] or (row["source"] or "") == "memfs"
+        if (row is None or row["invalid_at"] or row["archived_at"]
+                or (row["source"] or "") == "memfs"
                 or (row["kind"] or "") not in CONSOLIDATE_KINDS):
             return 0
         if con.execute("SELECT 1 FROM llm_job WHERE kind='consolidate' AND fact_id=? LIMIT 1",
@@ -4621,7 +4705,7 @@ def _llm_dream_pick(con: sqlite3.Connection) -> dict | None:
     topics = []
     for r in con.execute(
             f"SELECT topic, count(*) c FROM facts WHERE invalid_at IS NULL "
-            f"AND source<>'memfs' AND kind IN ({marks}) "
+            f"AND source<>'memfs' AND archived_at='' AND kind IN ({marks}) "
             f"GROUP BY topic HAVING count(*)>=2 ORDER BY topic",
             kinds):
         topics.append((str(r["topic"] or "general"), int(r["c"])))
@@ -4640,7 +4724,7 @@ def _llm_dream_pick(con: sqlite3.Connection) -> dict | None:
         offset = 0
     rows = [dict(r) for r in con.execute(
         f"SELECT id, topic, kind, text FROM facts WHERE invalid_at IS NULL "
-        f"AND source<>'memfs' AND kind IN ({marks}) AND topic=? "
+        f"AND source<>'memfs' AND archived_at='' AND kind IN ({marks}) AND topic=? "
         f"ORDER BY id LIMIT ? OFFSET ?",
         (*kinds, chosen, LLM_DREAM_BATCH, offset))]
     if len(rows) < 2:
@@ -4648,7 +4732,7 @@ def _llm_dream_pick(con: sqlite3.Connection) -> dict | None:
         offset = 0
         rows = [dict(r) for r in con.execute(
             f"SELECT id, topic, kind, text FROM facts WHERE invalid_at IS NULL "
-            f"AND source<>'memfs' AND kind IN ({marks}) AND topic=? "
+            f"AND source<>'memfs' AND archived_at='' AND kind IN ({marks}) AND topic=? "
             f"ORDER BY id LIMIT ? OFFSET 0",
             (*kinds, chosen, LLM_DREAM_BATCH))]
     if len(rows) < 2:
@@ -5182,30 +5266,36 @@ async def health():
     con = _conn()
     try:
         facts = con.execute("SELECT COUNT(*) c FROM facts").fetchone()["c"]
-        pinned = con.execute("SELECT COUNT(*) c FROM facts WHERE pinned=1").fetchone()["c"]
+        archived = con.execute(
+            "SELECT COUNT(*) c FROM facts WHERE archived_at<>''").fetchone()["c"]
+        pinned = con.execute(
+            "SELECT COUNT(*) c FROM facts WHERE pinned=1 AND archived_at=''").fetchone()["c"]
         # Протухшее и просроченное ревью — два разных счётчика: первое уже не
         # выдаётся, второе ещё выдаётся, но просит внимания. Смешивать их нельзя,
         # иначе «память гниёт» не отличить от «память работает».
         now_iso = _now()
         expired = con.execute(
             "SELECT COUNT(*) c FROM facts "
-            "WHERE expires_at IS NOT NULL AND expires_at<>'' AND expires_at <= ?",
+            "WHERE expires_at IS NOT NULL AND expires_at<>'' AND expires_at <= ? "
+            "AND archived_at=''",
             (now_iso,),
         ).fetchone()["c"]
         due_review = con.execute(
             "SELECT COUNT(*) c FROM facts WHERE review_after IS NOT NULL AND review_after<>'' "
-            "AND review_after <= ? AND invalid_at IS NULL",
+            "AND review_after <= ? AND invalid_at IS NULL AND archived_at=''",
             (now_iso,),
         ).fetchone()["c"]
         with_ttl = con.execute(
-            "SELECT COUNT(*) c FROM facts WHERE expires_at IS NOT NULL AND expires_at<>''"
+            "SELECT COUNT(*) c FROM facts WHERE expires_at IS NOT NULL AND expires_at<>'' "
+            "AND archived_at=''"
         ).fetchone()["c"]
         # Сущности: сколько строк и сколько фактов ещё не индексировано.
         # entities_pending > 0 после деплоя — норма до первого бэкфилла.
         try:
             ent_rows = con.execute("SELECT COUNT(*) c FROM fact_entity").fetchone()["c"]
             entities_pending = con.execute(
-                "SELECT COUNT(*) c FROM facts WHERE ent_at IS NULL").fetchone()["c"]
+                "SELECT COUNT(*) c FROM facts WHERE ent_at IS NULL "
+                "AND archived_at=''").fetchone()["c"]
         except DB_ERRORS:
             ent_rows = entities_pending = None
     finally:
@@ -5216,6 +5306,8 @@ async def health():
     return {
         "ok": True,
         "facts": facts,
+        "active": int(facts) - int(archived),
+        "archived": archived,
         "pinned": pinned,
         "expired": expired,
         "due_review": due_review,
@@ -5251,11 +5343,16 @@ def stats(topics: int | None = Query(None)):
     con = _conn()
     try:
         total = int(con.execute("SELECT count(*) c FROM facts").fetchone()["c"])
+        archived = int(con.execute(
+            "SELECT count(*) c FROM facts WHERE archived_at<>''").fetchone()["c"])
         pinned = int(con.execute(
-            "SELECT count(*) c FROM facts WHERE pinned=1").fetchone()["c"])
+            "SELECT count(*) c FROM facts WHERE pinned=1 AND archived_at=''").fetchone()["c"])
         rows = con.execute(
-            "SELECT topic, count(*) c FROM facts GROUP BY topic "
+            "SELECT topic, count(*) c FROM facts WHERE archived_at='' GROUP BY topic "
             "ORDER BY count(*) DESC").fetchall()
+        archived_rows = con.execute(
+            "SELECT topic, count(*) c FROM facts WHERE archived_at<>'' GROUP BY topic"
+        ).fetchall()
     finally:
         con.close()
     limit = 40 if topics is None else int(topics)
@@ -5263,8 +5360,11 @@ def stats(topics: int | None = Query(None)):
     return {
         "ok": True,
         "facts": total,
+        "active": total - archived,
+        "archived": archived,
         "pinned": pinned,
         "topics": [[row["topic"], int(row["c"])] for row in shown],
+        "topics_archived": [[row["topic"], int(row["c"])] for row in archived_rows],
         "topics_total": len(rows),
         "topics_shown": len(shown),
     }
@@ -5531,13 +5631,18 @@ async def ingest_stats():
             "SELECT COUNT(*) c FROM ingest_queue WHERE state IN ('new','running')"
         ).fetchone()["c"]
         kinds = {r["kind"]: r["c"] for r in con.execute(
-            "SELECT kind, COUNT(*) c FROM facts GROUP BY kind ORDER BY c DESC")}
+            "SELECT kind, COUNT(*) c FROM facts WHERE archived_at='' "
+            "GROUP BY kind ORDER BY c DESC")}
+        kinds_archived = {r["kind"]: r["c"] for r in con.execute(
+            "SELECT kind, COUNT(*) c FROM facts WHERE archived_at<>'' "
+            "GROUP BY kind ORDER BY c DESC")}
         bad = con.execute(
             "SELECT id, err FROM ingest_queue WHERE state='error' ORDER BY id DESC LIMIT 5"
         ).fetchall()
     finally:
         con.close()
     return {"ok": True, "queue": queue, "depth": depth, "facts_by_kind": kinds,
+            "archived_by_kind": kinds_archived,
             "last_errors": [dict(r) for r in bad]}
 
 
@@ -5549,7 +5654,9 @@ async def reindex(limit: int = Query(100000, ge=1, le=1000000),
     После смены модели эмбеддера старые векторы несовместимы с новыми, поэтому
     инкрементальный режим запрещён: иначе в `fact_vec` окажутся два пространства
     и выдача станет мусорной. `force` стирает векторы и считает заново, заодно
-    обновляя записанную модель.
+    обновляя записанную модель. Архивные факты в индекс не попадают: их не
+    ищут каналы выдачи и не сравнивает дедупликация. После POST /restore
+    запись снова активна, и её вектор досчитает обычный POST /reindex.
     """
     global EMBED_MISMATCH
     if EMBED_MISMATCH and not force:
@@ -5582,8 +5689,9 @@ async def reindex(limit: int = Query(100000, ge=1, le=1000000),
         missing_only = _vec_ready and not force
         trace_marks = ",".join("?" * len(TRACE_KINDS))
         sql = ("SELECT * FROM facts WHERE id NOT IN (SELECT fact_id FROM fact_vec) "
-               f"AND kind NOT IN ({trace_marks}) ORDER BY id LIMIT ?" if missing_only
-               else "SELECT * FROM facts ORDER BY id LIMIT ?")
+               f"AND kind NOT IN ({trace_marks}) AND archived_at='' "
+               "ORDER BY id LIMIT ?" if missing_only
+               else "SELECT * FROM facts WHERE archived_at='' ORDER BY id LIMIT ?")
         params: tuple = ((*sorted(TRACE_KINDS), limit) if missing_only else (limit,))
         rows = [dict(r) for r in con.execute(sql, params)]
     finally:
@@ -5609,8 +5717,19 @@ def entity_backfill(batch: int = Query(500, ge=50, le=5000),
 
 
 def _valid_now(fact, as_of: str = "", include_superseded: bool = False,
-               include_expired: bool = False, now: str = "") -> bool:
+               include_expired: bool = False, now: str = "",
+               include_archived: bool = False) -> bool:
     """Действует ли факт: сейчас, на дату as_of, или вообще когда-либо."""
+    # Архив — отдельное от валидности состояние: запись могла быть верной,
+    # но пользователь убрал её из рабочей памяти. include_superseded/as_of
+    # историю открывают, а архив — только явный include_archived.
+    if not include_archived:
+        try:
+            arch = fact["archived_at"]
+        except (IndexError, KeyError):
+            arch = ""
+        if arch:
+            return False
     if include_superseded:
         return True
     # fact приходит и Row, и dict — обращение к отсутствующей колонке бросает
@@ -5632,7 +5751,8 @@ def _valid_now(fact, as_of: str = "", include_superseded: bool = False,
 
 def _ent_channel(con: sqlite3.Connection, q: str, limit: int, skip_f: str,
                  valid_f: str, exp_f: str, vpar: tuple, epar: tuple,
-                 max_df: int = ENT_MAX_DF) -> tuple[dict[int, float], int]:
+                 max_df: int = ENT_MAX_DF,
+                 arch_f: str = "") -> tuple[dict[int, float], int]:
     """Сущности запроса → {fact_id: суммарный вес}; возвращает (хиты, ключей).
 
     Это третий канал рядом с FTS и вектором. Нужен ровно для того, что FTS
@@ -5654,7 +5774,7 @@ def _ent_channel(con: sqlite3.Connection, q: str, limit: int, skip_f: str,
     cur = con.execute(
         "SELECT fe.fact_id, SUM(fe.weight) AS w FROM fact_entity fe "
         "JOIN facts f ON f.id=fe.fact_id "
-        f"WHERE fe.entity IN ({ph}) AND fe.weight > 0" + skip_f + valid_f + exp_f +
+        f"WHERE fe.entity IN ({ph}) AND fe.weight > 0" + skip_f + valid_f + exp_f + arch_f +
         " GROUP BY fe.fact_id ORDER BY w DESC, max(f.updated_at) DESC LIMIT ?",
         (*keys, *vpar, *epar, limit * 3),
     )
@@ -5686,6 +5806,7 @@ async def _recall_run(
     as_of: str = "",
     include_superseded: bool = False,
     include_expired: bool = False,
+    include_archived: bool = False,
     track_hits: bool = True,
     layered: bool = LAYER_MODE_DEFAULT,
     chat_max_chars: int = CHAT_MAX_CHARS,
@@ -5729,6 +5850,11 @@ async def _recall_run(
     else:
         valid_f = " AND f.invalid_at IS NULL"
         valid_b = " AND invalid_at IS NULL"
+    # Архив скрыт по умолчанию во всех каналах. Флаг include_archived снимает
+    # только эту проверку: погашенные и протухшие архивные записи по-прежнему
+    # требуют include_superseded/include_expired.
+    arch_f = "" if include_archived else " AND f.archived_at=''"
+    arch_b = "" if include_archived else " AND archived_at=''"
     # Протухшее не отдаётся по умолчанию. TTL — обещание «через N дней этого
     # не будет в контексте»; если фильтра нет, TTL превращается в декорацию.
     # Пустая строка трактуется как «бессрочно»: COALESCE в INSERT её не пишет,
@@ -5772,6 +5898,7 @@ async def _recall_run(
                         f"SELECT f.*, ({rank_sql}) AS score "
                         "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
                         "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
+                        arch_f +
                         " ORDER BY score DESC, f.id LIMIT ?",
                         (*rank_params, match, *vpar_f, *epar_f, cand_limit),
                     )
@@ -5780,6 +5907,7 @@ async def _recall_run(
                         "SELECT f.*, ts_rank_cd(fs.document, to_tsquery('simple', ?)) AS score "
                         "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
                         "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
+                        arch_f +
                         " ORDER BY score DESC, f.id LIMIT ?",
                         (match, match, *vpar_f, *epar_f, cand_limit),
                     )
@@ -5787,7 +5915,8 @@ async def _recall_run(
                 cur = con.execute(
                     "SELECT f.*, bm25(facts_fts) AS score FROM facts_fts "
                     "JOIN facts f ON f.id=facts_fts.rowid "
-                    "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f + " ORDER BY score LIMIT ?",
+                    "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f + arch_f +
+                    " ORDER BY score LIMIT ?",
                     (match, *vpar_f, *epar_f, max(limit * 3, POOL_MIN)),
                 )
             if BACKEND == "postgres" and PG_BM25_RERANK:
@@ -5818,7 +5947,7 @@ async def _recall_run(
             pool = max(limit * 3, POOL_MIN)
             cap = max(1, math.ceil(pool * EMPTY_KIND_CAP))
             cur = con.execute(
-                "SELECT * FROM facts WHERE 1=1" + skip_b + valid_b + exp_b +
+                "SELECT * FROM facts WHERE 1=1" + skip_b + valid_b + exp_b + arch_b +
                 " ORDER BY pinned DESC, priority DESC, hits DESC, updated_at DESC LIMIT ?",
                 (*vpar_b, *epar_b, max(pool * 8, 400)),
             )
@@ -5865,6 +5994,7 @@ async def _recall_run(
                         "SELECT f.*, ts_rank_cd(fs.document, to_tsquery('simple', ?)) AS score "
                         "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
                         "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
+                        arch_f +
                         " ORDER BY score DESC, f.id LIMIT ?",
                         (rmatch, rmatch, *vpar_f, *epar_f, max(limit * 2, POOL_MIN)),
                     )
@@ -5885,7 +6015,7 @@ async def _recall_run(
                     rmatch = " OR ".join(f'"{t}"' for t in rare)
                     cur = con.execute(
                         "SELECT f.* FROM facts_fts JOIN facts f ON f.id=facts_fts.rowid "
-                        "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f +
+                        "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f + arch_f +
                         " ORDER BY bm25(facts_fts) LIMIT ?",
                         (rmatch, *vpar_f, *epar_f, max(limit * 2, POOL_MIN)),
                     )
@@ -5936,7 +6066,8 @@ async def _recall_run(
                         fr = con.execute("SELECT * FROM facts WHERE id=?", (fid,)).fetchone()
                         if fr and (show_traces or fr["kind"] not in TRACE_KINDS) \
                                 and _valid_now(fr, as_of, include_superseded,
-                                               include_expired, effective_now):
+                                               include_expired, effective_now,
+                                               include_archived):
                             merged[fid] = [dict(fr), vec_w / (RRF_K + rank)]
                     finally:
                         con.close()
@@ -5948,7 +6079,7 @@ async def _recall_run(
         con = _conn()
         try:
             ent_map, _ent_keys = _ent_channel(con, q, limit, skip_f, valid_f, exp_f,
-                                              vpar_f, epar_f)
+                                              vpar_f, epar_f, arch_f=arch_f)
             for rank, (fid, _w) in enumerate(ent_map.items()):
                 if fid in merged:
                     merged[fid][1] += ent_w / (RRF_K + rank)
@@ -5979,7 +6110,8 @@ async def _recall_run(
                     fr = con.execute("SELECT * FROM facts WHERE id=?", (fid,)).fetchone()
                     if fr and (show_traces or fr["kind"] not in TRACE_KINDS) \
                             and _valid_now(fr, as_of, include_superseded,
-                                           include_expired, effective_now):
+                                           include_expired, effective_now,
+                                           include_archived):
                         merged[fid] = [dict(fr), graph_w / (RRF_K + rank)]
                         graph_meta[fid] = _hop
                 graph_hits += 1
@@ -6144,6 +6276,9 @@ async def _recall_run(
                 "expires_at": fact.get("expires_at") or "",
                 "review_after": fact.get("review_after") or "",
                 "verified_at": fact.get("verified_at") or "",
+                # Непусто только при include_archived=true: обычная выдача
+                # архив не показывает.
+                "archived_at": fact.get("archived_at") or "",
                 "stale": bool(fact.get("review_after")
                               and fact.get("review_after") <= now),
                 "duplicate_count": fact.get("duplicate_count") or 0,
@@ -6293,6 +6428,7 @@ async def recall(
     as_of: str = Query("", max_length=40),
     include_superseded: bool = Query(False),
     include_expired: bool = Query(False),
+    include_archived: bool = Query(False),
     track_hits: bool = Query(True),
     chat_max_chars: int = Query(CHAT_MAX_CHARS, ge=0, le=4000),
 ):
@@ -6307,6 +6443,7 @@ async def recall(
                              traces=traces, as_of=as_of,
                              include_superseded=include_superseded,
                              include_expired=include_expired,
+                             include_archived=include_archived,
                              chat_max_chars=chat_max_chars,
                              track_hits=track_hits)
 
@@ -6435,7 +6572,8 @@ async def episode(
     con = _conn()
     try:
         row = con.execute(
-            "SELECT id, episode_id, source_path, source_line, topic FROM facts WHERE id=?",
+            "SELECT id, episode_id, source_path, source_line, topic FROM facts "
+            "WHERE id=? AND archived_at=''",
             (id,),
         ).fetchone()
         if not row:
@@ -6450,6 +6588,7 @@ async def episode(
         rows = con.execute(
             f"SELECT id, text, topic, kind, source_path, source_line, created_at "
             f"FROM facts WHERE {where} AND id<>? AND invalid_at IS NULL "
+            f"AND archived_at='' "
             f"AND (expires_at IS NULL OR expires_at='' OR expires_at>?) "
             f"ORDER BY ABS(source_line-?), source_line, id LIMIT ?",
             (*args, id, _now(), line, limit),
@@ -6475,6 +6614,7 @@ async def context(
     pinned_only: bool = False,
     include_superseded: bool = False,
     include_expired: bool = False,
+    include_archived: bool = False,
     traces: bool = False,
 ):
     """Постоянный блок «что известно» — только живое и содержательное.
@@ -6493,6 +6633,8 @@ async def context(
     if not include_expired:
         conds.append("(expires_at IS NULL OR expires_at='' OR expires_at>?)")
         args.append(_now())
+    if not include_archived:
+        conds.append("archived_at=''")
     if not traces and TRACE_KINDS:
         marks = ",".join("?" * len(TRACE_KINDS))
         conds.append(f"kind NOT IN ({marks})")
@@ -6559,6 +6701,7 @@ async def source(
     path: str = Query(..., min_length=3, max_length=512),
     limit: int = Query(200, ge=1, le=2000),
     max_chars: int = Query(250, ge=60, le=8000),
+    include_archived: bool = Query(False),
 ):
     """Все живые чанки одного файла по порядку строк.
 
@@ -6568,15 +6711,17 @@ async def source(
     """
     con = _conn()
     try:
+        arch_cond = "" if include_archived else "AND archived_at='' "
         rows = con.execute(
             "SELECT id, text, topic, kind, source_line, created_at FROM facts "
             "WHERE source_path=? AND invalid_at IS NULL "
-            "AND (expires_at IS NULL OR expires_at='' OR expires_at>?) "
+            "AND (expires_at IS NULL OR expires_at='' OR expires_at>?) " + arch_cond +
             "ORDER BY source_line, id LIMIT ?",
             (path, _now(), limit),
         ).fetchall()
         total = con.execute(
-            "SELECT count(*) FROM facts WHERE source_path=? AND invalid_at IS NULL",
+            "SELECT count(*) FROM facts WHERE source_path=? AND invalid_at IS NULL "
+            + arch_cond,
             (path,),
         ).fetchone()[0]
     finally:
@@ -6635,7 +6780,7 @@ async def source_version(path: str = Query(..., min_length=3, max_length=512),
     try:
         old = [dict(r) for r in con.execute(
             "SELECT id, source_line, hits, pinned FROM facts "
-            "WHERE source_path=? AND invalid_at IS NULL", (path,))]
+            "WHERE source_path=? AND invalid_at IS NULL AND archived_at=''", (path,))]
     finally:
         con.close()
 
@@ -6740,13 +6885,17 @@ def verify(body: VerifyIn):
     try:
         with _lock:
             for fid in body.ids:
-                row = con.execute("SELECT kind, invalid_at, source FROM facts WHERE id=?",
-                                  (int(fid),)).fetchone()
+                row = con.execute(
+                    "SELECT kind, invalid_at, source, archived_at FROM facts WHERE id=?",
+                    (int(fid),)).fetchone()
                 if not row:
                     continue
                 if (row["source"] or "") == "memfs":
                     raise HTTPException(409, {"code": "memfs_owned",
                                               "message": "memfs fact is owned by markdown"})
+                if (row["archived_at"] or ""):
+                    raise HTTPException(409, {"code": "archived",
+                                              "message": "fact is archived; POST /restore first"})
                 if action == "confirm":
                     con.execute(
                         "UPDATE facts SET verified_at=?, "
@@ -6783,7 +6932,8 @@ def source_verify(path: str = Query(..., min_length=3, max_length=512),
     try:
         rows = con.execute(
             "SELECT id, kind, source_hash FROM facts "
-            "WHERE source_path=? AND invalid_at IS NULL", (path,)).fetchall()
+            "WHERE source_path=? AND invalid_at IS NULL AND archived_at=''",
+            (path,)).fetchall()
         with _lock:
             for row in rows:
                 if (row["source_hash"] or "") != digest:
@@ -6818,7 +6968,11 @@ def history(path: str = Query(..., min_length=3, max_length=512),
                 (row["id"],)).fetchone()["c"]
             row["chunks_live"] = con.execute(
                 "SELECT count(*) c FROM version_chunk vc JOIN facts f ON f.id=vc.fact_id "
-                "WHERE vc.version_id=? AND f.invalid_at IS NULL",
+                "WHERE vc.version_id=? AND f.invalid_at IS NULL AND f.archived_at=''",
+                (row["id"],)).fetchone()["c"]
+            row["chunks_archived"] = con.execute(
+                "SELECT count(*) c FROM version_chunk vc JOIN facts f ON f.id=vc.fact_id "
+                "WHERE vc.version_id=? AND f.archived_at<>''",
                 (row["id"],)).fetchone()["c"]
         rollback = _rollback_marker(con, path)
     finally:
@@ -6943,17 +7097,23 @@ def rollback(path: str = Query(..., min_length=3, max_length=512),
         line_map = {int(c["source_line"]): int(c["id"]) for c in target_chunks
                     if int(c["source_line"] or 0) > 0}
         cur_chunks = [dict(r) for r in con.execute(
-            "SELECT id, source_line FROM facts WHERE source_path=? AND invalid_at IS NULL",
+            "SELECT id, source_line FROM facts WHERE source_path=? AND invalid_at IS NULL "
+            "AND archived_at=''",
             (path,))]
         stamp = _now()
-        restored = superseded = 0
+        restored = superseded = skipped_archived = 0
         with _lock:
             for chunk in target_chunks:
+                # Архив — защищённое состояние: откат версии не воскрешает
+                # архивный чанк молча, его возвращает только POST /restore.
+                if (chunk.get("archived_at") or ""):
+                    skipped_archived += 1
+                    continue
                 con.execute(
                     "UPDATE facts SET invalid_at=NULL, superseded_by=NULL, "
                     "valid_from=?, verified_at=?, "
                     "review_after=COALESCE(NULLIF(?,''), review_after), "
-                    "revision_count=revision_count+1 WHERE id=?",
+                    "revision_count=revision_count+1 WHERE id=? AND archived_at=''",
                     (stamp, stamp, _review_reset(chunk.get("kind") or "skill", stamp),
                      int(chunk["id"])))
                 restored += 1
@@ -6975,6 +7135,7 @@ def rollback(path: str = Query(..., min_length=3, max_length=512),
     finally:
         con.close()
     return {"ok": True, "path": path, "restored": restored, "superseded": superseded,
+            "skipped_archived": skipped_archived,
             "version_id": version["id"], "prev_version_id": version["prev_id"],
             "hash": target["hash"], "as_of": as_of or "",
             "note": "восстановлено в памяти; файл на диске не менялся, индексатор "
@@ -7083,7 +7244,8 @@ def _mf_readonly_files(con, docs: dict[str, str] | None = None) -> dict[str, str
     try:
         rows = con.execute(
             "SELECT id, topic, text, kind, source_path, created_at FROM facts "
-            "WHERE source<>'memfs' AND invalid_at IS NULL ORDER BY topic, id").fetchall()
+            "WHERE source<>'memfs' AND invalid_at IS NULL AND archived_at='' "
+            "ORDER BY topic, id").fetchall()
     except DB_ERRORS:
         rows = []
     inbox: dict[str, list[str]] = {}
@@ -8258,7 +8420,7 @@ def timeline_get(id: int = Query(..., ge=1)):
         if ids:
             marks = ",".join("?" * len(ids))
             frows = con.execute(
-                f"SELECT id,topic,kind,text,invalid_at,expires_at FROM facts "
+                f"SELECT id,topic,kind,text,invalid_at,expires_at,archived_at FROM facts "
                 f"WHERE id IN ({marks}) ORDER BY id", tuple(ids)).fetchall()
             now = _now()
             for fr in frows:
@@ -8266,8 +8428,10 @@ def timeline_get(id: int = Query(..., ge=1)):
                 facts.append({
                     "id": int(fr["id"]), "topic": fr["topic"], "kind": fr["kind"],
                     "text": _shorten(fr["text"], 240),
-                    "live": (not fr["invalid_at"]) and (not exp or exp > now),
-                    "invalid_at": fr["invalid_at"], "expires_at": fr["expires_at"]})
+                    "live": ((not fr["invalid_at"]) and (not exp or exp > now)
+                             and not (fr["archived_at"] or "")),
+                    "invalid_at": fr["invalid_at"], "expires_at": fr["expires_at"],
+                    "archived_at": fr["archived_at"] or ""})
     finally:
         con.close()
     return {"ok": True, "event": event, "facts": facts}
@@ -8385,8 +8549,11 @@ def doctor():
     con = _conn()
     try:
         facts = con.execute("SELECT count(*) c FROM facts").fetchone()["c"]
-        live = con.execute("SELECT count(*) c FROM facts WHERE invalid_at IS NULL"
-                          ).fetchone()["c"]
+        archived = con.execute(
+            "SELECT count(*) c FROM facts WHERE archived_at<>''").fetchone()["c"]
+        live = con.execute(
+            "SELECT count(*) c FROM facts WHERE invalid_at IS NULL "
+            "AND archived_at=''").fetchone()["c"]
         keys = con.execute("SELECT count(*) c FROM fact_keys").fetchone()["c"]
         fts = (facts if BACKEND == "postgres" else
                con.execute("SELECT count(*) c FROM facts_fts").fetchone()["c"])
@@ -8422,7 +8589,8 @@ def doctor():
         by_path: dict[str, set] = {}
         for row in con.execute(
                 "SELECT source_path path, source_hash hash FROM facts "
-                "WHERE invalid_at IS NULL AND coalesce(source_path,'')<>'' "
+                "WHERE invalid_at IS NULL AND archived_at='' "
+                "AND coalesce(source_path,'')<>'' "
                 "AND coalesce(source_hash,'')<>'' GROUP BY 1,2"):
             by_path.setdefault(row["path"], set()).add(row["hash"] or "")
         broken = []
@@ -8439,7 +8607,8 @@ def doctor():
         # чанков, и все начинаются с той же строки — это норма, не дубль.
         dup_text = con.execute(
             "SELECT count(*) c FROM (SELECT source_path, text FROM facts "
-            "WHERE invalid_at IS NULL AND coalesce(source_path,'')<>'' "
+            "WHERE invalid_at IS NULL AND archived_at='' "
+            "AND coalesce(source_path,'')<>'' "
             "GROUP BY 1,2 HAVING count(*)>1)"
         ).fetchone()["c"]
         add("dup_text", dup_text == 0,
@@ -8456,10 +8625,15 @@ def doctor():
 
         due = con.execute(
             "SELECT count(*) c FROM facts WHERE invalid_at IS NULL "
+            "AND archived_at='' "
             "AND coalesce(review_after,'')<>'' AND review_after<=?",
             (_now(),)).fetchone()["c"]
         add("review", True, f"просрочено перепроверить: {due} из {live}",
             "GET /stale — список, POST /verify confirm|outdated — решение", False)
+        add("archive", True,
+            f"в архиве {archived}, активных {facts - archived}",
+            "архив не участвует в recall/dedupe/maintenance; "
+            "вернуть: POST /restore, стереть навсегда: DELETE /forget", False)
 
         size_mb = 0
         if BACKEND == "postgres":
@@ -8474,7 +8648,8 @@ def doctor():
                 size_mb = round(os.path.getsize(DB_PATH) / (1024 * 1024), 1)
             except OSError:
                 pass
-        add("size", True, f"база {size_mb} МБ, фактов {facts}, живых {live}",
+        add("size", True,
+            f"база {size_mb} МБ, фактов {facts}, живых {live}, в архиве {archived}",
             "рост базы — очередь и следы хода: смотреть /health прошлых дней", False)
     finally:
         con.close()
@@ -8640,6 +8815,7 @@ def maintenance_status(limit: int = Query(10, ge=1, le=100)):
                 item["actions"] = {}
             rows.append(item)
         due = con.execute("SELECT count(*) c FROM facts WHERE invalid_at IS NULL "
+                          "AND archived_at='' "
                           "AND coalesce(review_after,'')<>'' AND review_after<=?",
                           (_now(),)).fetchone()["c"]
     finally:
@@ -8709,18 +8885,27 @@ def links(id: int = Query(..., ge=1), limit: int = Query(50, ge=1, le=200)):
     """Связи записи в обе стороны."""
     con = _conn()
     try:
+        center = con.execute("SELECT archived_at FROM facts WHERE id=?",
+                             (int(id),)).fetchone()
+        if center is not None and (center["archived_at"] or ""):
+            return {"ok": True, "id": int(id), "count": 0, "links": []}
         rows = [dict(r) for r in con.execute(
             "SELECT * FROM fact_link WHERE invalid_at IS NULL "
             "AND (src_id=? OR dst_id=?) ORDER BY confidence DESC, id DESC LIMIT ?",
             (int(id), int(id), limit))]
+        shown = []
         for row in rows:
             other = int(row["dst_id"]) if int(row["src_id"]) == int(id) else int(row["src_id"])
-            fact = con.execute("SELECT id, topic, text FROM facts WHERE id=?",
+            fact = con.execute("SELECT id, topic, text, archived_at FROM facts WHERE id=?",
                                (other,)).fetchone()
+            if fact is not None and (fact["archived_at"] or ""):
+                continue
             row["direction"] = "out" if int(row["src_id"]) == int(id) else "in"
             row["other"] = {"id": other,
                             "topic": (fact["topic"] if fact else ""),
                             "text": ((fact["text"] or "")[:160] if fact else "")}
+            shown.append(row)
+        rows = shown
     finally:
         con.close()
     return {"ok": True, "id": int(id), "count": len(rows), "links": rows}
@@ -8739,12 +8924,17 @@ def related(id: int = Query(..., ge=1), limit: int = Query(10, ge=1, le=100),
     params.append(limit)
     con = _conn()
     try:
+        center = con.execute("SELECT archived_at FROM facts WHERE id=?",
+                             (int(id),)).fetchone()
+        if center is not None and (center["archived_at"] or ""):
+            return {"ok": True, "id": int(id), "count": 0, "items": []}
         items = []
         for row in con.execute(sql, tuple(params)):
             row = dict(row)
             other = int(row["dst_id"]) if int(row["src_id"]) == int(id) else int(row["src_id"])
             fact = con.execute(
-                "SELECT id, topic, kind, text FROM facts WHERE id=? AND invalid_at IS NULL",
+                "SELECT id, topic, kind, text FROM facts WHERE id=? "
+                "AND invalid_at IS NULL AND archived_at=''",
                 (other,)).fetchone()
             if fact is None:
                 continue
@@ -8779,12 +8969,14 @@ def conflicts(limit: int = Query(20, ge=1, le=200),
         items = []
         for row in rows:
             facts = {int(r["id"]): dict(r) for r in con.execute(
-                "SELECT id, topic, kind, text, invalid_at FROM facts WHERE id IN (?,?)",
+                "SELECT id, topic, kind, text, invalid_at, archived_at FROM facts "
+                "WHERE id IN (?,?)",
                 (int(row["fact_a"]), int(row["fact_b"])))}
             a, b = facts.get(int(row["fact_a"])), facts.get(int(row["fact_b"]))
             if not a or not b:
                 continue
-            if wanted == "open" and (a["invalid_at"] or b["invalid_at"]):
+            if wanted == "open" and (a["invalid_at"] or b["invalid_at"]
+                                     or a["archived_at"] or b["archived_at"]):
                 continue
             link = con.execute(
                 "SELECT id FROM fact_link WHERE kind='contradicts' AND "
@@ -9092,8 +9284,12 @@ def graph_path(src: int = Query(..., ge=1), dst: int = Query(..., ge=1),
 
 @app.get("/graph/facts", dependencies=[Depends(require_token)])
 def graph_facts(id: int = Query(..., ge=1), limit: int = Query(50, ge=1, le=500),
-                include_invalid: bool = Query(False)):
-    """Факты, связанные с узлом (для сущности — все упоминания)."""
+                include_invalid: bool = Query(False),
+                include_archived: bool = Query(False)):
+    """Факты, связанные с узлом (для сущности — все упоминания).
+
+    Архивные факты скрыты, пока явно не запрошен ``include_archived=true``.
+    """
     con = _conn()
     try:
         info = _graph_node_info(con, [int(id)]).get(int(id))
@@ -9113,10 +9309,12 @@ def graph_facts(id: int = Query(..., ge=1), limit: int = Query(50, ge=1, le=500)
         if not ids:
             return {"ok": True, "id": int(id), "count": 0, "items": []}
         marks = ",".join("?" * len(ids))
-        sql = (f"SELECT id, topic, kind, text, invalid_at, source, updated_at FROM facts "
-               f"WHERE id IN ({marks})")
+        sql = (f"SELECT id, topic, kind, text, invalid_at, source, updated_at, "
+               f"archived_at FROM facts WHERE id IN ({marks})")
         if not include_invalid:
             sql += " AND invalid_at IS NULL"
+        if not include_archived:
+            sql += " AND archived_at=''"
         sql += " LIMIT ?"
         items = []
         for r in con.execute(sql, (*ids, int(limit))):
@@ -9141,7 +9339,7 @@ def graph_stats():
             "GROUP BY kind ORDER BY c DESC")}
         pending = con.execute(
             "SELECT count(*) c FROM facts f LEFT JOIN graph_node gn ON gn.fact_id=f.id "
-            "WHERE gn.id IS NULL AND f.kind NOT IN (?,?,?)",
+            "WHERE gn.id IS NULL AND f.archived_at='' AND f.kind NOT IN (?,?,?)",
             tuple(sorted(TRACE_KINDS))).fetchone()["c"]
         conflicts_open = con.execute(
             "SELECT count(*) c FROM fact_conflict WHERE status='open'").fetchone()["c"]
@@ -9165,7 +9363,7 @@ def stale(limit: int = Query(50, ge=1, le=1000),
     """Живые записи, у которых срок перепроверки прошёл (старые, но не мёртвые)."""
     now = _now()
     where = ("WHERE invalid_at IS NULL AND coalesce(review_after,'')<>'' "
-             "AND review_after <= ?")
+             "AND review_after <= ? AND archived_at=''")
     params: list = [now]
     if topic.strip():
         where += " AND topic LIKE ?"
@@ -9242,6 +9440,7 @@ async def expire(
     try:
         where = (f"kind IN ({marks}) AND pinned=0 "
                  f"AND source<>'memfs' "
+                 f"AND archived_at='' "
                  f"AND (expires_at IS NULL OR expires_at='') AND created_at < ?")
         args = [*kl, cutoff]
         victims = con.execute(
@@ -9271,12 +9470,16 @@ async def pin(id: int, pinned: bool = True):
     con = _conn()
     try:
         with _lock:
-            row = con.execute("SELECT source FROM facts WHERE id=?", (id,)).fetchone()
+            row = con.execute("SELECT source, archived_at FROM facts WHERE id=?",
+                              (id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="no such fact")
             if (row["source"] or "") == "memfs":
                 raise HTTPException(409, {"code": "memfs_owned",
                                           "message": "memfs fact is owned by markdown"})
+            if (row["archived_at"] or ""):
+                raise HTTPException(409, {"code": "archived",
+                                          "message": "fact is archived; POST /restore first"})
             cur = con.execute("UPDATE facts SET pinned=?, updated_at=? WHERE id=?",
                               (1 if pinned else 0, _now(), id))
             con.commit()
@@ -9292,7 +9495,15 @@ async def pin(id: int, pinned: bool = True):
 
 
 @app.delete("/forget", dependencies=[Depends(require_token)])
-async def forget(id: int | None = None, topic: str | None = None):
+async def forget(id: int | None = None, topic: str | None = None,
+                 dry_run: bool = Query(False)):
+    """Жёстко стереть запись или тему. `dry_run=true` только показывает, что уйдёт.
+
+    Это не архив: /forget физически удаляет строки facts и их следы (векторы,
+    ключи, сущности, ссылки, sha) — в том числе уже архивные записи. Обратимая
+    альтернатива — POST /archive; вернуть ошибочно забытое можно только из
+    резервной копии.
+    """
     if id is None and not topic:
         raise HTTPException(status_code=400, detail="give id or topic")
     con = _conn()
@@ -9306,13 +9517,23 @@ async def forget(id: int | None = None, topic: str | None = None):
                 if any((r["source"] or "") == "memfs" for r in rows):
                     raise HTTPException(409, {"code": "memfs_owned",
                                               "message": "memfs fact is owned by markdown"})
+                if dry_run:
+                    return {"ok": True, "dry_run": True, "would_delete": len(ids),
+                            "count": len(ids), "ids": ids[:100],
+                            "truncated": len(ids) > 100}
                 cur = con.execute("DELETE FROM facts WHERE id=?", (id,))
             else:
-                rows = con.execute("SELECT id, source FROM facts WHERE topic=?", (topic,)).fetchall()
+                rows = con.execute(
+                    "SELECT id, source FROM facts WHERE topic=? ORDER BY id",
+                    (topic,)).fetchall()
                 ids = [int(r["id"]) for r in rows]
                 if any((r["source"] or "") == "memfs" for r in rows):
                     raise HTTPException(409, {"code": "memfs_owned",
                                               "message": "memfs fact is owned by markdown"})
+                if dry_run:
+                    return {"ok": True, "dry_run": True, "would_delete": len(ids),
+                            "count": len(ids), "ids": ids[:100],
+                            "truncated": len(ids) > 100}
                 cur = con.execute("DELETE FROM facts WHERE topic=?", (topic,))
             deleted = cur.rowcount
             con.commit()
@@ -9350,7 +9571,226 @@ async def forget(id: int | None = None, topic: str | None = None):
             con.commit()
     finally:
         con.close()
-    return {"ok": True, "deleted": deleted}
+    return {"ok": True, "deleted": deleted, "count": deleted}
+
+
+def _parse_fact_ids(raw) -> list[int]:
+    """Разобрать селектор id в список положительных id без повторов.
+
+    Принимает строку ``"1,2,3"`` (запятая или точка с запятой), одно целое
+    или список целых/строк — чтобы /archive и /restore одинаково работали и из
+    query-параметров, и из JSON-тела.
+    """
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, bool):
+        raise HTTPException(status_code=400, detail="ids: ожидается список id")
+    if isinstance(raw, int):
+        parts = [str(raw)]
+    elif isinstance(raw, str):
+        parts = raw.replace(";", ",").split(",")
+    elif isinstance(raw, (list, tuple, set)):
+        parts = []
+        for item in raw:
+            if isinstance(item, bool):
+                raise HTTPException(status_code=400, detail="ids: ожидается список id")
+            if isinstance(item, int):
+                parts.append(str(item))
+            elif isinstance(item, str):
+                parts.extend(item.replace(";", ",").split(","))
+            else:
+                raise HTTPException(status_code=400, detail="ids: ожидается список id")
+    else:
+        raise HTTPException(status_code=400, detail="ids: ожидается список id")
+    out: list[int] = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            fid = int(part)
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail="ids: ожидается список целых id через запятую") from None
+        if fid < 1:
+            raise HTTPException(status_code=400,
+                                detail="ids: id должны быть положительными")
+        if fid not in out:
+            out.append(fid)
+    return out
+
+
+class ArchiveIn(BaseModel):
+    """JSON-селектор для /archive и /restore (query-параметры тоже работают)."""
+
+    ids: list[int] | int | str | None = None
+    id: int | None = None
+    topic: str = ""
+    dry_run: bool | None = None
+
+
+@app.post("/archive", dependencies=[Depends(require_token)])
+def archive(ids: str = Query("", max_length=8000),
+            id: int | None = None,
+            topic: str = Query("", max_length=200),
+            dry_run: bool = Query(False),
+            body: ArchiveIn | None = None):
+    """Обратимо убрать записи из рабочей памяти; POST /restore вернёт их.
+
+    В отличие от DELETE /forget строки не удаляются: выставляется archived_at,
+    и запись перестаёт участвовать в recall/источнике/дедупликации/уборке.
+    `/forget` по-прежнему стирает физически, в том числе архивные записи.
+    MemFS-факты принадлежат markdown — 409 memfs_owned, как у /forget.
+
+    Селектор: `ids=1,2,3` (или `id=N`, или JSON `{"ids":[1,2]}`), и/или
+    `topic=...` (все активные записи темы, включая погашенные/протухшие;
+    селекторы объединяются). Уже архивные id попадают в `skipped`, отсутствующие
+    — в `missing`. `dry_run=true` ничего не меняет.
+    """
+    id_list = _parse_fact_ids(ids)
+    topic = (topic or "").strip()
+    if id is not None:
+        id_list.extend(_parse_fact_ids(id))
+    if body is not None:
+        id_list.extend(_parse_fact_ids(body.ids))
+        if body.id is not None:
+            id_list.extend(_parse_fact_ids(body.id))
+        if (body.topic or "").strip():
+            topic = body.topic.strip()
+        if body.dry_run is not None:
+            dry_run = bool(body.dry_run)
+    seen_ids: set[int] = set()
+    id_list = [x for x in id_list if not (x in seen_ids or seen_ids.add(x))]
+    if not id_list and not topic:
+        raise HTTPException(status_code=400, detail="give ids or topic")
+    con = _conn()
+    archived = 0
+    targets: list[int] = []
+    skipped: list[int] = []
+    try:
+        with _lock:
+            conds: list[str] = []
+            params: list = []
+            if id_list:
+                conds.append(f"id IN ({','.join('?' * len(id_list))})")
+                params.extend(id_list)
+            if topic:
+                conds.append("topic=?")
+                params.append(topic)
+            rows = con.execute(
+                "SELECT id, source, archived_at FROM facts WHERE "
+                + " OR ".join(conds) + " ORDER BY id", tuple(params)).fetchall()
+            found = {int(r["id"]) for r in rows}
+            missing = [x for x in id_list if x not in found]
+            targets = sorted(int(r["id"]) for r in rows if not (r["archived_at"] or ""))
+            skipped = sorted(int(r["id"]) for r in rows if (r["archived_at"] or ""))
+            if any((r["source"] or "") == "memfs" for r in rows):
+                raise HTTPException(409, {"code": "memfs_owned",
+                                          "message": "memfs fact is owned by markdown"})
+            if dry_run:
+                return {"ok": True, "dry_run": True, "count": len(targets),
+                        "would_archive": len(targets), "ids": targets,
+                        "skipped": skipped, "missing": missing}
+            if targets:
+                stamp = _now()
+                marks = ",".join("?" * len(targets))
+                cur = con.execute(
+                    f"UPDATE facts SET archived_at=? WHERE id IN ({marks}) "
+                    "AND archived_at=''", (stamp, *targets))
+                archived = int(cur.rowcount or 0)
+                con.commit()
+    finally:
+        con.close()
+    return {"ok": True, "dry_run": False, "count": archived, "archived": archived,
+            "ids": targets, "skipped": skipped, "missing": missing}
+
+
+@app.post("/restore", dependencies=[Depends(require_token)])
+def restore(ids: str = Query("", max_length=8000),
+            id: int | None = None,
+            topic: str = Query("", max_length=200),
+            dry_run: bool = Query(False),
+            body: ArchiveIn | None = None):
+    """Вернуть архивные записи в рабочую память (снять archived_at).
+
+    Если для архивной записи уже есть активный дубль с тем же
+    (topic, kind, text, source_path), запись не восстанавливается: пара
+    попадает в `conflicts` как {id, active_id}, архивная строка остаётся в
+    архиве. Селектор: `ids=1,2,3` или `topic=...`; `dry_run=true` только
+    показывает план. MemFS-факты — 409 memfs_owned.
+    """
+    id_list = _parse_fact_ids(ids)
+    topic = (topic or "").strip()
+    if id is not None:
+        id_list.extend(_parse_fact_ids(id))
+    if body is not None:
+        id_list.extend(_parse_fact_ids(body.ids))
+        if body.id is not None:
+            id_list.extend(_parse_fact_ids(body.id))
+        if (body.topic or "").strip():
+            topic = body.topic.strip()
+        if body.dry_run is not None:
+            dry_run = bool(body.dry_run)
+    seen_ids: set[int] = set()
+    id_list = [x for x in id_list if not (x in seen_ids or seen_ids.add(x))]
+    if not id_list and not topic:
+        raise HTTPException(status_code=400, detail="give ids or topic")
+    con = _conn()
+    targets: list[int] = []
+    skipped: list[int] = []
+    conflicts: list[dict] = []
+    try:
+        with _lock:
+            conds: list[str] = []
+            params: list = []
+            if id_list:
+                conds.append(f"id IN ({','.join('?' * len(id_list))})")
+                params.extend(id_list)
+            if topic:
+                conds.append("topic=?")
+                params.append(topic)
+            rows = con.execute(
+                "SELECT id, source, archived_at, topic, kind, text, source_path "
+                "FROM facts WHERE " + " OR ".join(conds) + " ORDER BY id",
+                tuple(params)).fetchall()
+            found = {int(r["id"]) for r in rows}
+            missing = [x for x in id_list if x not in found]
+            if any((r["source"] or "") == "memfs" for r in rows):
+                raise HTTPException(409, {"code": "memfs_owned",
+                                          "message": "memfs fact is owned by markdown"})
+            claimed: dict[tuple, int] = {}
+            for r in rows:
+                fid = int(r["id"])
+                if not (r["archived_at"] or ""):
+                    skipped.append(fid)
+                    continue
+                key = (r["topic"], r["kind"], r["text"], r["source_path"])
+                active = con.execute(
+                    "SELECT id FROM facts WHERE topic=? AND kind=? AND text=? "
+                    "AND source_path=? AND archived_at='' LIMIT 1",
+                    (r["topic"], r["kind"], r["text"], r["source_path"])).fetchone()
+                if active is not None or key in claimed:
+                    active_id = int(active["id"]) if active is not None else claimed[key]
+                    conflicts.append({"id": fid, "active_id": active_id})
+                    continue
+                claimed[key] = fid
+                targets.append(fid)
+                if not dry_run:
+                    con.execute(
+                        "UPDATE facts SET archived_at='' WHERE id=? AND archived_at<>''",
+                        (fid,))
+            if dry_run:
+                return {"ok": True, "dry_run": True, "count": len(targets),
+                        "would_restore": len(targets), "ids": targets,
+                        "skipped": skipped, "conflicts": conflicts,
+                        "missing": missing}
+            con.commit()
+    finally:
+        con.close()
+    return {"ok": True, "dry_run": False, "count": len(targets),
+            "restored": len(targets), "ids": targets,
+            "skipped": skipped, "conflicts": conflicts, "missing": missing}
 
 
 @app.post("/dedupe", dependencies=[Depends(require_token)])
@@ -9362,6 +9802,10 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
     «U:»/«>» и без «[ran tool: …]») и оставляет одну запись из группы —
     самую длинную, при равенстве самую старую. С garbage=true дополнительно
     сносит записи, состоящие из вызовов тулов и оборванных ходов.
+
+    Группа ограничена темой и kind: одинаковый текст в разных темах — разные
+    утверждения. Архивные записи (archived_at<>'') не группируются, не
+    удаляются и не считаются мусором; memfs-факты не трогаются, как раньше.
     """
     con = _conn()
     groups, victims = [], []
@@ -9369,16 +9813,19 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
         ids_sql = ("string_agg(CAST(fact_id AS TEXT), ',' ORDER BY fact_id)"
                    if BACKEND == "postgres" else "group_concat(fact_id)")
         groups = con.execute(
-            f"SELECT k.nkey, count(*) c, {ids_sql.replace('fact_id', 'k.fact_id')} ids "
+            f"SELECT k.nkey, f.topic, f.kind, count(*) c, "
+            f"{ids_sql.replace('fact_id', 'k.fact_id')} ids "
             "FROM fact_keys k JOIN facts f ON f.id=k.fact_id "
-            "WHERE f.source<>'memfs' "
-            "GROUP BY k.nkey HAVING count(*) > 1 ORDER BY count(*) DESC LIMIT ?", (limit,)
+            "WHERE f.source<>'memfs' AND f.archived_at='' "
+            "GROUP BY k.nkey, f.topic, f.kind HAVING count(*) > 1 "
+            "ORDER BY count(*) DESC LIMIT ?", (limit,)
         ).fetchall()
         for g in groups:
             ids = [int(x) for x in str(g["ids"]).split(",") if x]
             rows = con.execute(
                 f"SELECT id, length(text) l, pinned FROM facts "
-                f"WHERE source<>'memfs' AND id IN ({','.join('?'*len(ids))})",
+                f"WHERE source<>'memfs' AND archived_at='' "
+                f"AND id IN ({','.join('?'*len(ids))})",
                 ids,
             ).fetchall()
             if len(rows) < 2:
@@ -9387,7 +9834,9 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
             keep = rows[0]["id"]
             victims += [r["id"] for r in rows[1:]]
         if garbage:
-            for r in con.execute("SELECT id, text, kind FROM facts WHERE source<>'memfs'"):
+            for r in con.execute(
+                    "SELECT id, text, kind FROM facts "
+                    "WHERE source<>'memfs' AND archived_at=''"):
                 if r["id"] in victims:
                     continue
                 if _garbage(r["text"], r["kind"]):

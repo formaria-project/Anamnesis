@@ -83,11 +83,19 @@ Frontmatter — одна JSON-строка между `---`:
 **Владение.** Факты MemFS нельзя изменить обычными средствами:
 `/forget` (по id или теме, если затронут memfs-факт), `/pin`, `/verify`,
 `/expire`, `/source/forget`, `/source/version` отвечают 409/400 с кодом
-`memfs_owned`; `/dedupe`, `/maintenance/run`, `_near_dup`, `_vec_neighbors`,
+`memfs_owned`; `POST /archive` и `POST /restore` — тоже 409 `memfs_owned`, если
+в выборке (по id, ids или теме) есть факт с `source='memfs'`, даже при
+`dry_run=true`; состояние MemFS-фактов меняется только через markdown;
+`/dedupe`, `/maintenance/run`, `_near_dup`, `_vec_neighbors`,
 `/remember` (sha/nkey-дубли), LLM-консолидация/Dream (ни факт-цель, ни
 кандидат, ни тема Dream) и `/reindex` не трогают `source='memfs'`.
 Менять содержимое можно только через MemFS-запись/rollback/import или
 `DELETE /memfs/file`.
+
+Read-only проекции `inbox/`, `sources/`, `streams/` (и `GET /memfs/export` с
+`scope=all`) не показывают архивные нативные факты: архив скрывает их так же,
+как `/recall` и `/source`. `GET /memfs/search` ищет только по живым
+markdown-документам и к `facts` не обращается.
 
 ## API
 

@@ -14,8 +14,8 @@
 
 | Метод | Путь | Что делает |
 |---|---|---|
-| GET | `/health` | состояние, счёт фактов, бэкенды векторов |
-| GET | `/stats` | счётчики фактов и закреплённых записей, темы (`topics`) |
+| GET | `/health` | состояние, счёт фактов (всего/активных/в архиве), бэкенды векторов |
+| GET | `/stats` | счётчики фактов (всего/активных/в архиве) и закреплённых, темы (`topics`, `topics_archived`) |
 | GET | `/docs`, `/redoc` | интерактивная OpenAPI-документация (без токена) |
 | GET | `/openapi.json` | OpenAPI-схема (без токена) |
 | POST | `/remember` | записать факт (с дедупом) |
@@ -24,17 +24,19 @@
 | GET | `/ingest/stats` | глубина и состав очереди, последние ошибки |
 | GET | `/recall` | гибридный поиск в бюджете |
 | POST | `/recall_hook` | блок памяти, готовый к вставке в промпт |
-| GET | `/context` | постоянный блок «что известно»: только живое и содержательное (`pinned_only`, `include_superseded`, `include_expired`, `traces` — флаги) |
-| GET | `/episode` | соседние чанки эпизода или файла |
-| GET | `/source` | все живые чанки файла по порядку строк |
-| POST | `/source/version` | новая версия файла: старые чанки погашаются и остаются в истории, счётчики обновляются |
-| POST | `/source/forget` | удалить из памяти чанки файла |
+| GET | `/context` | постоянный блок «что известно»: только живое и содержательное (`pinned_only`, `include_superseded`, `include_expired`, `include_archived`, `traces` — флаги) |
+| GET | `/episode` | соседние чанки эпизода или файла (архивные скрыты) |
+| GET | `/source` | все живые чанки файла по порядку строк (`include_archived=true` добавляет архивные) |
+| POST | `/source/version` | новая версия файла: старые чанки погашаются и остаются в истории, счётчики обновляются; архивные чанки не трогаются |
+| POST | `/source/forget` | жёстко удалить из памяти чанки файла (`dry_run=true` — только посчитать) |
 | POST | `/pin` | закрепить/открепить запись |
 | POST | `/reindex` | пересчитать векторы (`force=true` — после смены модели) |
 | POST | `/entity_backfill` | посчитать сущности у старых фактов |
 | POST | `/expire` | проставить срок задним числом (`dry_run` по умолчанию) |
-| DELETE | `/forget` | удалить запись или тему |
-| POST | `/dedupe` | дедупликация накопленных записей; `garbage=true` также удаляет отброшенные |
+| DELETE | `/forget` | жёстко удалить запись или тему (`dry_run=true` — только посчитать; архивные удаляются физически) |
+| POST | `/archive` | обратимо убрать записи в архив (`ids`, `id`, `topic`; `dry_run`) |
+| POST | `/restore` | вернуть записи из архива (конфликты с активными дублями — в `conflicts`) |
+| POST | `/dedupe` | дедупликация накопленных записей; `garbage=true` также удаляет отброшенные; архив не трогает |
 | GET/POST/DELETE | `/profile`, `/profile/slot` | слоты профиля `(topic, sub_topic)` — [profile-timeline.md](profile-timeline.md) |
 | GET/POST/PATCH/DELETE | `/timeline`, `/timeline/event` | события с датой/интервалом и ссылками на факты — [profile-timeline.md](profile-timeline.md) |
 | GET/PUT/DELETE | `/memfs/file`, `/memfs/tree`, `/memfs/history`, `/memfs/diff`, `/memfs/search` | MemFS: markdown-документы, ревизии, diff, поиск по блокам — [memfs.md](memfs.md) |
@@ -44,7 +46,8 @@
 ## GET /health
 
 ```json
-{"ok": true, "facts": 9212, "pinned": 3, "expired": 0, "due_review": 4,
+{"ok": true, "facts": 9212, "active": 9150, "archived": 62, "pinned": 3,
+ "expired": 0, "due_review": 4,
  "with_ttl": 812, "entities": 11053, "entities_pending": 0, "vectors": true,
  "backend": "sqlite", "sqlite_vec": true, "pgvector": false,
  "vec_rows": 31962, "vec_orphans": 0, "embed_model": "bge-m3",
@@ -56,6 +59,12 @@
 записи с наступившим `review_after` ещё выдаются с `stale: true` в `/recall`.
 `with_ttl` — число записей со сроком жизни.
 
+`facts` — все строки `facts` (включая архив); `active` и `archived` — разбиение
+по `archived_at=''` / `archived_at<>''`. `pinned`, `expired`, `due_review`,
+`with_ttl` и `entities_pending` считают только активные записи: архивная строка
+не показывается в выдаче и не должна звать к перепроверке. Архивные векторы
+остаются в `vec_rows`, пока их не уберёт `/reindex?force=true`.
+
 `entities` — число строк в `fact_entity`, `entities_pending` — число фактов без
 `ent_at`. Ненулевое значение после деплоя ожидаемо до первого
 `POST /entity_backfill`; сохраняющееся значение означает, что часть фактов не
@@ -66,6 +75,15 @@
 работал мониторинг. Пример сокращён; ответ также содержит `vec_error`, `metrics`,
 `embed_model_stored` и `embed_dim_stored`; `embed_mismatch: true` означает, что
 модель или размерность в env не совпадает с сохранёнными в базе.
+
+## GET /stats
+
+Счётчики для MCP-фасада и внешних интеграций. `facts` — все строки, `active` и
+`archived` — разбиение по архиву; `pinned` считает только активные.
+`topics` — активные темы `[[topic, count], …]` (до `topics` штук, по умолчанию
+40; `topics<=0` — все), `topics_archived` — темы архивных записей,
+`topics_total` — число тем с активными записями, `topics_shown` — сколько
+отдано в `topics`.
 
 ## POST /remember
 
@@ -115,6 +133,15 @@ TTL по умолчанию ставится только для «состоя�
 или похожий текст в другой теме — новая запись (`inserted`), а не `duplicate` или
 `merged`; `sha`-дубль из другого файла/темы тоже создаёт новый факт. Поменять тему
 существующей записи через `/remember` нельзя.
+
+Архивные записи (`POST /archive`) в дедупликации не участвуют: `sha`-, `nkey`- и
+near-dup-поиск, семантическая консолидация и `ON CONFLICT` видят только
+`archived_at=''`. Поэтому новый активный факт с тем же текстом/sha рядом с
+архивным создаётся отдельной строкой и **не** подтверждает архивную (её
+`verified_at`, `duplicate_count`, `updated_at` не меняются). Если `sha` был
+привязан к архивной записи, после вставки активной он переезжает на неё; живая
+активная привязка не перезаписывается. Подробности — в разделе
+[POST /archive](#post-archive).
 
 Вектор пишется после записи в базу. Недоступный эмбеддер не мешает `inserted`:
 факт найдётся лексикой, вектор досчитается `/reindex`.
@@ -177,8 +204,10 @@ TTL по умолчанию ставится только для «состоя�
 `queued` — сколько записей принято в очередь, `depth` — глубина очереди после
 запроса. Ошибка HTTP или `ok: false` означает, что водяной знак клиента
 продвигать нельзя. `GET /ingest/stats` возвращает состояния `new`/`running`,
-счётчики по типам и последние ошибки; воркер считает эмбеддинги и применяет
-обычные правила дедупликации. Подробнее об очереди — в
+счётчики по типам (`facts_by_kind` — только активные, `archived_by_kind` —
+архивные) и последние ошибки; воркер считает эмбеддинги и применяет
+обычные правила дедупликации (архивные записи в них не участвуют, см.
+`POST /remember`). Подробнее об очереди — в
 [ingestion.md](ingestion.md#3-очередь-ingest).
 
 ## GET /recall
@@ -211,6 +240,7 @@ TTL по умолчанию ставится только для «состоя�
 | `as_of` | — | ISO-8601 | состояние памяти на дату: запись видна, если уже существовала, ещё не была погашена и её TTL на эту дату не истёк |
 | `include_superseded` | false | | вернуть и погашенные, с полями `invalid_at` / `superseded_by` |
 | `include_expired` | false | | вернуть и записи с истёкшим TTL (по умолчанию скрыты) |
+| `include_archived` | false | | вернуть и архивные записи (`archived_at<>''`); с ними приходит поле `archived_at` |
 | `track_hits` | true | | увеличивать `hits` у выданных записей; `false` — для сравнений, чтобы прогон не менял базу |
 
 Погашенные записи (`invalid_at IS NOT NULL`) в обычную выдачу не идут: их место
@@ -228,6 +258,13 @@ TTL по умолчанию ставится только для «состоя�
 пуст или больше `T`; `include_expired=true` снимает только проверку TTL.
 Без `as_of` используется текущее время.
 
+Архивные записи скрыты из **всех** каналов `/recall` (FTS, вектор, сущности,
+редкие термы, граф) и из пустого запроса. `include_archived=true` показывает их
+и добавляет в элемент `archived_at` (пустая строка у активных). Архив — отдельное
+от валидности состояние: `include_archived` не отменяет `invalid_at` и
+`expires_at`; для истории нужны `include_superseded` / `include_expired` / `as_of`.
+`as_of` сам по себе архив не открывает.
+
 
 Ответ:
 
@@ -244,6 +281,7 @@ TTL по умолчанию ставится только для «состоя�
      "source": "skills-index", "source_path": "C:/skills/fdm-design-engineer/SKILL.md",
      "source_line": 42, "episode_id": "skill:fdm-design-engineer",
      "stale": false, "verified_at": "2026-11-28T10:00:00+00:00",
+     "archived_at": "",
      "duplicate_count": 2, "revision_count": 1,
      "ent": 0, "temporal": 0.95, "base_score": 0.01237,
      "layer": "L1", "crop_limit": 220, "age_days": 12.4}
@@ -398,6 +436,9 @@ L1, при `budget < 240` остаются только L0/L1. Внутри L0 `
 Пустой `context` — нормальный ответ: хук не добавляет контекст, запрос
 продолжается без памяти. Причина `reason: short` / `no-stems` показывает, на
 каком шаге совпадение не найдено.
+
+`/recall_hook` вызывает recall без `include_archived`: архивные записи в блок
+памяти не попадают никогда.
 
 ## Клиентский плагин: запись после завершения ответа
 
@@ -577,6 +618,8 @@ GET /history?path=C:/skills/x/SKILL.md&limit=20
 
 Версии хранятся в `source_version`, состав каждой — в `version_chunk`.
 `status`: `live` | `superseded`. `note` = `rollback к версии N` у откатов.
+`chunks_live` — число активных и не погашенных чанков версии (`invalid_at IS
+NULL AND archived_at=''`); `chunks_archived` — сколько её чанков лежит в архиве.
 
 ## GET /version
 
@@ -591,6 +634,9 @@ GET /version?path=C:/skills/x/SKILL.md&as_of=2026-12-01T00:00:00+00:00
 `text` — реконструкция по чанкам памяти в порядке `source_line`; это не
 побайтовая копия файла (пробелы и заголовки могут отличаться), поэтому рядом
 отдаётся диапазон строк и пометка в `note`. Для точного сравнения — `GET /diff`.
+Архивные чанки входят в историческую реконструкцию: `/version` и `/diff`
+отвечают на вопрос «что говорил файл тогда», а архив — состояние рабочей памяти
+сейчас, не удаление из истории.
 
 ## GET /diff
 
@@ -618,6 +664,10 @@ POST /rollback?path=C:/skills/x/SKILL.md&as_of=2026-12-01T00:00:00+00:00
 версии. Публикация файла с этим хешем подавляется (`{"suppressed": true}`),
 пока содержимое файла не изменится — иначе индексатор через минуту вернул бы
 всё назад. Ответ: `{restored, superseded, version_id, hash, note}`.
+Архивные чанки в откате не участвуют: старые текущие чанки выбираются только
+активные, целевой архивный чанк не воскрешается, а его id попадает в
+`skipped_archived`. Ответ дополнительно содержит `skipped_archived`; после
+отката архивный чанк остаётся архивным (вернуть его можно только `POST /restore`).
 
 ## GET /doctor
 
@@ -632,7 +682,11 @@ POST /rollback?path=C:/skills/x/SKILL.md&as_of=2026-12-01T00:00:00+00:00
 
 Проверки: `facts_keys`, `facts_fts`, `hash_orphans`, `entity_orphans`,
 `vec_orphans`, `embeddings`, `versions`, `dup_text`, `queue` (критичные) и
-`review`, `size` (информационные). `healthy` = все критичные `ok`.
+`review`, `archive`, `size` (информационные). `healthy` = все критичные `ok`.
+`facts_keys`/`facts_fts`/сироты проверяют все строки, включая архивные;
+`versions`, `dup_text`, `review` и счётчик `live` — только активные. Проверка
+`archive` показывает `в архиве N, активных M`; `size` тоже содержит число
+архивных.
 
 ## POST /verify
 
@@ -649,6 +703,10 @@ POST /rollback?path=C:/skills/x/SKILL.md&as_of=2026-12-01T00:00:00+00:00
   остаётся в истории и видна через `as_of`/`include_superseded`.
 
 Ответ: `{"ok": true, "action": "confirm", "updated": 2}`.
+Если среди `ids` есть архивная запись, ответ — `409` с
+`{"code": "archived", "message": "fact is archived; POST /restore first"}`;
+сначала верните её через `POST /restore`. MemFS-факт по-прежнему даёт
+`409 memfs_owned`.
 
 ## POST /source/verify
 
@@ -664,6 +722,8 @@ POST /source/verify?path=C:/skills/x/SKILL.md&hash=<sha256 файла>
 остальные остаются на ручную проверку (`mismatched`).
 
 Ответ: `{"ok": true, "path": "...", "hash": "...", "confirmed": 12, "mismatched": 0}`.
+Архивные и погашенные чанки файла не подтверждаются и в `mismatched` не
+считаются.
 
 ## GET /consolidation
 
@@ -688,6 +748,9 @@ GET /consolidation?limit=50&action=semantic-duplicate
 Проход объединяет дубли по смыслу, погашает записи с истёкшим `expires_at`,
 удаляет сирот `fact_hash`/`fact_entity`/`fact_link` и пересобирает FTS при
 расхождении.
+Архивные записи в проход не попадают: они не кандидаты на слияние/истечение,
+их `invalid_at`/`verified_at`/`duplicate_count` не меняются. `merged`
+увеличивается только при реальном слиянии пары (а не при каждом просмотре).
 
 ## GET /maintenance
 
@@ -710,19 +773,23 @@ GET /consolidation?limit=50&action=semantic-duplicate
 ## GET /links?id=
 
 Все связи записи в обе стороны с превью соседа и направлением (`out`/`in`).
+Если сама запись или сосед в архиве, связь скрыта (для архивного центра ответ
+пустой, `count: 0`).
 
 ## GET /related?id=
 
 «Через что связано»: соседи с `link_kind`, `confidence` и текстом.
+Архивный центр или архивный сосед в ответ не попадают.
 
 ## GET /conflicts
 
 Карточки конфликтов из `fact_conflict`. Параметры `limit` (1…200) и
 `status=open|resolved|dismissed|all` (по умолчанию `open`; открытые пары с уже
-погашенным фактом в текущую выдачу не попадают). Ответ:
+погашенным или архивным фактом в текущую выдачу не попадают; при `status=all`
+карточка с архивной стороной видна, с `archived_at` в составе факта). Ответ:
 `items[{id, link_id, status, source, confidence, note, resolution,
-resolution_note, created_at, updated_at, resolved_at, a:{id,topic,kind,text,
-invalid_at}, b:{…}}]`. `link_id` сохранён для совместимости; `id` — id
+ resolution_note, created_at, updated_at, resolved_at, a:{id,topic,kind,text,
+ invalid_at, archived_at}, b:{…}}]`. `link_id` сохранён для совместимости; `id` — id
 карточки для решения.
 
 ## POST /conflicts/{id}/resolve
@@ -743,11 +810,11 @@ invalid_at}, b:{…}}]`. `link_id` сохранён для совместимо�
 | Эндпоинт | Параметры/тело | Ответ/смысл |
 |---|---|---|
 | `GET /graph/search` | `q`, `kind`, `limit` | Узлы по имени/ключу с `degree` |
-| `GET /graph/node/{id}` | `limit` | Узел, факт (для fact-узла), входящие/исходящие рёбра с соседями |
+| `GET /graph/node/{id}` | `limit` | Узел, факт (для fact-узла), входящие/исходящие рёбра с соседями; у факта есть `archived_at` |
 | `GET /graph/neighbors` | `id`, `hops=1`, `limit=50`, `directed=false`, `relation` | BFS-соседи с `distance`, `via_node`, `via_edge_kind`, `via_confidence` |
 | `GET /graph/path` | `src`, `dst`, `max_hops=4`, `directed=false`, `relation` | `found`, `distance`, `node_ids`, `edges`, `nodes` |
-| `GET /graph/facts` | `id`, `limit`, `include_invalid` | Факты, связанные с узлом |
-| `GET /graph/stats` | — | Узлы/рёбра по типам, `pending_facts`, `open_conflicts` |
+| `GET /graph/facts` | `id`, `limit`, `include_invalid`, `include_archived` | Факты, связанные с узлом (архив скрыт, пока `include_archived=false`) |
+| `GET /graph/stats` | — | Узлы/рёбра по типам, `pending_facts` (только активные), `open_conflicts` |
 | `POST /graph/backfill` | `max_batches=5` | Идемпотентный backfill, `{indexed,batches,left,links}` |
 | `POST /graph/node` | `{name, kind}` | Создать/обновить сущностный узел |
 | `POST /graph/edge` | `{src, dst, kind, confidence, evidence}` | Ребро; `src`/`dst` — имя или `fact:<id>`; между фактами зеркалится в `fact_link` |
@@ -757,6 +824,14 @@ invalid_at}, b:{…}}]`. `link_id` сохранён для совместимо�
 `depends_on`, `part_of`, `causes`, `derived_from`, `manual` (и
 автогенерируемый `mentions`). `GET /recall` принимает `graph_w` и `graph_hops`
 (см. выше); по умолчанию графовый канал выключен.
+
+Архивные факты исключены из обходов (`/graph/neighbors`, `/graph/path`), из
+графового канала `/recall` и из очереди `pending_facts`: узел архивного факта
+остаётся в графе, но при обходе помечается как не живой. Прямой
+`GET /graph/node/{id}` по-прежнему показывает узел и его `fact` (с
+`archived_at` и `live: false` в `node`) — это диагностика конкретного id, а не
+поиск. `GET /graph/facts` с `include_archived=true` возвращает архивные факты
+вместе с полем `archived_at`.
 
 ## LLM-консолидация
 
@@ -785,6 +860,7 @@ Dream создаёт выводы только с ≥2 свидетельств�
 ## GET /stale
 
 Живые записи, у которых срок перепроверки прошёл: `?limit=50&topic=infra/`.
+Архивные записи в `/stale` и `total_due` не считаются.
 
 ```json
 {"ok": true, "count": 2, "total_due": 4312, "now": "2026-12-10T17:00:00+00:00",
@@ -809,7 +885,8 @@ Dream создаёт выводы только с ≥2 свидетельств�
 
 Ответ: `{ok, dry_run, kinds, days, cutoff, would_expire | expired, sample}`.
 `dry_run=true` даёт `would_expire` и `sample`, `dry_run=false` — `expired`.
-Закреплённые (`pinned`) не трогаются ни в каком режиме.
+Закреплённые (`pinned`) и архивные (`archived_at<>''`) не трогаются ни в каком
+режиме.
 
 ```bash
 # сколько уйдёт в архив — ничего не пишется
@@ -859,10 +936,10 @@ curl -X POST "$ANAMNESIS_URL/expire?days=7&dry_run=false" -H "X-Context-Token: $
 * `ok` — соседи есть или их нет;
 * `no_episode` — у записи нет ни `episode_id`, ни `source_path` (ручная заметка).
   Соседи по теме не подставляются: совпадение темы не означает родство записей.
-* `404` — записи с таким `id` нет.
+* `404` — записи с таким `id` нет (в том числе если она в архиве).
 
-Соседи с истёкшим `expires_at` или `invalid_at` в ответ не попадают. Сама запись
-`id` в список не входит — она уже есть у клиента.
+Соседи с истёкшим `expires_at`, `invalid_at` или `archived_at<>''` в ответ не
+попадают. Сама запись `id` в список не входит — она уже есть у клиента.
 
 ## GET /context
 
@@ -870,7 +947,12 @@ curl -X POST "$ANAMNESIS_URL/expire?days=7&dry_run=false" -H "X-Context-Token: $
 800). Используется для стартового блока в начале разговора, а не для ответа на
 запрос.
 
-Параметры: `budget` (100–8000), `pinned_only` (bool). Ответ — `{"context": "- …", "items":[…], "tokens_est": N}`.
+Параметры: `budget` (100–8000), `pinned_only`, `include_superseded`,
+`include_expired`, `include_archived` (bool, по умолчанию false), `traces`.
+Ответ — `{"context": "- …", "items":[…], "tokens_est": N}`.
+Архивные записи в обычный блок не входят; `include_archived=true` добавляет их
+для ручного разбора. Как и в `/recall`, этот флаг не отменяет проверки
+`invalid_at`/`expires_at`.
 
 ## GET /source
 
@@ -883,6 +965,7 @@ curl -X POST "$ANAMNESIS_URL/expire?days=7&dry_run=false" -H "X-Context-Token: $
 | `path` | — | `source_path` целиком, 3–512 символов, точное совпадение |
 | `limit` | 200 | максимум чанков (1–2000) |
 | `max_chars` | 250 | обрезка текста, 60–8000 |
+| `include_archived` | `false` | показать и архивные чанки (с `include_archived` `total_live` считает их в общем итоге) |
 
 ```json
 {"path": "C:/skills/fdm/SKILL.md", "count": 2, "total_live": 2, "reason": "ok",
@@ -895,7 +978,11 @@ curl -X POST "$ANAMNESIS_URL/expire?days=7&dry_run=false" -H "X-Context-Token: $
 отдано с учётом `limit`, `total_live` — сколько живых всего; расхождение значит,
 что чанков больше `limit`. `reason`: `ok` или `not_indexed` (по этому пути ничего
 нет; это не то же самое, что существующий пустой файл). Записи с истёкшим
-`expires_at` и погашенные не отдаются.
+`expires_at` и погашенные не отдаются. Архивные чанки скрыты по умолчанию;
+`include_archived=true` возвращает их, и `total_live` считает по тому же
+фильтру (число чанков файла, включая архивные; имя поля оставлено для
+совместимости). Поля элемента: `id`, `text`, `topic`, `kind`, `source_line`,
+`created_at`; `archived_at` в `/source` не отдаётся.
 
 ## POST /source/version
 
@@ -910,6 +997,7 @@ curl -X POST "$ANAMNESIS_URL/expire?days=7&dry_run=false" -H "X-Context-Token: $
 | изменившийся чанк | новая запись; `hits`/`pinned` переезжают от старой с той же `source_line` |
 | пропавший чанк | старый гасится: `invalid_at`, `superseded_by` на новую запись той же строки (если есть) |
 | остальные файлы | не трогаются |
+| архивные чанки файла | не гасятся и не переписываются; новая активная запись с тем же текстом создаётся рядом (частичный `ux_facts`) |
 
 Ответ: `{"ok", "path", "hash", "version", "inserted", "updated", "superseded", "ids"}`.
 Идемпотентно: повтор той же версии ничего не создаёт и не гасит. История остаётся
@@ -929,7 +1017,8 @@ curl -X POST "$ANAMNESIS_URL/expire?days=7&dry_run=false" -H "X-Context-Token: $
 
 Удаление физическое, как у `/forget`, вместе со следами в `fact_vec`,
 `fact_keys`, `fact_entity`: держать в памяти текст файла, которого нет,
-значит отвечать про удалённый код как про живой. Возврат:
+значит отвечать про удалённый код как про живой. Архивные чанки файла тоже
+удаляются; `dry_run=true` считает и их. Возврат:
 `{"ok": true, "path": "...", "deleted": 3}` или
 `{"ok": true, "path": "...", "dry_run": true, "would_delete": 3}`.
 Повторный вызов даёт `deleted: 0` — не ошибка.
@@ -938,6 +1027,8 @@ curl -X POST "$ANAMNESIS_URL/expire?days=7&dry_run=false" -H "X-Context-Token: $
 
 `?id=42&pinned=true` — ставит `pinned` и `priority=100`; `pinned=false` снимает
 закрепление (приоритет остаётся, если не передан явно).
+Архивная запись — `409` с кодом `archived` («fact is archived; POST /restore
+first»); MemFS-факт — `409 memfs_owned`.
 
 ## POST /reindex
 
@@ -954,6 +1045,12 @@ curl -X POST "$ANAMNESIS_URL/expire?days=7&dry_run=false" -H "X-Context-Token: $
 окажутся векторы из двух несовместимых пространств. `/health` показывает
 `embed_model`, `embed_dim`, `embed_model_stored` и флаг `embed_mismatch`.
 
+Архивные факты в оба режима не входят: в обычном `/reindex` они не получают
+вектор, а `force=true` удаляет все векторы (включая архивные) и считает заново
+только активные. После `POST /restore` вернувшаяся запись снова активна, и её
+вектор досчитает обычный инкрементальный `POST /reindex` (лексический,
+сущностный и графовый каналы работают сразу).
+
 ## POST /entity_backfill
 
 `?batch=500&max_batches=0` — считает сущности у фактов, где их ещё не считали
@@ -969,6 +1066,116 @@ curl -X POST "$ANAMNESIS_URL/expire?days=7&dry_run=false" -H "X-Context-Token: $
 `?id=42` — одна запись, `?topic=cad` — вся тема. Возвращает
 `{"ok": true, "deleted": N}`. Факт, ключ и вектор удаляются вместе.
 
+`dry_run=true` ничего не меняет и возвращает
+`{"ok": true, "dry_run": true, "would_delete": N, "count": N, "ids": [...], "truncated": bool}`
+(`ids` — первые 100 id; при теме — по возрастанию id). `/forget` — **жёсткое**
+удаление: строки `facts` и следы (`fact_vec`, `fact_keys`, `fact_entity`,
+`fact_link`, `fact_hash`, граф) стираются физически, **включая уже архивные
+записи**. Если в выбранной теме/по id есть MemFS-факт — `409 memfs_owned` даже
+в `dry_run`. Несуществующий id даёт `deleted: 0`, не ошибку. Ошибочно
+удалённое вернуть через `/restore` нельзя — только из резервной копии; для
+обратимости используйте `POST /archive`.
+
+## POST /archive
+
+Обратимо убрать записи из рабочей памяти. Строки `facts` не удаляются:
+выставляется `archived_at` (ISO-8601 момент архивации), и запись перестаёт
+попадать в обычные выдачи.
+
+Селектор задаётся query-параметрами и/или JSON-телом:
+
+| Параметр | Тип | Смысл |
+|---|---|---|
+| `ids` | str `"1,2,3"` (`,` или `;`) или JSON `[1,2]` | id записей |
+| `id` | int | один id (query или JSON) |
+| `topic` | str | все записи темы (включая погашенные/протухшие) |
+| `dry_run` | bool | только посчитать |
+
+```bash
+curl -X POST "$ANAMNESIS_URL/archive?ids=42,43"
+curl -X POST "$ANAMNESIS_URL/archive?topic=infra/power&dry_run=true"
+curl -X POST "$ANAMNESIS_URL/archive" -H 'Content-Type: application/json' \
+  -d '{"ids":[42,43],"dry_run":true}'
+```
+
+Пустой селектор или нецелые/отрицательные id — `400`. Селекторы объединяются:
+`ids=42&topic=infra` архивирует запись 42 и всю тему `infra`. Ответ:
+
+```json
+{"ok": true, "dry_run": false, "count": 2, "archived": 2,
+ "ids": [42, 43], "skipped": [], "missing": []}
+```
+
+`ids` — какие записи были (или были бы при `dry_run`) заархивированы в этом
+вызове; `skipped` — уже архивные, `missing` — запрошенные id, которых нет.
+`dry_run=true` ничего не меняет и возвращает `would_archive` вместо `archived`
+(плюс `count`, `ids`, `skipped`, `missing`). Повторный вызов для уже архивной
+записи идемпотентен: `archived: 0`, запись в `skipped`.
+
+**MemFS.** Если среди выбранных записей есть факт с `source='memfs'` (в том
+числе по теме), ответ — `409` с кодом `memfs_owned`: MemFS-факты принадлежат
+markdown, их состояние задаётся MemFS-записями, а не архивом. Проверка
+срабатывает и в `dry_run`, до любых изменений.
+
+**Что скрывает архив.** Архивные записи не отдают `/recall` (все каналы и
+пустой запрос), `/recall_hook`, `/context`, `/source`, `/episode` (404 для
+архивного id и исключение из соседей), `/stale`, `/links` и `/related` (связи
+с архивной стороной скрыты), `/conflicts?status=open` (карточка с архивной
+стороной скрыта; `status=all` её покажет), `/graph/neighbors`, `/graph/path`,
+графовый канал `/recall` и `pending_facts`; в MemFS read-only проекциях
+(`inbox/`, `sources/`, `streams/`) архивные нативные факты не показываются.
+`/stats`/`/health`/`/doctor`/`/ingest/stats` показывают архив отдельными
+счётчиками. `GET /graph/node/{id}` и `GET /version`/`GET /diff` по-прежнему
+видят архивную строку как диагностику/историю.
+
+**Чего архив не меняет.** `invalid_at`, `expires_at`, `verified_at`,
+`review_after`, `pinned`, `priority`, счётчики, провенанс, `fact_keys`,
+`fact_hash`, `fact_entity`, связи и графовые узлы сохраняются. Архивная запись
+не участвует в дедупликации/слиянии/`/dedupe`/maintenance/LLM-консолидации и
+не подтверждает новые записи; при следующем `/restore` она может снова
+оказаться погашенной или протухшей — это независимые признаки. Векторы
+архивной записи остаются, пока их не удалит `POST /reindex?force=true`;
+обычный `/reindex` архив не индексирует, а `force` считает заново только
+активные.
+
+## POST /restore
+
+Вернуть архивные записи в рабочую память (снять `archived_at`). Селекторы и
+форма ответа те же, что у `/archive`: `ids`, `id`, `topic`, `dry_run` (query
+или JSON-тело).
+
+```json
+{"ok": true, "dry_run": false, "count": 1, "restored": 1,
+ "ids": [42], "skipped": [], "conflicts": [], "missing": []}
+```
+
+`skipped` — выбранные, но не архивные (их не трогаем); `missing` — отсутствующие
+id; `dry_run=true` возвращает `would_restore` вместо `restored` и ничего не
+меняет. Если восстанавливается тема и активная запись уже есть, она попадёт в
+`skipped`.
+
+**Конфликт с активным дублем.** Уникальность активных строк —
+`(topic, kind, text, source_path)`; при восстановлении архивной записи
+проверяется, есть ли уже активная строка с тем же ключом (включая только что
+восстановленную в этом же запросе). Если есть, архивная запись **не**
+восстанавливается и остаётся в архиве; пара попадает в `conflicts`:
+
+```json
+{"ok": true, "dry_run": false, "count": 0, "restored": 0, "ids": [],
+ "skipped": [], "conflicts": [{"id": 42, "active_id": 77}], "missing": []}
+```
+
+`id` — невосстановленная архивная запись, `active_id` — активная, которая
+занимает ключ (или уже восстановленная ранее в этом запросе). Разрешить
+конфликт можно только явно: забыть архивную (`DELETE /forget?id=42`) или
+изменить одну из записей. Если несколько архивных дублей восстанавливаются
+одним запросом, побеждает запись с меньшим id (порядок `ORDER BY id`), а
+остальные становятся `conflicts` с `active_id` победителя. MemFS-факт в
+выборке — `409 memfs_owned` (и в `dry_run`). Восстановление не пересчитывает
+вектор — после него при необходимости выполните инкрементальный
+`POST /reindex`; лексика, сущности и граф работают сразу. Записи, удалённые
+`DELETE /forget`, архив не хранит — их вернуть нельзя.
+
 ## POST /dedupe
 
 `?apply=false` — только посчитать, `apply=true` — удалить. `garbage=true`
@@ -979,9 +1186,12 @@ curl -X POST "$ANAMNESIS_URL/expire?days=7&dry_run=false" -H "X-Context-Token: $
 {"ok": true, "dry_run": true, "groups": 0, "would_delete": 0, "sample": []}
 ```
 
-Группировка по нормализованному ключу, из группы остаётся самая длинная запись
-(при равенстве — самая старая). Перед `apply=true` сделайте резервную копию базы:
-удаление необратимо.
+Группировка по `(topic, kind, нормализованный ключ текста)`: одинаковый текст в
+разных темах или разных `kind` — разные группы. Из группы остаётся самая
+длинная запись (при равенстве — самая старая). `garbage=true` сносит только
+активные записи-вызовы инструментов/обрывки; архивные (`archived_at<>''`) не
+группируются, не удаляются и не считаются мусором. MemFS-факты не трогаются.
+Перед `apply=true` сделайте резервную копию базы: удаление необратимо.
 
 ## Понимание кода
 
@@ -1101,7 +1311,7 @@ sha256; открытый токен возвращается один раз п�
 | `DELETE /profile` | `topic=` или `all=true` | `{ok, deleted}`; иначе 400 |
 | `POST /timeline` | `{occurred_at, title, detail?, granularity?, source?, topic?, fact_ids?, dedupe_key?}` | `{ok, action: inserted\|duplicate, id, event}` |
 | `GET /timeline` | `from?`, `to?`, `q?`, `source?`, `topic?`, `topic_prefix?`, `fact_id?`, `limit?` (1…200), `cursor?`, `order?` | `{ok, count, order, has_more, next_cursor, items}` |
-| `GET /timeline/event` | `id` | `{ok, event, facts}` или 404 |
+| `GET /timeline/event` | `id` | `{ok, event, facts}` или 404; у факта есть `archived_at`, а `live=false` для погашенного, протухшего или архивного |
 | `PATCH /timeline/event` | `id` + только изменяемые поля | `{ok, changed, action, event}`; конфликт `dedupe_key` → 409 |
 | `DELETE /timeline/event` | `id` | `{ok, deleted: 0\|1}` |
 
@@ -1132,3 +1342,9 @@ sha256; открытый токен возвращается один раз п�
 `base_rev_required`; при несовпадении — 409 `rev_conflict` с `current_rev` и
 `current_hash`. Импорт — `admin` (как `/reindex`/`/dedupe`). MCP — инструмент
 `memory_fs`; SDK — `memfs_*`; CLI — `scripts/ctx_memfs.py`.
+
+`POST /archive` и `POST /restore` для MemFS-фактов (в том числе при выборе по
+теме, если в неё попал `source='memfs'`) отвечают `409 memfs_owned`; состояние
+MemFS-фактов меняется только через markdown-запись/rollback/import/delete.
+Read-only проекции (`inbox/`, `sources/`, `streams/`) не показывают архивные
+нативные факты; `GET /memfs/search` ищет только по живым markdown-документам.

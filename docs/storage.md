@@ -31,11 +31,15 @@ CREATE TABLE facts(
   source_path TEXT,           -- файл-источник чанка (часть идентичности)
   source_line INTEGER,        -- строка начала чанка, 1-based
   episode_id TEXT,            -- сессия или документ целиком
-  source_hash TEXT            -- хеш версии файла-источника
+  source_hash TEXT,           -- хеш версии файла-источника
+  archived_at TEXT NOT NULL DEFAULT ''  -- когда запись убрана в архив ('' = активна)
 );
-CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path);
+CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path)
+  WHERE archived_at = '';
 CREATE INDEX ix_facts_topic ON facts(topic);
 CREATE INDEX ix_facts_priority ON facts(priority DESC);
+CREATE INDEX ix_facts_archived ON facts(archived_at);
+```
 
 **`source_path` — часть идентичности.** Один и тот же чанк из двух файлов
 (например, скрипт, скопированный в два каталога) — две записи, а не одна.
@@ -52,9 +56,14 @@ CREATE INDEX ix_facts_priority ON facts(priority DESC);
 склеивает только точные одинаковые тексты; разные формулировки не трогает.
 
 Индекс `ux_facts` пересобирается миграцией на старте, если в нём нет
-`source_path`: `CREATE UNIQUE INDEX IF NOT EXISTS` старый индекс не тронет,
-нужен явный `DROP`.
+`source_path` или `archived_at`: `CREATE UNIQUE INDEX IF NOT EXISTS` старый
+индекс не тронет, нужен явный `DROP`. Уникальность частичная — только среди
+активных строк (`WHERE archived_at = ''`): архивная запись не блокирует новую
+активную с тем же ключом `(topic, kind, text, source_path)`. По той же причине
+в PostgreSQL `ux_facts` построен по выражению `md5(text)` и предикату
+`WHERE archived_at = ''`.
 
+```sql
 -- нормализованный ключ «того же самого факта»
 CREATE TABLE fact_keys(
   fact_id INTEGER PRIMARY KEY,
@@ -183,6 +192,7 @@ URL с query в таблицу не попадают. `meta` также хран
 |---|---|---|
 | `invalid_at` | «это перестало быть правдой» | запись погашена новой версией, видна через `include_superseded` |
 | `expires_at` | «это устарело само по себе» | не выдаётся, но лежит в базе; `include_expired` покажет |
+| `archived_at` | «это убрали из рабочей памяти вручную» | не выдаётся и не участвует в дедупликации/уборке; `include_archived` покажет, `POST /restore` вернёт; строка не удаляется |
 | `review_after` | «это пора перепроверить» | выдаётся как обычно, но с `stale: true` |
 
 TTL ставится по `kind` (переопределяется `ttl_days` или явным `expires_at` в
@@ -217,6 +227,67 @@ TTL ставится по `kind` (переопределяется `ttl_days` и
 и `expires_at` пуст или больше `T`. `include_expired=true` снимает только
 проверку `expires_at`; без `as_of` срок сравнивается с текущим временем.
 
+## Архив: `archived_at`
+
+`archived_at` — отдельный от валидности и TTL признак: пустая строка у активной
+записи, ISO-8601 момент архивации у убранной (тот же формат, что у `_now()`).
+Архив **не удаляет** строку и не меняет её текст, `invalid_at`, `expires_at`,
+`verified_at`, `review_after`, `pinned`, `priority`, провенанс, `fact_keys`,
+`fact_hash`, `fact_entity`, `fact_link` и графовые узлы. Поэтому:
+
+- запись можно вернуть `POST /restore`; если она была погашена/протухла до
+  архива, после возврата она снова будет невалидной/протухшей — признаки
+  независимы;
+- `DELETE /forget` и `POST /source/forget` по-прежнему стирают физически, в том
+  числе архивные строки; это единственный способ удалить секрет по-настоящему;
+- архивные строки остаются в `facts`, `facts_fts` и `fact_keys`, поэтому
+  инварианты «`facts` = `facts_fts` = `fact_keys`» и проверки сирот считают их
+  вместе с активными.
+
+Что архив исключает:
+
+- все каналы `/recall` (FTS, вектор, сущности, редкие термы, граф), пустой
+  запрос, `/recall_hook`, `/context`, `/source` (по умолчанию), `/episode`,
+  `/stale`, `/expire` и `_expire_overdue`, `/verify`/`/pin` (409 `archived`);
+- дедупликацию: `sha`-, `nkey`- и near-dup-поиск, `ON CONFLICT`, семантическую
+  консолидацию, `_vec_neighbors`, `_link_auto`, LLM-кандидатов и Dream;
+- уборку: `/dedupe` (группы и garbage), maintenance (пары, истёкшие, сироты
+  кандидатов), backfill сущностей, очередь review-бэкфилла;
+- выдачи связей и графа: `/links`, `/related`, `/conflicts?status=open`,
+  графовые обходы и `pending_facts`, `/graph/facts` без `include_archived`;
+- MemFS read-only проекции (`inbox/`, `sources/`, `streams/`) для нативных
+  фактов; MemFS-факты архивировать нельзя (`409 memfs_owned`);
+- `/reindex`: векторы архивных записей не создаются и не пересчитываются;
+  `force=true` удаляет все векторы и считает заново только активные.
+
+**Уникальность.** `ux_facts` (SQLite) и `ux_facts` (PostgreSQL, по `md5(text)`)
+— частичные: `WHERE archived_at = ''`. Архивная и активная строки с одним
+ключом `(topic, kind, text, source_path)` существуют одновременно; две
+активные — нет. Это позволяет новому `/remember` создать активную запись с тем
+же текстом, что у архивной, не подтверждая архивную.
+
+**sha и дедуп.** `fact_hash` — одна строка на `sha`; при вставке/подтверждении
+активной записи `_bind_hash` переводит `sha` на неё, если прежняя привязка
+указывала на отсутствующий или архивный факт; живая активная привязка не
+перезаписывается. Поэтому повторная запись после архива работает как новая
+активная запись и при последующем повторе подтверждает уже её.
+
+**Восстановление и конфликт.** `POST /restore` снимает `archived_at` только если
+для ключа `(topic, kind, text, source_path)` нет активной строки. Если есть
+(или она уже восстановлена в этом же запросе), архивная запись остаётся в
+архиве, а пара возвращается в `conflicts: [{id, active_id}]`. Автоматически
+разрешать конфликт нельзя: выберите, какую строку оставить, через `/forget`
+или правку. Восстановленная запись не получает вектор автоматически —
+запустите инкрементальный `POST /reindex`.
+
+**Миграция.** SQLite `_migrate()` добавляет `archived_at TEXT NOT NULL DEFAULT ''`
+до review-бэкфилла (он уже фильтрует архив), создаёт `ix_facts_archived` и
+пересобирает старый полный `ux_facts` в частичный. PostgreSQL
+`_pg_migrate_facts_archive()` делает `ALTER TABLE facts ADD COLUMN IF NOT EXISTS
+archived_at ...`, сносит старый `ux_facts` без `archived_at` в `indexdef` (если
+он есть) и создаёт частичный индекс из `_PG_INDEXES`. У старых строк
+`archived_at=''` — архив задним числом не включается.
+
 ## Миграции
 
 `init_db()` на старте: `executescript(SCHEMA)` и затем `_migrate()`. Правило,
@@ -230,6 +301,14 @@ TTL ставится по `kind` (переопределяется `ttl_days` и
    `Start request repeated too quickly`.
 3. После миграции — проверка инвариантов: ключ для каждого факта есть, осиротевших
    ключей нет, `pinned` не ниже 100.
+
+`archived_at` добавляется в самом начале `_migrate()`, до review-бэкфилла: тот
+уже исключает архивные строки и без колонки падал бы на старой базе с
+`no such column: archived_at`. PostgreSQL проходит тот же путь:
+`_pg_migrate_facts_archive()` вызывается после `CREATE TABLE IF NOT EXISTS` и до
+`_PG_INDEXES`; старый `ux_facts` пересобирается, потому что
+`CREATE UNIQUE INDEX IF NOT EXISTS` его не изменит. `ix_facts_archived` —
+обычный индекс по `archived_at` (для счётчиков и фильтра архива).
 
 `_migrate()` идемпотентна и гоняется на каждом старте — это дешевле, чем таблица
 версий схемы.
@@ -250,7 +329,14 @@ select count(*) from fact_hash where fact_id not in (select id from facts);
 
 select count(*) from facts where priority not between 1 and 100;
 -- 0
+
+select count(*) from facts where archived_at is null;
+-- 0 (колонка NOT NULL DEFAULT '')
 ```
+
+`ux_facts` — частичный уникальный индекс по активным строкам: среди
+`archived_at=''` ключ `(topic, kind, text, source_path)` встречается не более
+раза; архивные строки в уникальность не входят.
 
 `fact_hash` — таблица sha-дедупа; строка в ней существует столько же, сколько её
 факт: `/forget`, `/source/forget`, `/dedupe` и `_purge_facts` удаляют её вместе с
@@ -273,6 +359,12 @@ select count(*) from facts where priority not between 1 and 100;
 растёт. Поэтому удаление фактов, `/dedupe` и стартовая миграция очищают
 `fact_vec` по id факта; согласованность проверяют `/doctor` и поле
 `vec_orphans` в `/health`.
+
+Архивные факты в векторный индекс не входят: обычный `/reindex` их
+пропускает, а `force=true` удаляет все векторы (включая архивные) и считает
+заново только активные. Вектор восстановленной записи не появляется сам —
+после `POST /restore` нужен инкрементальный `POST /reindex`; до этого работают
+лексический, сущностный и графовый каналы `/recall`.
 
 Если счётчик не ноль, сначала сделайте бэкап, затем пересоберите векторы:
 `POST /reindex?force=true` (полный пересчёт, метаданные модели обновятся).
@@ -299,6 +391,13 @@ systemctl start contextd
 Копирование файла на живой базе без `.backup` тоже обычно работает (WAL), но
 `.backup` не даёт поймать половину транзакции. Перед `/dedupe?apply=true`,
 `/reindex` и любым `UPDATE` пачкой — бэкап обязателен.
+
+**Ошибочное удаление.** `POST /archive` обратим: запись остаётся в базе и
+возвращается `POST /restore` (с учётом конфликтов активных дублей, см.
+[api.md](api.md#post-restore)). `DELETE /forget` и `POST /source/forget`
+физически стирают строки и следы, включая архивные; вернуть их может только
+резервная копия. Резервная копия нужна и до `POST /reindex?force=true`:
+архивные векторы при этом удаляются.
 
 ## Код: `code_*`
 
