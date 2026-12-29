@@ -37,7 +37,7 @@ import urllib.request
 from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
-__version__ = "0.0.2"
+__version__ = "0.0.3"
 
 __all__ = ["AnamnesisClient", "AnamnesisError"]
 

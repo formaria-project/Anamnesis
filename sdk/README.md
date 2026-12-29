@@ -3,7 +3,7 @@
 Минималистичные клиенты HTTP API Anamnesis на Python и JavaScript и
 коннекторы для индексации кода и документов. Без внешних зависимостей:
 Python — только стандартная библиотека, JavaScript — встроенный `fetch`
-(Node 18+). Версия SDK — `0.0.2` (`anamnesis.__version__` в Python и
+(Node 18+). Версия SDK — `0.0.3` (`anamnesis.__version__` в Python и
 `VERSION` в JavaScript).
 
 ## Состав
