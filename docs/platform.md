@@ -54,6 +54,55 @@ HTTP-запрос получает `Identity.tenant`; `_conn()` открывае
 Тесты дополнительно проверяют, что данные физически лежат в другом файле/
 схеме, а не только не видны через API.
 
+## Эмбеддинги и несколько store
+
+`CONTEXTD_EMBED_URL`, `CONTEXTD_EMBED_MODEL` и `CONTEXTD_EMBED_DIM` читаются
+один раз при старте процесса и **общие для всех store**: default, именованных
+тенантов и store профилей/команд (`u_*`, `t_*`) — как для SQLite-файлов, так и
+для схем PostgreSQL. Один процесс не может считать один store моделью `bge-m3`,
+а другой — другой моделью или размерностью: векторный поиск процесса рассчитан
+на одно пространство.
+
+Модель и размерность при этом записываются в таблицу `meta` **каждого store**
+при его инициализации (`embed_model`, `embed_dim`). `/health` отдаёт модель из
+env (`embed_model`, `embed_dim`) и поля `embed_model_stored`, `embed_dim_stored`,
+`embed_mismatch`; эта сверка на старте идёт по default-store. `/doctor`
+дополнительно показывает в необязательной проверке `embed_scope` модель,
+записанную в store текущего запроса (например, с `X-Context-Team`): если store
+инициализирован с другой моделью или размерностью, проверка вернёт `ok: false`
+(`critical: false`, на `healthy` не влияет), но векторы такого store всё равно
+несовместимы с текущим эмбеддером. После смены модели пересчитайте векторы в
+контексте нужного store: `POST /reindex?force=true` с его токеном/заголовком
+команды — `force` стирает `fact_vec` и обновляет `meta` именно этого store.
+
+Если нужна **другая модель** (или другая размерность), запустите второй
+экземпляр Anamnesis: отдельный процесс/контейнер со своими `CONTEXTD_EMBED_*`,
+своей БД (`CONTEXTD_DB`; для PostgreSQL — отдельной базой) и, для SQLite, своим
+`CONTEXTD_TENANT_DIR`. Отдельный store в том же процессе или отдельная схема в
+той же базе для этого не подходят.
+
+Отдельный store для другой истории, но с той же моделью — это новый профиль,
+команда или именованный тенант; он создаётся пустым:
+
+```bash
+# отдельный профиль family: личный store u_family и его токен
+curl -s -X POST "$ANAMNESIS_URL/platform/profiles" \
+  -H "X-Context-Token: $ROOT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"slug":"family","name":"Family"}'
+curl -s -X POST "$ANAMNESIS_URL/platform/tokens" \
+  -H "X-Context-Token: $ROOT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"profile":"family","name":"family-editor","role":"editor"}'
+# команда: POST /platform/teams {"slug":"family"} -> общий store t_family
+# именованный тенант: POST /platform/tenants {"slug":"family"} -> store family
+```
+
+Выпущенный `ana_...`-токен отдельный: профиль видит свой `u_family`, команда —
+общий `t_family` только с заголовком `X-Context-Team: family` (нужно членство),
+именованный тенант — свой store. Автоматического переноса/копирования данных
+между store нет: новая история заполняется заново, а старую можно перенести
+только экспортом/импортом через API или отдельной базой. Подробнее о командах —
+[teamwork.md](teamwork.md).
+
 ## Аутентификация
 
 Два способа:

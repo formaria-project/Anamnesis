@@ -236,8 +236,8 @@ The main environment variables:
 | `CONTEXTD_PG_DSN` | — | PostgreSQL connection string |
 | `CONTEXTD_TOKEN` | — | Root/legacy token for `X-Context-Token` or `Authorization: Bearer`; empty disables checks (local/test only) |
 | `CONTEXTD_TENANT_DIR` | `<directory of CONTEXTD_DB>/tenants` | SQLite directory for named tenants and profile/team stores (`u_*.db`, `t_*.db`); in PostgreSQL stores use schemas `tenant_<store>` (`tenant_u_alice`, `tenant_t_acme`) and this variable is not used |
-| `CONTEXTD_EMBED_URL` | — | OpenAI-compatible `/v1/embeddings` endpoint; without it no embeddings are computed |
-| `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | Embedding model and dimension |
+| `CONTEXTD_EMBED_URL` | — | OpenAI-compatible `/v1/embeddings` endpoint; without it no embeddings are computed. Process-wide: shared by all stores (default, named tenants, profile/team stores) |
+| `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | Embedding model and dimension. Process-wide and shared by all stores; for a different model run a separate Anamnesis instance with its own env and database. Changing the model in an existing store requires `POST /reindex?force=true` |
 | `CONTEXTD_BUDGET` | `800` | Default token budget |
 | `CONTEXTD_GRAPH_W` | `0` | Weight of the graph signal in recall; `0` disables it |
 | `CONTEXTD_LLM_URL`, `CONTEXTD_LLM_MODEL` | — | OpenAI-compatible chat endpoint and model; both unset means LLM is off |

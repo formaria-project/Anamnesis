@@ -128,8 +128,19 @@ Anamnesis умеет работать с двумя хранилищами. Post
   выдачи с SQLite нет.
 
 Файлы тестов поиска — `tests/test_postgres_backend.py`. После смены
-`CONTEXTD_EMBED_MODEL` нужен `POST /reindex?force=true`; это общее правило для
-обоих бэкендов и подробно описано в [ops.md](ops.md).
+`CONTEXTD_EMBED_MODEL` (или `CONTEXTD_EMBED_DIM`) нужен
+`POST /reindex?force=true`; это общее правило для обоих бэкендов и подробно
+описано в [ops.md](ops.md). `CONTEXTD_EMBED_*` задаются на процесс и общие для
+всех store: default (`public`) и схем `tenant_*` (`tenant_u_*`/`tenant_t_*`).
+Модель и размерность пишутся в `meta` каждой схемы при её создании; сверка с
+env на старте и `embed_mismatch` в `/health` относятся к default (`public`), а
+необязательная проверка `embed_scope` в `/doctor` показывает запись текущего
+store. После смены модели пересчитайте векторы в каждом store, который остаётся
+в экземпляре (`POST /reindex?force=true` с токеном/заголовком этого store), —
+иначе в схеме смешаются пространства двух моделей. Для другой модели нужен
+отдельный экземпляр Anamnesis со своими env и **отдельной базой PostgreSQL**
+(не только отдельной схемой): один процесс и одна база рассчитаны на одну
+модель и размерность. Подробнее — [platform.md](platform.md).
 
 ## Тесты PostgreSQL
 

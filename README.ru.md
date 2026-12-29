@@ -236,8 +236,8 @@ print(client.recall("доставка очереди заказов", budget=500
 | `CONTEXTD_PG_DSN` | — | Строка подключения PostgreSQL |
 | `CONTEXTD_TOKEN` | — | Корневой/legacy-токен для `X-Context-Token` или `Authorization: Bearer`; пустой отключает проверку (только локально/в тестах) |
 | `CONTEXTD_TENANT_DIR` | `<каталог CONTEXTD_DB>/tenants` | Каталог SQLite-файлов именованных тенантов и store профилей/команд (`u_*.db`, `t_*.db`); в PostgreSQL store соответствует схема `tenant_<store>` (`tenant_u_alice`, `tenant_t_acme`), эта переменная не используется |
-| `CONTEXTD_EMBED_URL` | — | OpenAI-совместимый endpoint `/v1/embeddings`; без него эмбеддинги не считаются |
-| `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | Модель и размерность эмбеддингов |
+| `CONTEXTD_EMBED_URL` | — | OpenAI-совместимый endpoint `/v1/embeddings`; без него эмбеддинги не считаются. Задаётся на процесс и общий для всех store (default, именованных тенантов, профилей и команд) |
+| `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | Модель и размерность эмбеддингов. Задаются на процесс и общие для всех store; для другой модели нужен отдельный экземпляр Anamnesis со своими env и базой. Смена модели в существующем store — `POST /reindex?force=true` |
 | `CONTEXTD_BUDGET` | `800` | Бюджет токенов по умолчанию |
 | `CONTEXTD_GRAPH_W` | `0` | Вес графового сигнала в recall; `0` выключает его |
 | `CONTEXTD_LLM_URL`, `CONTEXTD_LLM_MODEL` | — | OpenAI-совместимый chat-endpoint и модель; если оба не заданы, LLM выключена |
