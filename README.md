@@ -317,7 +317,7 @@ Anamnesis is developed as an open, self-hosted project. If it is useful to you,
 you can support its development through **DonationAlerts** (for supporters in
 Russia):
 
-[![Donate via DonationAlerts](https://img.shields.io/badge/Donate%20via-DonationAlerts-FF5F5F?style=for-the-badge)](https://www.donationalerts.com/r/wixxct)
+[![Donate via DonationAlerts](https://img.shields.io/badge/Donate%20via-DonationAlerts-FF5F5F?style=for-the-badge)](https://www.donationalerts.com/r/formaria)
 
 ### Crypto donations
 
