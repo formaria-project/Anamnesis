@@ -84,7 +84,13 @@ def test_migration_adds_columns_to_old_db(tmp_path, mod):
     old_schema = old_schema[:i] + "  ent_at TEXT" + nl + old_schema[j:]
     # Индекс уникальности в текущей схеме уже учитывает source_path — в «старой»
     # его быть не может, иначе executescript упадёт на отсутствующей колонке.
+    # Архивного признака (archived_at и предиката частичного индекса) в старой
+    # схеме тоже нет — вырезаем и его, иначе индекс ссылается на удалённую
+    # колонку ещё до вызова _migrate.
     old_schema = old_schema.replace(
+        "ON facts(topic, kind, text, source_path) WHERE archived_at = ''",
+        "ON facts(topic, kind, text)"
+    ).replace(
         "ON facts(topic, kind, text, source_path)", "ON facts(topic, kind, text)"
     )
 

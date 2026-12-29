@@ -318,7 +318,8 @@ CREATE TABLE IF NOT EXISTS facts(
   source_path TEXT NOT NULL DEFAULT '',
   source_line INTEGER NOT NULL DEFAULT 0,
   episode_id TEXT NOT NULL DEFAULT '',
-  source_hash TEXT NOT NULL DEFAULT ''
+  source_hash TEXT NOT NULL DEFAULT '',
+  archived_at TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS fact_keys(
   fact_id BIGINT PRIMARY KEY,
@@ -630,12 +631,15 @@ CREATE TABLE IF NOT EXISTS fact_vec(
 """
 
 _PG_INDEXES = """
+-- Уникальность только среди активных записей: архивный дубль не блокирует
+-- новую активную запись с тем же ключом (см. docs/storage.md).
 CREATE UNIQUE INDEX IF NOT EXISTS ux_facts
-  ON facts(topic, kind, (md5(text)), source_path);
+  ON facts(topic, kind, (md5(text)), source_path) WHERE archived_at = '';
 CREATE INDEX IF NOT EXISTS ix_facts_topic ON facts(topic);
 CREATE INDEX IF NOT EXISTS ix_facts_priority ON facts(priority DESC);
 CREATE INDEX IF NOT EXISTS ix_facts_valid ON facts(invalid_at);
 CREATE INDEX IF NOT EXISTS ix_facts_expires ON facts(expires_at);
+CREATE INDEX IF NOT EXISTS ix_facts_archived ON facts(archived_at);
 CREATE INDEX IF NOT EXISTS ix_facts_ent ON facts(id) WHERE ent_at IS NULL;
 CREATE INDEX IF NOT EXISTS ix_facts_episode ON facts(episode_id) WHERE episode_id <> '';
 CREATE INDEX IF NOT EXISTS ix_fact_keys ON fact_keys(nkey);
@@ -766,6 +770,32 @@ CREATE TRIGGER facts_search_ad AFTER DELETE ON facts
 """
 
 
+def _pg_migrate_facts_archive(con: PgConnection, with_indexes: bool = True) -> None:
+    """Довести facts до схемы обратимого архива (идемпотентно).
+
+    ``CREATE TABLE IF NOT EXISTS`` старую таблицу не меняет, поэтому колонку
+    ``archived_at`` добавляем ``ALTER TABLE ... ADD COLUMN IF NOT EXISTS``.
+    Старый полный ``ux_facts`` (без ``archived_at`` в определении) не даёт
+    вставить новую активную запись рядом с архивной, а ``CREATE UNIQUE INDEX
+    IF NOT EXISTS`` его не пересоберёт — поэтому явно сносим и создаём
+    частичный индекс в ``_PG_INDEXES``. Работает в схеме тенанта:
+    search_path уже указывает на неё.
+    """
+    con.execute("ALTER TABLE facts ADD COLUMN IF NOT EXISTS archived_at TEXT NOT NULL DEFAULT ''")
+    if not with_indexes:
+        return
+    try:
+        row = con.execute(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() "
+            "AND indexname = 'ux_facts'").fetchone()
+    except Exception as exc:
+        print(f"pg_store: не удалось проверить ux_facts ({type(exc).__name__}: {exc})",
+              flush=True)
+        return
+    if row is not None and "archived_at" not in str(row["indexdef"] or "").lower():
+        con.execute("DROP INDEX IF EXISTS ux_facts")
+
+
 def init_pg(con: PgConnection, dim: int = 1024, with_indexes: bool = True,
             schema: str | None = None) -> None:
     """Create extensions, tables, indexes and search-sync triggers (idempotent).
@@ -793,6 +823,7 @@ def init_pg(con: PgConnection, dim: int = 1024, with_indexes: bool = True,
             tables,
         )
         con.executescript(tables)
+        _pg_migrate_facts_archive(con, with_indexes)
         if with_indexes:
             # Индексы создаются в схеме таблицы; opclass vector_l2_ops ищется
             # в public, который остаётся в search_path.
@@ -804,6 +835,7 @@ def init_pg(con: PgConnection, dim: int = 1024, with_indexes: bool = True,
     else:
         con.executescript(_PG_NORMALIZE_FN)
         con.executescript(tables)
+        _pg_migrate_facts_archive(con, with_indexes)
         if with_indexes:
             con.executescript(_PG_INDEXES)
             con.executescript(_PG_SEARCH_FN)
