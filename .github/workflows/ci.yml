@@ -95,3 +95,5 @@ jobs:
           tests/test_memfs.py
           tests/test_platform.py
           tests/test_teams.py
+          tests/test_archive.py
+          tests/test_fact_history.py
