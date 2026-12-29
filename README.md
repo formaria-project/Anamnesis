@@ -204,6 +204,10 @@ to separate audiences, create another team. API tables, roles and limits are in
 | **Batch and connectors** | `POST /ingest` queues batches for the in-process worker; `POST /source/version` publishes versioned chunks; document and code connectors live in the SDKs; see [docs/ingestion.md](docs/ingestion.md) |
 | **DSH auto-ingest plugin** | [`clients/dsh/ctxagent-auto-ingest/`](clients/dsh/ctxagent-auto-ingest/README.md): a DSH Host plugin that waits for a completed `turn/end` and sends the new session messages to `POST /ingest`; the generic client-plugin contract is in [docs/api.md](docs/api.md#клиентский-плагин-запись-после-завершения-ответа) |
 
+Client-side plugins are being expanded gradually: the DeepSeek Harness auto-ingest
+plugin is already implemented, while plugins for other clients will appear in
+future releases.
+
 A minimal Python client:
 
 ```python
@@ -314,8 +318,7 @@ test database for every PostgreSQL run.
 ## Support the project
 
 Anamnesis is developed as an open, self-hosted project. If it is useful to you,
-you can support its development through **DonationAlerts** (for supporters in
-Russia):
+you can support its development through **DonationAlerts**:
 
 [![Donate via DonationAlerts](https://img.shields.io/badge/Donate%20via-DonationAlerts-FF5F5F?style=for-the-badge)](https://www.donationalerts.com/r/formaria)
 

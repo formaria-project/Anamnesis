@@ -204,6 +204,10 @@ curl -s "$ANAMNESIS_URL/platform/whoami" \
 | **Пачки и коннекторы** | `POST /ingest` ставит пачки в очередь для воркера в том же процессе; `POST /source/version` публикует версионные чанки; коннекторы документов и кода есть в SDK; см. [docs/ingestion.md](docs/ingestion.md) |
 | **DSH-плагин автозаписи** | [`clients/dsh/ctxagent-auto-ingest/`](clients/dsh/ctxagent-auto-ingest/README.md): Host-плагин DeepSeek Harness ждёт завершённый `turn/end` и отправляет новые реплики сессии в `POST /ingest`; общий контракт для других клиентов — в [docs/api.md](docs/api.md#клиентский-плагин-запись-после-завершения-ответа) |
 
+Клиентские плагины развиваются постепенно: плагин автозаписи для DeepSeek
+Harness уже реализован, плагины для остальных клиентов появятся в новых
+версиях.
+
 Минимальный клиент на Python:
 
 ```python
@@ -315,7 +319,7 @@ pytest -q tests/test_postgres_backend.py tests/test_profile_timeline.py \
 ## Поддержать проект
 
 Anamnesis развивается как открытый самохостируемый проект. Если он вам полезен,
-поддержать разработку можно через **DonationAlerts** (для России):
+поддержать разработку можно через **DonationAlerts**:
 
 [![Поддержать проект — DonationAlerts](https://img.shields.io/badge/%D0%9F%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C%20%D0%BF%D1%80%D0%BE%D0%B5%D0%BA%D1%82-DonationAlerts-FF5F5F?style=for-the-badge)](https://www.donationalerts.com/r/formaria)
 
