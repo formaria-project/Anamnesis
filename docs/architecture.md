@@ -29,7 +29,7 @@
                │ POST /recall_hook        │ GET /recall, POST /remember
                ▼                          ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│ Anamnesis :8090 (FastAPI + uvicorn, юнит contextd.service)            │
+│ Anamnesis :8090 (FastAPI + uvicorn, юнит anamnesis.service)            │
 │                                                                       │
 │  require_token ──► эндпоинт ──► _recall_run / _remember_one           │
 │                        │             │                                │
@@ -45,7 +45,7 @@
 └──────────────────────────────────────────────────────────────────────┘
                │
                ▼
-        /srv/contextd/context.db  (WAL, один файл)
+        /srv/anamnesis/context.db  (WAL, один файл)
 ```
 
 ## Потоки
@@ -137,13 +137,13 @@ Dream по расписанию → тема/батч → insights (≥2 evidenc
                                             └── derived_from → graph/fact_link
 ```
 
-Модуль `server/contextd.py` владеет транзакциями и проверками; отдельный
+Модуль `server/anamnesis.py` владеет транзакциями и проверками; отдельный
 `server/llm_consolidator.py` только формирует сообщения и разбирает ответ
 OpenAI-совместимого провайдера. Модель не имеет доступа к БД и не исполняет
 сырой вывод. `graph_node`, `graph_edge`, `fact_conflict`, `llm_job` создаются
 идемпотентно в SQLite и PostgreSQL. Графовый сигнал recall выключен по
-умолчанию (`graph_w=0`), LLM выключена без `CONTEXTD_LLM_URL` +
-`CONTEXTD_LLM_MODEL`; это аддитивные возможности. Детали модели, API и
+умолчанию (`graph_w=0`), LLM выключена без `ANAMNESIS_LLM_URL` +
+`ANAMNESIS_LLM_MODEL`; это аддитивные возможности. Детали модели, API и
 гарантий — в [graph-llm.md](graph-llm.md).
 
 ### 6. Понимание кода
@@ -184,7 +184,7 @@ HTTP: X-Context-Token + X-Context-Team → middleware → Identity(tenant, role,
        ▼
  require_token (read/write/admin) → endpoint → _conn() текущего тенанта
                                    │
-             default: CONTEXTD_DB / public
+             default: ANAMNESIS_DB / public
              tenant:  TENANT_DIR/<slug>.db / schema tenant_<slug>
              profile: u_<profile>; team: t_<team> (отдельные store-тенанты)
 ```

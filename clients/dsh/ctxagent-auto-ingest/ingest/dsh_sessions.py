@@ -7,7 +7,7 @@ JSON-события), берёт user/message и текстовые блоки a
 вывод инструментов по умолчанию не отправляются.
 
 Настройки — окружение или ~/.anamnesis.env (KEY=VALUE):
-  CONTEXTD_URL, CONTEXTD_TOKEN  (алиасы CTXD_URL, CTXD_TOKEN)
+  ANAMNESIS_URL, ANAMNESIS_TOKEN  (алиасы CTXD_URL, CTXD_TOKEN)
   ANAMNESIS_DSH_SESSIONS_DIR   каталог сессий DSH (по умолчанию ~/.dsh/sessions)
   ANAMNESIS_DSH_STATE_DIR      state, журнал ошибок (по умолчанию — каталог
                                Anamnesis/dsh-ingest в LOCALAPPDATA или XDG_STATE_HOME)
@@ -94,10 +94,10 @@ def _load_env() -> dict[str, str]:
 
 
 _ENV = _load_env()
-CTXD = (os.environ.get("CONTEXTD_URL") or _ENV.get("CONTEXTD_URL")
+CTXD = (os.environ.get("ANAMNESIS_URL") or _ENV.get("ANAMNESIS_URL")
         or os.environ.get("CTXD_URL") or _ENV.get("CTXD_URL")
         or "http://127.0.0.1:8090").rstrip("/")
-TOKEN = (os.environ.get("CONTEXTD_TOKEN") or _ENV.get("CONTEXTD_TOKEN")
+TOKEN = (os.environ.get("ANAMNESIS_TOKEN") or _ENV.get("ANAMNESIS_TOKEN")
          or os.environ.get("CTXD_TOKEN") or _ENV.get("CTXD_TOKEN") or "")
 
 
@@ -306,7 +306,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if not args.dry and not TOKEN:
-        print("CONTEXTD_TOKEN не задан (окружение или ~/.anamnesis.env)", file=sys.stderr)
+        print("ANAMNESIS_TOKEN не задан (окружение или ~/.anamnesis.env)", file=sys.stderr)
         return 2
 
     state = _state_load()

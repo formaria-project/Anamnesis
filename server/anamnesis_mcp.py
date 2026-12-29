@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""contextd_mcp - stdio MCP server exposing contextd memory to AI agents.
+"""anamnesis_mcp - stdio MCP server exposing anamnesis memory to AI agents.
 
 No third-party dependencies: JSON-RPC 2.0 over stdin/stdout plus urllib.
 Works on Linux and Windows.
 
 Environment:
-  CONTEXTD_URL    default http://127.0.0.1:8090
-  CONTEXTD_TOKEN  token from /etc/contextd/contextd.env
-  CONTEXTD_TEAM   optional team slug: all memory tools work in the shared
+  ANAMNESIS_URL    default http://127.0.0.1:8090
+  ANAMNESIS_TOKEN  token from /etc/anamnesis/anamnesis.env
+  ANAMNESIS_TEAM   optional team slug: all memory tools work in the shared
                   team store (X-Context-Team); empty means personal store.
 """
 from __future__ import annotations
@@ -20,9 +20,9 @@ import sys
 import urllib.parse
 import urllib.request
 
-URL = os.environ.get("CONTEXTD_URL", "http://127.0.0.1:8090").rstrip("/")
-TOKEN = os.environ.get("CONTEXTD_TOKEN", "").strip()
-TEAM = os.environ.get("CONTEXTD_TEAM", "").strip()
+URL = os.environ.get("ANAMNESIS_URL", "http://127.0.0.1:8090").rstrip("/")
+TOKEN = os.environ.get("ANAMNESIS_TOKEN", "").strip()
+TEAM = os.environ.get("ANAMNESIS_TEAM", "").strip()
 PROTOCOL = "2025-06-18"
 
 TOOLS = [
@@ -279,7 +279,7 @@ TOOLS = [
     },
     {
         "name": "platform_whoami",
-        "description": "Show the tenant, profile, team, role, scopes and auth mode of the configured token (CONTEXTD_TEAM selects the team).",
+        "description": "Show the tenant, profile, team, role, scopes and auth mode of the configured token (ANAMNESIS_TEAM selects the team).",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -637,7 +637,7 @@ def handle(req: dict):
             "result": {
                 "protocolVersion": PROTOCOL,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "contextd", "version": "0.1.0"},
+                "serverInfo": {"name": "anamnesis", "version": "0.1.0"},
             },
         }
     if method in ("notifications/initialized", "initialized"):
@@ -686,7 +686,7 @@ def main() -> None:
         try:
             req = json.loads(line)
         except Exception as exc:
-            print(f"contextd_mcp: bad json ({exc})", file=sys.stderr, flush=True)
+            print(f"anamnesis_mcp: bad json ({exc})", file=sys.stderr, flush=True)
             continue
         if isinstance(req, list):
             responses = [handle(r) for r in req]

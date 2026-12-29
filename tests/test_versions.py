@@ -9,7 +9,7 @@
 """
 import asyncio
 
-import contextd
+import anamnesis
 
 PATH = "C:/skills/history/SKILL.md"
 
@@ -130,7 +130,7 @@ def test_doctor_reports_counts(client):
 
 def test_doctor_catches_broken_key(client):
     _publish(client, V1, "hash-v1")
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("DELETE FROM fact_keys")
         con.commit()
@@ -144,14 +144,14 @@ def test_doctor_catches_broken_key(client):
 
 def test_history_backfilled_from_existing_facts(client):
     """У старых баз реестра нет: миграция строит версии по фактам с путём."""
-    item = contextd.RememberIn(text="Чанк старого файла без реестра версий, но с путём",
+    item = anamnesis.RememberIn(text="Чанк старого файла без реестра версий, но с путём",
                                topic="skill/history", kind="skill",
                                source_path="C:/skills/legacy/SKILL.md", source_line=3,
                                source_hash="hash-legacy", embed=False)
-    asyncio.run(contextd._remember_one(item, strict=False, embed=False))
-    con = contextd._conn()
+    asyncio.run(anamnesis._remember_one(item, strict=False, embed=False))
+    con = anamnesis._conn()
     try:
-        contextd._migrate(con)
+        anamnesis._migrate(con)
         rows = con.execute(
             "SELECT id, path, hash, status FROM source_version WHERE path=?",
             ("C:/skills/legacy/SKILL.md",)).fetchall()
@@ -163,7 +163,7 @@ def test_history_backfilled_from_existing_facts(client):
 
 def _stamp_version(hash_value: str, when: str) -> None:
     """Проставить версии дату вручную: публикации подряд попадают в одну секунду."""
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("UPDATE source_version SET created_at=? WHERE hash=?",
                     (when, hash_value))

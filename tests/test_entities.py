@@ -34,8 +34,8 @@ def test_code_forms_collapse(mod):
 
 def test_path_kept_verbatim(mod):
     """Путь не склеивается: /remember_bulk и /remember-bulk — разные адреса."""
-    keys = {(t, k) for t, k in mod._entities("Ходит в C:\\Users\\alice\\work\\contextd")}
-    assert ("path", "c:\\users\\alice\\work\\contextd") in keys, keys
+    keys = {(t, k) for t, k in mod._entities("Ходит в C:\\Users\\alice\\work\\anamnesis")}
+    assert ("path", "c:\\users\\alice\\work\\anamnesis") in keys, keys
 
 
 # --- 2. запись ----------------------------------------------------------------
@@ -43,8 +43,8 @@ def test_remember_indexes_entity(client):
     client.post("/remember", json={"text": "Питание PSU-450: 24 В, 6.5 А",
                                    "topic": "infra", "kind": "fact", "embed": False})
     con = client.app.state  # noqa: F841  (совместимость: state не нужен)
-    import contextd
-    con = contextd._conn()
+    import anamnesis
+    con = anamnesis._conn()
     try:
         rows = [dict(r) for r in con.execute(
             "SELECT entity, etype, weight FROM fact_entity ORDER BY entity")]
@@ -88,8 +88,8 @@ def test_two_entities_rank_higher_than_one(client):
 def test_expired_fact_hidden_from_entity_channel(client):
     client.post("/remember", json={"text": "Сопло PRN1 0.6 для PETG",
                                    "topic": "print", "kind": "fact", "embed": False})
-    import contextd
-    con = contextd._conn()
+    import anamnesis
+    con = anamnesis._conn()
     try:
         con.execute("UPDATE facts SET expires_at='2000-01-01T00:00:00+00:00'")
         con.commit()
@@ -104,8 +104,8 @@ def test_expired_fact_hidden_from_entity_channel(client):
 def test_backfill_is_idempotent(client):
     client.post("/remember", json={"text": "Роутер Router1 на 192.0.2.1",
                                    "topic": "infra", "kind": "fact", "embed": False})
-    import contextd
-    con = contextd._conn()
+    import anamnesis
+    con = anamnesis._conn()
     try:
         con.execute("UPDATE facts SET ent_at=NULL")
         con.execute("DELETE FROM fact_entity")

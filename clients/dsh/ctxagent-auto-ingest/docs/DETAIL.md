@@ -20,8 +20,8 @@ Host-плагин DeepSeek Harness. Он сохраняет реплики DSH-�
    `~/.anamnesis.env` (строки `KEY=VALUE`):
 
    ```dotenv
-   CONTEXTD_URL=http://127.0.0.1:8090
-   CONTEXTD_TOKEN=<ваш токен>
+   ANAMNESIS_URL=http://127.0.0.1:8090
+   ANAMNESIS_TOKEN=<ваш токен>
    ```
 
    Не коммитьте этот файл и не передавайте токен в `runCmd`. Приложение
@@ -68,7 +68,7 @@ python clients/dsh/ctxagent-auto-ingest/ingest/dsh_sessions.py         # отп�
 `python`/`python3` из `PATH`. В Windows-лаунчере используется `py -3` или
 `python`; при необходимости задайте `ANAMNESIS_DSH_PYTHON` явно. Индексатор
 читает настройки из окружения или `~/.anamnesis.env`; поддерживаются
-`CONTEXTD_URL`/`CONTEXTD_TOKEN` (и алиасы `CTXD_URL`/`CTXD_TOKEN`).
+`ANAMNESIS_URL`/`ANAMNESIS_TOKEN` (и алиасы `CTXD_URL`/`CTXD_TOKEN`).
 
 Служебные файлы (`dsh_sessions.state.json`, журнал, ошибки) лежат вне
 репозитория по умолчанию:

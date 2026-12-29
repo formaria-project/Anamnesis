@@ -226,7 +226,7 @@ def main() -> int:
     parser.add_argument("--url", default="",
                         help="адрес ТОЛЬКО тестового экземпляра; обязателен с --apply")
     parser.add_argument("--token", default=os.environ.get(
-        "ANAMNESIS_TOKEN", os.environ.get("CONTEXTD_TOKEN", "")))
+        "ANAMNESIS_TOKEN", os.environ.get("ANAMNESIS_TOKEN", "")))
     parser.add_argument("--output", type=Path,
                         help="куда сохранить результат в JSON")
     parser.add_argument("--allow-nonempty", action="store_true",

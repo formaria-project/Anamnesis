@@ -1,11 +1,11 @@
-"""Интеграционные тесты PostgreSQL + pgvector бэкенда contextd.
+"""Интеграционные тесты PostgreSQL + pgvector бэкенда Anamnesis.
 
 Запуск (отдельная тестовая база, не рабочая):
-  CONTEXTD_BACKEND=postgres \
-  CONTEXTD_TEST_PG_DSN='postgresql://contextd:pass@127.0.0.1:5433/contextd_test' \
+  ANAMNESIS_BACKEND=postgres \
+  ANAMNESIS_TEST_PG_DSN='postgresql://anamnesis:pass@127.0.0.1:5433/anamnesis_test' \
   pytest -q tests/test_postgres_backend.py
 
-Без CONTEXTD_TEST_PG_DSN модуль пропускается: обычный `pytest -q` продолжает
+Без ANAMNESIS_TEST_PG_DSN модуль пропускается: обычный `pytest -q` продолжает
 гонять SQLite-тесты без внешних сервисов.
 """
 import os
@@ -13,13 +13,13 @@ import os
 import pytest
 
 pytestmark = pytest.mark.skipif(
-    not os.environ.get("CONTEXTD_TEST_PG_DSN"),
-    reason="CONTEXTD_TEST_PG_DSN not set (PostgreSQL integration tests)",
+    not os.environ.get("ANAMNESIS_TEST_PG_DSN"),
+    reason="ANAMNESIS_TEST_PG_DSN not set (PostgreSQL integration tests)",
 )
-if os.environ.get("CONTEXTD_BACKEND") != "postgres":
-    pytest.skip("run with CONTEXTD_BACKEND=postgres", allow_module_level=True)
+if os.environ.get("ANAMNESIS_BACKEND") != "postgres":
+    pytest.skip("run with ANAMNESIS_BACKEND=postgres", allow_module_level=True)
 
-import contextd  # noqa: E402
+import anamnesis  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 TABLES = (
@@ -36,11 +36,11 @@ TABLES = (
 
 @pytest.fixture()
 def api():
-    with TestClient(contextd.app) as c:
-        con = contextd._conn()
+    with TestClient(anamnesis.app) as c:
+        con = anamnesis._conn()
         try:
             con.execute("TRUNCATE " + ", ".join(TABLES) + " RESTART IDENTITY")
-            contextd._seed_platform(con)
+            anamnesis._seed_platform(con)
             con.commit()
         finally:
             con.close()
@@ -82,7 +82,7 @@ def test_remember_duplicate_recall_and_forget(api):
     ids = [i["id"] for i in r.json()["items"]]
     assert fid in ids
 
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         assert con.execute("SELECT count(*) c FROM fact_search WHERE fact_id=?",
                            (fid,)).fetchone()["c"] == 1
@@ -95,7 +95,7 @@ def test_remember_duplicate_recall_and_forget(api):
 
     r = api.delete("/forget", params={"id": fid})
     assert r.status_code == 200 and r.json()["deleted"] == 1
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         assert con.execute("SELECT count(*) c FROM facts").fetchone()["c"] == 0
         assert con.execute("SELECT count(*) c FROM fact_search").fetchone()["c"] == 0
@@ -120,17 +120,17 @@ def test_pgvector_upsert_and_neighbor_query(api):
     fid = api.post("/remember", json={
         "text": "zzvectorpg факт с вектором для pgvector", "topic": "test/vec",
         "kind": "fact"}).json()["id"]
-    vec = [0.01] * contextd.EMBED_DIM
-    contextd._store_vector(fid, vec, {"text": "zzvectorpg"})
-    con = contextd._conn()
+    vec = [0.01] * anamnesis.EMBED_DIM
+    anamnesis._store_vector(fid, vec, {"text": "zzvectorpg"})
+    con = anamnesis._conn()
     try:
         assert con.execute("SELECT count(*) c FROM fact_vec").fetchone()["c"] == 1
-        neigh = contextd._vec_neighbors(con, vec, "fact", limit=3)
+        neigh = anamnesis._vec_neighbors(con, vec, "fact", limit=3)
         assert neigh and neigh[0]["id"] == fid
         assert neigh[0]["cos"] > 0.99
     finally:
         con.close()
-    stats = contextd._vec_stats()
+    stats = anamnesis._vec_stats()
     assert stats == {"facts": 1, "rows": 1, "orphans": 0}
 
 
@@ -138,7 +138,7 @@ def test_search_trigger_updates_after_direct_update(api):
     fid = api.post("/remember", json={
         "text": "zzoldtok факт до обновления", "topic": "test/trigger",
         "kind": "fact"}).json()["id"]
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("UPDATE facts SET text=? WHERE id=?",
                     ("zznewtok факт после обновления", fid))
@@ -157,15 +157,15 @@ def test_source_version_uses_returning_id(api):
     fid = api.post("/remember", json={
         "text": "zzversionpg факт версии источника", "topic": "test/versions",
         "kind": "fact"}).json()["id"]
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
-        out = contextd._version_publish(con, "/tmp/zzversionpg.py", "sha-1", 1,
+        out = anamnesis._version_publish(con, "/tmp/zzversionpg.py", "sha-1", 1,
                                          "test", chunk_ids=[fid])
         con.commit()
         assert out["id"] > 0 and out["action"] == "published"
-        live = contextd._version_live(con, "/tmp/zzversionpg.py")
+        live = anamnesis._version_live(con, "/tmp/zzversionpg.py")
         assert live and live["id"] == out["id"]
-        chunks = contextd._version_chunks(con, out["id"])
+        chunks = anamnesis._version_chunks(con, out["id"])
         assert [c["id"] for c in chunks] == [fid]
     finally:
         con.close()
@@ -207,7 +207,7 @@ def test_graph_path_backfill_and_conflict_on_postgres(api):
     res = api.post(f"/conflicts/{card['id']}/resolve",
                    json={"action": "keep_b", "note": "PG winner B"}).json()
     assert res["winner_id"] == b and res["loser_id"] == a
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         lost = con.execute("SELECT invalid_at,superseded_by FROM facts WHERE id=?",
                            (a,)).fetchone()
@@ -240,12 +240,12 @@ def test_llm_update_on_postgres_and_audit(api, monkeypatch):
                     "relations": [{"target_id": old["id"], "kind": "related",
                                    "confidence": 0.8, "note": "PG связь"}]}
 
-    monkeypatch.setattr(contextd, "LLM_ENABLED", True)
-    monkeypatch.setattr(contextd, "LLM_AUTO", False)
-    monkeypatch.setattr(contextd, "_llm_chat", lambda: Fake())
+    monkeypatch.setattr(anamnesis, "LLM_ENABLED", True)
+    monkeypatch.setattr(anamnesis, "LLM_AUTO", False)
+    monkeypatch.setattr(anamnesis, "_llm_chat", lambda: Fake())
     res = api.post("/llm/consolidate", params={"fact_id": new["id"]}).json()
     assert res["applied"] is True and res["effective_operation"] == "UPDATE", res
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         lost = con.execute("SELECT invalid_at,superseded_by FROM facts WHERE id=?",
                            (old["id"],)).fetchone()
@@ -319,7 +319,7 @@ def test_code_understanding_and_tenant_schema_on_postgres(api):
     tenant_repos = [x["name"] for x in api.get("/code/repos", headers=h).json()["items"]]
     assert "tenant_code" not in default_repos and "pgdemo" in default_repos
     assert tenant_repos == ["tenant_code"]
-    con = contextd._control_conn()
+    con = anamnesis._control_conn()
     try:
         assert con.execute(
             "SELECT count(*) c FROM facts WHERE text LIKE '%771122%'").fetchone()["c"] == 0
@@ -369,7 +369,7 @@ def test_pg_search_normalization_matches_unaccent_and_punctuation(api):
     assert r.status_code == 200, r.text
     fid = r.json()["id"]
 
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         row = con.execute(
             "SELECT document::text AS d, doc_len FROM fact_search "
@@ -384,7 +384,7 @@ def test_pg_search_normalization_matches_unaccent_and_punctuation(api):
         assert "'state.json'" not in doc and "'nut_depth'" not in doc
         assert "'strasse'" in doc and "'straße'" not in doc
         norm = con.execute(
-            "SELECT contextd_search_normalize(?) AS n",
+            "SELECT anamnesis_search_normalize(?) AS n",
             (text + " test/parity",)).fetchone()["n"]
         # Два sentinel-токена отделяют text/topic/tags; без них фраза
         # «append → test» пересекала бы границу полей, чего FTS5 не делает.
@@ -401,10 +401,10 @@ def test_pg_search_normalization_matches_unaccent_and_punctuation(api):
             "жесткий", "strasse"]
         assert pg_store.pg_query_tokens(con, "state.json") == [
             "state", "json"]
-        contextd._PG_AVGDL_CACHE.clear()
-        assert contextd._pg_avgdl(con) == pytest.approx(float(doc_len))
-        contextd._PG_BM25_INFO.clear()
-        parts, idf = contextd._pg_bm25_form_info(con, "state.json", 1, prefix=True)
+        anamnesis._PG_AVGDL_CACHE.clear()
+        assert anamnesis._pg_avgdl(con) == pytest.approx(float(doc_len))
+        anamnesis._PG_BM25_INFO.clear()
+        parts, idf = anamnesis._pg_bm25_form_info(con, "state.json", 1, prefix=True)
         assert parts == ["state", "json"] and idf >= 0
     finally:
         con.close()
@@ -416,7 +416,7 @@ def test_pg_search_normalization_matches_unaccent_and_punctuation(api):
         assert fid in _parity_recall(api, q), q
 
     # UPDATE facts должен пересчитать и document, и doc_len тем же триггером.
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("UPDATE facts SET text=? WHERE id=?",
                     ("zzpgparity updated fresh-token", fid))
@@ -426,16 +426,94 @@ def test_pg_search_normalization_matches_unaccent_and_punctuation(api):
             "WHERE fact_id=?", (fid,)).fetchone()
         assert "'fresh'" in row["d"] and "'state'" not in row["d"]
         norm = con.execute(
-            "SELECT contextd_search_normalize(?) AS n",
+            "SELECT anamnesis_search_normalize(?) AS n",
             ("zzpgparity updated fresh-token test/parity",)).fetchone()["n"]
         assert row["doc_len"] == len(norm.split())
-        contextd._PG_AVGDL_CACHE.clear()
-        assert contextd._pg_avgdl(con) == pytest.approx(float(row["doc_len"]))
-        contextd._PG_BM25_INFO.clear()
+        anamnesis._PG_AVGDL_CACHE.clear()
+        assert anamnesis._pg_avgdl(con) == pytest.approx(float(row["doc_len"]))
+        anamnesis._PG_BM25_INFO.clear()
         assert fid not in _parity_recall(api, "state.json")
         assert fid in _parity_recall(api, "fresh-token")
     finally:
         con.close()
+
+
+def test_pg_search_schema_migration_uses_named_functions(api):
+    """Схема тенанта: именованные функции, триггеры и пересборка индекса.
+
+    init_pg создаёт функции в схеме тенанта, пересоздаёт триггеры facts_search_*
+    на anamnesis_search_sync и по версии meta пересобирает fact_search. Старая
+    мета и прежнее содержимое fact_search заменяются актуальными.
+    """
+    import pg_store
+
+    schema = "legacy_search_mig"
+    con = anamnesis._control_conn()
+    try:
+        con.execute("SET search_path TO public")
+        con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        con.execute(f"CREATE SCHEMA {schema}")
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+
+        ts = "2026-12-29T00:00:00+00:00"
+        con.execute(
+            f"INSERT INTO {schema}.facts(topic,kind,text,source_path,"
+            "created_at,updated_at,archived_at) "
+            "VALUES('t','fact','fresh-token text','',?,?,?)",
+            (ts, ts, ""))
+        fid = con.execute(
+            f"SELECT id FROM {schema}.facts").fetchone()["id"]
+        con.execute(
+            f"UPDATE {schema}.meta SET value='3' WHERE key='pg_search_schema'")
+        con.execute(
+            f"UPDATE {schema}.fact_search SET "
+            "document=to_tsvector('simple','stale'), doc_len=0")
+
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+
+        funcs = {r["proname"] for r in con.execute(
+            "SELECT p.proname FROM pg_proc p "
+            "JOIN pg_namespace n ON n.oid = p.pronamespace "
+            "WHERE n.nspname = ? AND p.proname LIKE 'anamnesis_search_%'",
+            (schema,)).fetchall()}
+        assert funcs == {"anamnesis_search_normalize",
+                         "anamnesis_search_sync"}
+
+        trigs = {r["tgname"]: r["proname"] for r in con.execute(
+            "SELECT t.tgname, p.proname FROM pg_trigger t "
+            "JOIN pg_proc p ON p.oid = t.tgfoid "
+            f"WHERE t.tgrelid = '{schema}.facts'::regclass "
+            "AND NOT t.tgisinternal").fetchall()}
+        expected = {"facts_search_ai", "facts_search_au", "facts_search_ad"}
+        assert expected <= set(trigs)
+        assert all(trigs[name] == "anamnesis_search_sync"
+                   for name in expected)
+
+        row = con.execute(
+            f"SELECT value FROM {schema}.meta "
+            "WHERE key='pg_search_schema'").fetchone()
+        assert row["value"] == pg_store.PG_SEARCH_SCHEMA_VERSION == "4"
+        doc = con.execute(
+            f"SELECT document::text AS d, doc_len FROM {schema}.fact_search "
+            "WHERE fact_id=?", (fid,)).fetchone()
+        assert "'fresh'" in doc["d"] and "'stale'" not in doc["d"]
+        assert "'anamnesisfieldboundary'" in doc["d"]
+        assert doc["doc_len"] > 0
+        # Триггер после пересоздания обновляет документ через новую функцию.
+        con.execute(
+            f"UPDATE {schema}.facts SET text='updated-token text' WHERE id=?",
+            (fid,))
+        doc = con.execute(
+            f"SELECT document::text AS d FROM {schema}.fact_search "
+            "WHERE fact_id=?", (fid,)).fetchone()
+        assert "'updated'" in doc["d"] and "'fresh'" not in doc["d"]
+    finally:
+        try:
+            con.execute("SET search_path TO public")
+            con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            con.commit()
+        finally:
+            con.close()
 
 
 def test_pg_migrates_legacy_facts_index_for_archive(api):
@@ -448,12 +526,12 @@ def test_pg_migrates_legacy_facts_index_for_archive(api):
     вызывает ту же _pg_migrate_facts_archive().
     """
     schema = "legacy_archive_mig"
-    con = contextd._control_conn()
+    con = anamnesis._control_conn()
     try:
         con.execute("SET search_path TO public")
         con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         con.execute(f"CREATE SCHEMA {schema}")
-        contextd.init_pg(con, dim=contextd.EMBED_DIM, schema=schema)
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
         # Откатываем facts к виду до 0.0.3: без archived_at и с полным ux_facts.
         con.execute(f"DROP INDEX IF EXISTS {schema}.ix_facts_archived")
         con.execute(f"DROP INDEX IF EXISTS {schema}.ux_facts")
@@ -462,7 +540,7 @@ def test_pg_migrates_legacy_facts_index_for_archive(api):
             f"CREATE UNIQUE INDEX ux_facts ON {schema}.facts"
             "(topic, kind, md5(text), source_path)")
 
-        contextd.init_pg(con, dim=contextd.EMBED_DIM, schema=schema)
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
 
         cols = {r["column_name"] for r in con.execute(
             "SELECT column_name FROM information_schema.columns "
@@ -490,7 +568,7 @@ def test_pg_migrates_legacy_facts_index_for_archive(api):
         assert con.execute(
             f"SELECT count(*) c FROM {schema}.facts").fetchone()["c"] == 2
         # Второй активный дубль частичный индекс по-прежнему не пускает.
-        with pytest.raises(contextd.DB_ERRORS):
+        with pytest.raises(anamnesis.DB_ERRORS):
             con.execute(insert, (ts, ts, ""))
     finally:
         try:

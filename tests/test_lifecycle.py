@@ -81,7 +81,7 @@ def test_stale_flag_when_review_overdue(client):
 
 def test_validity_fields_present_in_every_item(client):
     _remember(client, text="Порог дедупликации по основам слов поднят после замера",
-              topic="contextd", kind="decision")
+              topic="anamnesis", kind="decision")
     items = _recall(client, q="порог дедупликации основам слов")["items"]
     assert items
     it = items[0]
@@ -105,9 +105,9 @@ def test_duplicate_count_grows_on_repeat(client):
 
 def test_revision_count_on_supersede(client):
     old = _remember(client, text="Порог почти-дубля установлен в 0.72 по основам слов текста",
-                    topic="contextd", kind="decision")
+                    topic="anamnesis", kind="decision")
     new = _remember(client, text="Порог почти-дубля установлен в 0.85 по основам слов текста",
-                    topic="contextd", kind="decision")
+                    topic="anamnesis", kind="decision")
     assert new["action"] == "superseded", new
     assert new["id"] != old["id"]
 
@@ -144,7 +144,7 @@ def test_recall_track_hits_false_does_not_touch_counter(client, mod):
     слой навсегда. Замеры бенчмарка гоняют тысячи запросов по одной базе —
     без флага каждый прогон переписывает разметку слоёв под следующим."""
     fid = _remember(client, text="Замер поиска не должен менять счётчик обращений",
-                    topic="contextd", kind="decision")["id"]
+                    topic="anamnesis", kind="decision")["id"]
     con = mod._conn()
     try:
         before = con.execute("SELECT hits FROM facts WHERE id=?", (fid,)).fetchone()[0]

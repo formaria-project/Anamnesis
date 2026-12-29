@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ctx — история памяти contextd глазами git: versions, diff, rollback, doctor.
+"""ctx — история памяти anamnesis глазами git: versions, diff, rollback, doctor.
 
 Запуск с машины агента (не на сервере): читает адрес и токен из окружения или
 `~/.anamnesis.env`, как остальные индексаторы.
@@ -41,7 +41,7 @@ def _env() -> dict[str, str]:
 
 def _base() -> str:
     env = _env()
-    return (os.environ.get("CONTEXTD_URL") or env.get("CONTEXTD_URL")
+    return (os.environ.get("ANAMNESIS_URL") or env.get("ANAMNESIS_URL")
             or "http://127.0.0.1:8090").rstrip("/")
 
 
@@ -50,7 +50,7 @@ def _token() -> str:
 
 
 def _team() -> str:
-    return (os.environ.get("CONTEXTD_TEAM") or _env().get("CONTEXTD_TEAM", "")
+    return (os.environ.get("ANAMNESIS_TEAM") or _env().get("ANAMNESIS_TEAM", "")
             or "").strip()
 
 
@@ -179,7 +179,7 @@ def cmd_doctor(args) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="ctx", description="история памяти contextd")
+    ap = argparse.ArgumentParser(prog="ctx", description="история памяти anamnesis")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("history", help="версии файла")

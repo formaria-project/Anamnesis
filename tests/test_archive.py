@@ -16,7 +16,7 @@ import sqlite3
 
 import pytest
 
-import contextd
+import anamnesis
 import memfs
 
 
@@ -27,12 +27,12 @@ def _remember(client, text, **kw):
 
 
 def _remember_raw(text, topic="wp4/raw", kind="fact", sha="", **kw):
-    item = contextd.RememberIn(text=text, topic=topic, kind=kind, **kw)
-    return asyncio.run(contextd._remember_one(item, strict=True, sha=sha))
+    item = anamnesis.RememberIn(text=text, topic=topic, kind=kind, **kw)
+    return asyncio.run(anamnesis._remember_one(item, strict=True, sha=sha))
 
 
 def _row(fid):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         row = con.execute("SELECT * FROM facts WHERE id=?", (int(fid),)).fetchone()
         return dict(row) if row else None
@@ -41,7 +41,7 @@ def _row(fid):
 
 
 def _set_fields(fid, **fields):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         sets = ", ".join(f"{k}=?" for k in fields)
         con.execute(f"UPDATE facts SET {sets} WHERE id=?",
@@ -52,7 +52,7 @@ def _set_fields(fid, **fields):
 
 
 def _count(sql, params=()):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         return con.execute(sql, params).fetchone()[0]
     finally:
@@ -60,7 +60,7 @@ def _count(sql, params=()):
 
 
 def _hash_owner(sha):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         row = con.execute("SELECT fact_id FROM fact_hash WHERE sha=?",
                           (sha,)).fetchone()
@@ -84,8 +84,8 @@ def _restore(client, **params):
 def _insert_fact(text, topic, kind="fact", source_path="", archived_at="",
                  source="manual"):
     """Прямая вставка строки facts + fact_keys в обход дедупликации /remember."""
-    now = contextd._now()
-    con = contextd._conn()
+    now = anamnesis._now()
+    con = anamnesis._conn()
     try:
         cur = con.execute(
             "INSERT INTO facts(topic,kind,text,source,created_at,updated_at,"
@@ -93,7 +93,7 @@ def _insert_fact(text, topic, kind="fact", source_path="", archived_at="",
             (topic, kind, text, source, now, now, source_path, archived_at))
         fid = int(cur.fetchone()["id"])
         con.execute("INSERT INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?)",
-                    (fid, contextd._nkey(text), kind))
+                    (fid, anamnesis._nkey(text), kind))
         con.commit()
     finally:
         con.close()
@@ -102,7 +102,7 @@ def _insert_fact(text, topic, kind="fact", source_path="", archived_at="",
 
 def _vec(*main):
     import math
-    vec = list(main) + [0.0] * (contextd.EMBED_DIM - len(main))
+    vec = list(main) + [0.0] * (anamnesis.EMBED_DIM - len(main))
     norm = math.sqrt(sum(x * x for x in vec)) or 1.0
     return [x / norm for x in vec]
 
@@ -456,9 +456,9 @@ def test_archive_hidden_from_links_related_conflicts_graph_and_memfs(client):
     link = client.post("/link", json={
         "src_id": r1, "dst_id": r2, "kind": "manual", "note": "wp4"}).json()
     assert link["ok"]
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
-        now = contextd._now()
+        now = anamnesis._now()
         con.execute(
             "INSERT INTO fact_conflict(pair_key,fact_a,fact_b,status,source,"
             "confidence,note,created_at,updated_at) VALUES(?,?,?,'open','semantic',"
@@ -489,7 +489,7 @@ def test_archive_hidden_from_links_related_conflicts_graph_and_memfs(client):
                    **gkw)["id"]
     g2 = _remember(client, "Сервер Nova PRN7 с адресом 192.0.2.78 использует PostgreSQL",
                    **gkw)["id"]
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         common = con.execute(
             "SELECT e1.dst_id AS id FROM graph_edge e1 "
@@ -593,13 +593,13 @@ def test_new_active_sha_does_not_confirm_archived_and_rebinds_hash(client):
 
 
 def test_recall_vector_and_entity_channels_hide_archived(client, monkeypatch):
-    monkeypatch.setattr(contextd, "_vec_ready", True)
+    monkeypatch.setattr(anamnesis, "_vec_ready", True)
     v = _vec(0.0, 1.0, 0.0)
 
     async def fake_embed(text):
         return v
 
-    monkeypatch.setattr(contextd, "_embed", fake_embed)
+    monkeypatch.setattr(anamnesis, "_embed", fake_embed)
 
     # Векторный канал: оба вектора совпадают с запросом, решение — за фильтром
     # видимости после kNN, а не за близостью.
@@ -609,8 +609,8 @@ def test_recall_vector_and_entity_channels_hide_archived(client, monkeypatch):
     b = _remember(client, "Заметка про калибровку стола и первого слоя печати "
                   "WP4VEC-2: длинное описание для проверки фильтра векторов",
                   topic="wp4/vec", kind="note", embed=False)["id"]
-    contextd._store_vector(a, v)
-    contextd._store_vector(b, v)
+    anamnesis._store_vector(a, v)
+    anamnesis._store_vector(b, v)
     vparams = {"q": "векторныйзапрос", "fts_w": 0, "ent_w": 0, "rare_w": 0,
                "graph_w": 0, "temporal_w": 0, "per_topic": 10, "limit": 10}
     ids = {i["id"] for i in client.get("/recall", params=vparams).json()["items"]}
@@ -682,13 +682,13 @@ def test_near_duplicate_does_not_merge_into_archived(client):
 
 
 def test_semantic_duplicate_ignores_archived(client, monkeypatch):
-    monkeypatch.setattr(contextd, "_vec_ready", True)
+    monkeypatch.setattr(anamnesis, "_vec_ready", True)
     same = _vec(1.0, 0.0, 0.0)
 
     async def fake_embed(text):
         return same
 
-    monkeypatch.setattr(contextd, "_embed", fake_embed)
+    monkeypatch.setattr(anamnesis, "_embed", fake_embed)
     kw = dict(topic="wp4/sem", kind="fact", source="manual")
     a = _remember_raw("Сервер Бета выделяет тридцать два гигабайта памяти под кэш",
                       **kw)
@@ -758,13 +758,13 @@ def test_dedupe_skips_archived_and_groups_by_topic_and_kind(client):
 
 
 def test_maintenance_does_not_touch_archived(client, monkeypatch):
-    monkeypatch.setattr(contextd, "_vec_ready", True)
+    monkeypatch.setattr(anamnesis, "_vec_ready", True)
     same = _vec(1.0, 0.0, 0.0)
 
     async def fake_embed(text):
         return same
 
-    monkeypatch.setattr(contextd, "_embed", fake_embed)
+    monkeypatch.setattr(anamnesis, "_embed", fake_embed)
     kw = dict(topic="wp4/maint", kind="fact", source="manual")
     a = _remember_raw("Правило печати: первый слой проверять по юбке", **kw)
     assert a["action"] == "inserted"
@@ -799,13 +799,13 @@ def test_merge_duplicate_pair_refuses_archived(client):
     text = "Дубль для проверки слияния архивных записей WP4MP-1"
     keep = _insert_fact(text, "wp4/mp", "fact", source_path="a.md")
     drop = _insert_fact(text, "wp4/mp", "fact", source_path="b.md")
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("UPDATE facts SET archived_at=? WHERE id=?",
                     ("2026-01-01T00:00:00+00:00", drop))
         con.commit()
-        now = contextd._now()
-        assert contextd._merge_duplicate_pair(con, keep, drop, now) is False
+        now = anamnesis._now()
+        assert anamnesis._merge_duplicate_pair(con, keep, drop, now) is False
         con.commit()
         row_drop = dict(con.execute("SELECT * FROM facts WHERE id=?",
                                     (drop,)).fetchone())
@@ -813,7 +813,7 @@ def test_merge_duplicate_pair_refuses_archived(client):
         # Контроль: без архива та же пара сливается.
         con.execute("UPDATE facts SET archived_at='' WHERE id=?", (drop,))
         con.commit()
-        assert contextd._merge_duplicate_pair(con, keep, drop, now) is True
+        assert anamnesis._merge_duplicate_pair(con, keep, drop, now) is True
         con.commit()
         row_drop = dict(con.execute("SELECT * FROM facts WHERE id=?",
                                     (drop,)).fetchone())
@@ -823,12 +823,12 @@ def test_merge_duplicate_pair_refuses_archived(client):
 
 
 def test_reindex_skips_archived_and_picks_restored_incrementally(client, monkeypatch):
-    monkeypatch.setattr(contextd, "_vec_ready", True)
+    monkeypatch.setattr(anamnesis, "_vec_ready", True)
 
     async def fake_embed(text):
         return _vec(1.0, 0.0, 0.0)
 
-    monkeypatch.setattr(contextd, "_embed", fake_embed)
+    monkeypatch.setattr(anamnesis, "_embed", fake_embed)
     a = _remember(client, "Активная запись для переиндексации WP4RIX-1",
                   topic="wp4/rix", embed=False)["id"]
     b = _remember(client, "Архивная запись для переиндексации WP4RIX-2",
@@ -841,7 +841,7 @@ def test_reindex_skips_archived_and_picks_restored_incrementally(client, monkeyp
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["total"] == 2 and body["indexed"] == 2, body
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         vec_ids = {int(x["fact_id"]) for x in con.execute(
             "SELECT fact_id FROM fact_vec")}
@@ -850,7 +850,7 @@ def test_reindex_skips_archived_and_picks_restored_incrementally(client, monkeyp
     assert vec_ids == {a, c}, "архивный факт не должен получать и держать вектор"
 
     # Обычный (инкрементальный) /reindex не досчитывает архив.
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("DELETE FROM fact_vec WHERE fact_id=?", (a,))
         con.commit()
@@ -858,7 +858,7 @@ def test_reindex_skips_archived_and_picks_restored_incrementally(client, monkeyp
         con.close()
     body = client.post("/reindex", params={"limit": 1000}).json()
     assert body["total"] == 1 and body["indexed"] == 1, body
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         vec_ids = {int(x["fact_id"]) for x in con.execute(
             "SELECT fact_id FROM fact_vec")}
@@ -870,7 +870,7 @@ def test_reindex_skips_archived_and_picks_restored_incrementally(client, monkeyp
     _restore(client, ids=str(b))
     body = client.post("/reindex", params={"limit": 1000}).json()
     assert body["total"] == 1 and body["indexed"] == 1, body
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         vec_ids = {int(x["fact_id"]) for x in con.execute(
             "SELECT fact_id FROM fact_vec")}

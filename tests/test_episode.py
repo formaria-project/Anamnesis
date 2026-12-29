@@ -3,7 +3,7 @@
 Провенанс бесполезен, если по нему нельзя пройти: `episode_id`/`source_path`
 дают список соседей, отсортированный по расстоянию до строки иглы.
 """
-import contextd
+import anamnesis
 
 
 def _ingest(client, items):

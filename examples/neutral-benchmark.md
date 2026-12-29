@@ -72,10 +72,10 @@
 
 ```bash
 # Терминал 1: отдельная тестовая БД и сервер на loopback.
-export CONTEXTD_DB=/tmp/anamnesis-neutral.db
-export CONTEXTD_BACKEND=sqlite
-export CONTEXTD_TOKEN=neutral-demo-token
-uvicorn --app-dir server contextd:app --host 127.0.0.1 --port 8090
+export ANAMNESIS_DB=/tmp/anamnesis-neutral.db
+export ANAMNESIS_BACKEND=sqlite
+export ANAMNESIS_TOKEN=neutral-demo-token
+uvicorn --app-dir server anamnesis:app --host 127.0.0.1 --port 8090
 
 # Терминал 2: сухой прогон, затем запись в тестовый экземпляр.
 python examples/run_neutral_benchmark.py

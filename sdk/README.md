@@ -44,9 +44,9 @@ from anamnesis import AnamnesisClient, AnamnesisError
 from anamnesis_connectors import CodeRepoConnector, MemoryDirectoryConnector
 
 client = AnamnesisClient(
-    os.environ.get("CONTEXTD_URL", "http://127.0.0.1:8090"),
-    token=os.environ["CONTEXTD_TOKEN"],
-    team=os.environ.get("CONTEXTD_TEAM") or None,  # None — личный store профиля
+    os.environ.get("ANAMNESIS_URL", "http://127.0.0.1:8090"),
+    token=os.environ["ANAMNESIS_TOKEN"],
+    team=os.environ.get("ANAMNESIS_TEAM") or None,  # None — личный store профиля
     timeout=30,
 )
 ```
@@ -69,9 +69,9 @@ import { CodeRepoConnector, MemoryDirectoryConnector } from "./sdk/javascript/co
 //   import { CodeRepoConnector } from "@anamnesis/sdk/connectors";
 
 const client = new AnamnesisClient({
-  baseUrl: process.env.CONTEXTD_URL ?? "http://127.0.0.1:8090",
-  token: process.env.CONTEXTD_TOKEN,
-  team: process.env.CONTEXTD_TEAM ?? "",  // пусто — личный store профиля
+  baseUrl: process.env.ANAMNESIS_URL ?? "http://127.0.0.1:8090",
+  token: process.env.ANAMNESIS_TOKEN,
+  team: process.env.ANAMNESIS_TEAM ?? "",  // пусто — личный store профиля
   timeoutMs: 30000,
 });
 ```
@@ -96,7 +96,7 @@ const client = new AnamnesisClient({
 ```python
 from anamnesis import AnamnesisClient, AnamnesisError
 
-client = AnamnesisClient("http://127.0.0.1:8090", token=os.environ["CONTEXTD_TOKEN"])
+client = AnamnesisClient("http://127.0.0.1:8090", token=os.environ["ANAMNESIS_TOKEN"])
 
 print(client.health())                       # GET /health (сервер отдаёт и без токена)
 
@@ -123,7 +123,7 @@ except AnamnesisError as exc:
 ```js
 import { AnamnesisClient, AnamnesisError } from "./sdk/javascript/anamnesis.mjs";
 
-const client = new AnamnesisClient({ baseUrl: "http://127.0.0.1:8090", token: process.env.CONTEXTD_TOKEN });
+const client = new AnamnesisClient({ baseUrl: "http://127.0.0.1:8090", token: process.env.ANAMNESIS_TOKEN });
 
 console.log(await client.health());
 await client.remember("PSU450 тянет одну карту ~180 Вт", {

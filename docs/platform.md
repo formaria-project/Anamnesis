@@ -12,9 +12,9 @@ Anamnesis поддерживает несколько независимых п�
 
 | Тенант | SQLite | PostgreSQL |
 |---|---|---|
-| `default` | файл `CONTEXTD_DB` | схема `public` |
-| `acme` | `CONTEXTD_TENANT_DIR/acme.db` (по умолчанию `<каталог CONTEXTD_DB>/tenants`) | схема `tenant_acme` |
-| store профиля `u_alice` / команды `t_acme` | `CONTEXTD_TENANT_DIR/u_alice.db` / `t_acme.db` | схемы `tenant_u_alice` / `tenant_t_acme` |
+| `default` | файл `ANAMNESIS_DB` | схема `public` |
+| `acme` | `ANAMNESIS_TENANT_DIR/acme.db` (по умолчанию `<каталог ANAMNESIS_DB>/tenants`) | схема `tenant_acme` |
+| store профиля `u_alice` / команды `t_acme` | `ANAMNESIS_TENANT_DIR/u_alice.db` / `t_acme.db` | схемы `tenant_u_alice` / `tenant_t_acme` |
 
 Правила:
 
@@ -28,7 +28,7 @@ Anamnesis поддерживает несколько независимых п�
   статус `active|disabled`, даты. Удаления тенанта нет: его можно выключить
   (`PATCH ... {"status":"disabled"}`) и включить обратно. Данные при отключении
   сохраняются, токены перестают работать (`401`).
-- `CONTEXTD_TENANT_DIR` задаёт каталог SQLite-файлов тенантов. В PostgreSQL
+- `ANAMNESIS_TENANT_DIR` задаёт каталог SQLite-файлов тенантов. В PostgreSQL
   имена схем строятся сервером как `tenant_<slug>`; `search_path` соединения
   для тенанта — `<схема>, public`, все таблицы создаются в его схеме.
 - Control plane — таблицы `platform_tenant` и `platform_token` в **default**
@@ -56,7 +56,7 @@ HTTP-запрос получает `Identity.tenant`; `_conn()` открывае
 
 ## Эмбеддинги и несколько store
 
-`CONTEXTD_EMBED_URL`, `CONTEXTD_EMBED_MODEL` и `CONTEXTD_EMBED_DIM` читаются
+`ANAMNESIS_EMBED_URL`, `ANAMNESIS_EMBED_MODEL` и `ANAMNESIS_EMBED_DIM` читаются
 один раз при старте процесса и **общие для всех store**: default, именованных
 тенантов и store профилей/команд (`u_*`, `t_*`) — как для SQLite-файлов, так и
 для схем PostgreSQL. Один процесс не может считать один store моделью `bge-m3`,
@@ -76,9 +76,9 @@ env (`embed_model`, `embed_dim`) и поля `embed_model_stored`, `embed_dim_st
 команды — `force` стирает `fact_vec` и обновляет `meta` именно этого store.
 
 Если нужна **другая модель** (или другая размерность), запустите второй
-экземпляр Anamnesis: отдельный процесс/контейнер со своими `CONTEXTD_EMBED_*`,
-своей БД (`CONTEXTD_DB`; для PostgreSQL — отдельной базой) и, для SQLite, своим
-`CONTEXTD_TENANT_DIR`. Отдельный store в том же процессе или отдельная схема в
+экземпляр Anamnesis: отдельный процесс/контейнер со своими `ANAMNESIS_EMBED_*`,
+своей БД (`ANAMNESIS_DB`; для PostgreSQL — отдельной базой) и, для SQLite, своим
+`ANAMNESIS_TENANT_DIR`. Отдельный store в том же процессе или отдельная схема в
 той же базе для этого не подходят.
 
 Отдельный store для другой истории, но с той же моделью — это новый профиль,
@@ -107,7 +107,7 @@ curl -s -X POST "$ANAMNESIS_URL/platform/tokens" \
 
 Два способа:
 
-1. **Legacy-токен** `CONTEXTD_TOKEN` (env/файл секрета). Даёт роль `admin`,
+1. **Legacy-токен** `ANAMNESIS_TOKEN` (env/файл секрета). Даёт роль `admin`,
    `is_root=true` и тенанта `default`. Пустой `TOKEN` — это
    исторический тестовый/локальный режим: доступ без заголовка (и с
    произвольным не-`ana_` заголовком) считается root-доступом default.
@@ -232,13 +232,13 @@ Python SDK предоставляет методы `whoami()`, `list_tenants()`,
 `update_team()`, `list_profiles()`, `create_profile()`, `update_profile()`,
 `list_team_members()`, `add_team_member()`, `update_team_member()`,
 `remove_team_member()`; в JavaScript — `camelCase`-аналоги и snake_case-алиасы.
-Конструктор клиента принимает `team`; MCP/hook/CLI читают `CONTEXTD_TEAM`. См.
+Конструктор клиента принимает `team`; MCP/hook/CLI читают `ANAMNESIS_TEAM`. См.
 [`sdk/README.md`](../sdk/README.md) и [teamwork.md](teamwork.md).
 
 ## Совместимость и границы
 
 - Старые клиенты и БД продолжают работать без миграции: `default` — это
-  прежний `CONTEXTD_DB`/`public`, legacy-токен сохранён. Новые таблицы
+  прежний `ANAMNESIS_DB`/`public`, legacy-токен сохранён. Новые таблицы
   добавляются `CREATE TABLE IF NOT EXISTS` (SQLite `_migrate`, PostgreSQL
   `_PG_TABLES`/`_PG_INDEXES`).
 - **Нет переноса существующих данных в нового тенанта** автоматически. Чтобы
@@ -262,8 +262,8 @@ Python SDK предоставляет методы `whoami()`, `list_tenants()`,
 - PostgreSQL: для тенантов создаются отдельные схемы, но расширение `vector`
   и общие функции создаются в БД как обычно. Бэкап `pg_dump` включает все
   схемы; при восстановлении проверьте список `tenant_*`.
-- SQLite-бэкап должен включать не только `CONTEXTD_DB`, но и
-  `CONTEXTD_TENANT_DIR/*.db` (включая `u_*.db`/`t_*.db`; или использовать
+- SQLite-бэкап должен включать не только `ANAMNESIS_DB`, но и
+  `ANAMNESIS_TENANT_DIR/*.db` (включая `u_*.db`/`t_*.db`; или использовать
   онлайн-бэкап через API/`VACUUM INTO` для каждого файла). PostgreSQL:
   `pg_dump` всей базы включает схемы `tenant_*`, в том числе store-схемы
   `tenant_u_*`/`tenant_t_*`. В `docs/ops.md` приведён чек-лист.

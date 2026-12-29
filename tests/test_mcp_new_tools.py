@@ -2,7 +2,7 @@
 import base64
 import json
 
-import contextd_mcp as mcp
+import anamnesis_mcp as mcp
 
 
 def test_new_mcp_tools_are_advertised():

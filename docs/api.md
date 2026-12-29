@@ -3,14 +3,14 @@
 Все эндпоинты, кроме `/health`, `/docs`, `/redoc` и `/openapi.json`, требуют
 токен: заголовок `X-Context-Token: <токен>` или `Authorization: Bearer <токен>`.
 При наличии обоих используется значение из `Authorization: Bearer`.
-Пустой `CONTEXTD_TOKEN` отключает проверку токена — это режим для тестов и
+Пустой `ANAMNESIS_TOKEN` отключает проверку токена — это режим для тестов и
 локального запуска. Запуск с пустым токеном и не-loopback адресом в `--host`
 блокируется (`_check_exposure`).
 
-Хранилище выбирается переменной `CONTEXTD_BACKEND`: `sqlite` (по умолчанию,
+Хранилище выбирается переменной `ANAMNESIS_BACKEND`: `sqlite` (по умолчанию,
 путь отката) или `postgres` (PostgreSQL 16 + pgvector, production-бэкенд).
-Токен задаётся в `/etc/contextd/contextd.env`, база SQLite — `CONTEXTD_DB`
-(по умолчанию `/srv/contextd/context.db`), PostgreSQL — `CONTEXTD_PG_DSN`.
+Токен задаётся в `/etc/anamnesis/anamnesis.env`, база SQLite — `ANAMNESIS_DB`
+(по умолчанию `/srv/anamnesis/context.db`), PostgreSQL — `ANAMNESIS_PG_DSN`.
 
 | Метод | Путь | Что делает |
 |---|---|---|
@@ -52,7 +52,7 @@
  "backend": "sqlite", "sqlite_vec": true, "pgvector": false,
  "vec_rows": 31962, "vec_orphans": 0, "embed_model": "bge-m3",
  "embed_dim": 1024, "embed_mismatch": false,
- "db": "/srv/contextd/context.db"}
+ "db": "/srv/anamnesis/context.db"}
 ```
 
 `expired` и `due_review` — разные счётчики: истёкшие записи не выдаются, а
@@ -228,8 +228,8 @@ near-dup-поиск, семантическая консолидация и `ON 
 | `ent_w` | 0.8 | 0–5 | вес канала сущностей |
 | `rare_w` | 1.0 | 0–3 | вес канала редких термов (0 — выключить) |
 | `rare_df` | 20 | 1–5000 | до скольких записей терм считается указателем |
-| `graph_w` | `CONTEXTD_GRAPH_W` (0) | 0–3 | вес графового канала; 0 — канал не выполняется вовсе |
-| `graph_hops` | `CONTEXTD_GRAPH_HOPS` (2) | 1–4 | глубина BFS графового канала |
+| `graph_w` | `ANAMNESIS_GRAPH_W` (0) | 0–3 | вес графового канала; 0 — канал не выполняется вовсе |
+| `graph_hops` | `ANAMNESIS_GRAPH_HOPS` (2) | 1–4 | глубина BFS графового канала |
 | `prio_w` | 1.0 | 0–1 | амплитуда множителя приоритета: 0 — `priority` не влияет |
 | `temporal_w` | 0.03 | 0–0.08 | сила свежести как доля лучшего совпадения |
 | `recency_w` | 0.0 | 0–2 | буст свежести (выключен) |
@@ -329,7 +329,7 @@ near-dup-поиск, семантическая консолидация и `ON 
 
 * `search` (по умолчанию) — порядок по совпадению, слой только метка и граница
   обрезки. Это основной режим для хука и точечных запросов;
-* `context` (`layers=true` или `CONTEXTD_LAYERS=1`) — бюджет делится между
+* `context` (`layers=true` или `ANAMNESIS_LAYERS=1`) — бюджет делится между
   слоями с квотами: в фиксированном ответе должны быть и правила, и рабочая
   память, и архив.
 
@@ -376,19 +376,19 @@ L1, при `budget < 240` остаются только L0/L1. Внутри L0 `
 возрастом — `⟨L0·12d⟩`: LLM-потребитель читает строки, а не JSON, и без маркера
 не отличает правило от архивной записи.
 
-Пул кандидатов — не меньше 60 записей на канал (`CONTEXTD_POOL_MIN`), чтобы
+Пул кандидатов — не меньше 60 записей на канал (`ANAMNESIS_POOL_MIN`), чтобы
 `recall@10` при большом `limit` не ограничивался размером пула. Увеличивать пул
 до 200 без необходимости не стоит: растёт задержка, а полнота меняется мало.
 
-Частые термы из `MATCH` исключаются только при `CONTEXTD_DF_MAX > 0` (доля
+Частые термы из `MATCH` исключаются только при `ANAMNESIS_DF_MAX > 0` (доля
 документов, где терм встречается; по умолчанию `0` — выключено, и на базе
 меньше `DF_MIN = 500` записей не включается автоматически). Параметр рассчитан
 на ограниченные ресурсы: он снижает нагрузку и может уменьшить полноту, поэтому
 по умолчанию выключен.
 
 Префиксное совпадение (`"слово"*` плюс усечённая основа) включается флагом
-`CONTEXTD_FTS_PREFIX` и по умолчанию включено. Оно находит больше словоформ,
-но может быть медленнее точных форм; `CONTEXTD_FTS_PREFIX=0` — выбор в пользу
+`ANAMNESIS_FTS_PREFIX` и по умолчанию включено. Оно находит больше словоформ,
+но может быть медленнее точных форм; `ANAMNESIS_FTS_PREFIX=0` — выбор в пользу
 скорости. Сравнивайте на своей базе.
 
 `dropped` — сколько кандидатов дошло до сортировки (`cands`) и сколько
@@ -758,7 +758,7 @@ GET /consolidation?limit=50&action=semantic-duplicate
 ## GET /maintenance
 
 Последние проходы из `maintenance_log` + `every_seconds` и `next_run_in`.
-Пусто, если `CONTEXTD_MAINTENANCE_EVERY=0` (проход выключен).
+Пусто, если `ANAMNESIS_MAINTENANCE_EVERY=0` (проход выключен).
 
 ## POST /link
 
@@ -838,7 +838,7 @@ GET /consolidation?limit=50&action=semantic-duplicate
 
 ## LLM-консолидация
 
-LLM выключена без `CONTEXTD_LLM_URL` + `CONTEXTD_LLM_MODEL`; тогда
+LLM выключена без `ANAMNESIS_LLM_URL` + `ANAMNESIS_LLM_MODEL`; тогда
 `/llm/consolidate` и `/llm/dream` возвращают `503`. Полный контракт, env,
 ADD/UPDATE/DELETE/NOOP, Dream и гарантии — [graph-llm.md](graph-llm.md).
 
@@ -849,14 +849,14 @@ ADD/UPDATE/DELETE/NOOP, Dream и гарантии — [graph-llm.md](graph-llm.m
 | `POST /llm/consolidate` | `fact_id`, `dry_run=false` | Решение по одному факту; `dry_run=true` только план, без изменений/задания |
 | `POST /llm/dream` | `dry_run=false` | Один Dream-проход по очередной теме; `dry_run=true` только предложения |
 
-Автоматическая очередь: при включённой LLM и `CONTEXTD_LLM_AUTO=1`
+Автоматическая очередь: при включённой LLM и `ANAMNESIS_LLM_AUTO=1`
 `/remember`, `/remember_bulk` и ingest ставят `consolidate`-задание для
 подходящих действий/типов. Worker выполняет задания последовательно, при
 ошибке делает retry с backoff (5, 10, 20… до 300 с, не более
-`CONTEXTD_LLM_MAX_ATTEMPTS`), состояние и `result` видны в `/llm/jobs`.
+`ANAMNESIS_LLM_MAX_ATTEMPTS`), состояние и `result` видны в `/llm/jobs`.
 `DELETE`/`UPDATE` — только мягкое погашение (`invalid_at`), без физического
 удаления; `DELETE` гасит только новую запись, а `UPDATE` требует живых
-`target_ids` из кандидатов и `confidence >= CONTEXTD_LLM_MIN_CONF`.
+`target_ids` из кандидатов и `confidence >= ANAMNESIS_LLM_MIN_CONF`.
 Dream создаёт выводы только с ≥2 свидетельствами и не переписывает старые
 факты; конфликты от LLM всегда остаются открытыми для решения человеком.
 
@@ -1043,7 +1043,7 @@ first»); MemFS-факт — `409 memfs_owned`.
 модель эмбеддера и считает заново с нуля. В обычном режиме следы хода
 (`reasoning`/`tool`/`trace`, у них `embed=false`) пропускаются: векторов у них
 нет по замыслу, и досчёт не должен их создавать. Нужен
-после смены `CONTEXTD_EMBED_MODEL`/`_DIM`: пока расхождение не снято, обычный
+после смены `ANAMNESIS_EMBED_MODEL`/`_DIM`: пока расхождение не снято, обычный
 `/reindex` отвечает `400` с текстом про смену эмбеддера — иначе в `fact_vec`
 окажутся векторы из двух несовместимых пространств. `/health` показывает
 `embed_model`, `embed_dim`, `embed_model_stored` и флаг `embed_mismatch`.
@@ -1239,8 +1239,8 @@ curl -sG "$ANAMNESIS_URL/code/callgraph" -H "X-Context-Token: $ANAMNESIS_TOKEN" 
 - `prune=true` удаляет файлы, которых нет в текущем пейлоаде. Секретные/
   игнорируемые пути и файлы сверх лимитов не индексируются; превышение
   `CODE_MAX_FILES`/`CODE_MAX_TOTAL_BYTES` даёт `413`. Опции:
-  `CONTEXTD_CODE_MAX_FILE_BYTES=262144`, `CONTEXTD_CODE_MAX_FILES=2000`,
-  `CONTEXTD_CODE_MAX_TOTAL_BYTES=16777216`.
+  `ANAMNESIS_CODE_MAX_FILE_BYTES=262144`, `ANAMNESIS_CODE_MAX_FILES=2000`,
+  `ANAMNESIS_CODE_MAX_TOTAL_BYTES=16777216`.
 - Неизвестный репозиторий/файл/символ — `404`; нет скоупа — `403`; неверный
   `ana_`-токен — `401`. MCP-инструменты: `code_index` и `code_navigate`
   (`repos|status|search|outline|definition|symbol|references|callgraph|impact|context`).
@@ -1248,7 +1248,7 @@ curl -sG "$ANAMNESIS_URL/code/callgraph" -H "X-Context-Token: $ANAMNESIS_TOKEN" 
 ## Платформа: тенанты, токены и скоупы
 
 Подробная модель — [platform.md](platform.md), командный режим —
-[teamwork.md](teamwork.md). Legacy `CONTEXTD_TOKEN` — root/admin тенанта
+[teamwork.md](teamwork.md). Legacy `ANAMNESIS_TOKEN` — root/admin тенанта
 `default`. Платформенные токены начинаются с `ana_`, в БД хранится только
 sha256; открытый токен возвращается один раз при создании. Тенант запроса
 определяется токеном; данные хранятся физически отдельно: SQLite-файл

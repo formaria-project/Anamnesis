@@ -11,7 +11,7 @@
 `vec_w=1.0`, а `_recall_run` (через него ходят `recall_hook` и скрипты) —
 `FTS_W=1.0`, `VEC_W=0.5`. Один и тот же запрос получал разный порядок в
 зависимости от того, пришёл он по HTTP или из хука."""
-import contextd
+import anamnesis
 
 _INS = ("INSERT INTO facts(topic,kind,text,created_at,updated_at,valid_from,priority,hits) "
         "VALUES(?,?,?,?,?,?,?,?)")
@@ -29,7 +29,7 @@ def _add(con, kind: str, text: str, ts: str, priority: int, hits: int = 0,
 
 
 def test_empty_query_prefers_rules_over_fresh_code(client):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         _reset(con)
         for i in range(30):
@@ -48,7 +48,7 @@ def test_empty_query_prefers_rules_over_fresh_code(client):
 
 
 def test_empty_query_caps_single_kind(client):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         _reset(con)
         for i in range(40):
@@ -71,7 +71,7 @@ def test_empty_query_caps_single_kind(client):
 
 def test_empty_query_survives_single_kind_base(client):
     """Кэп не должен обнулять выдачу, если база состоит из одного класса."""
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         _reset(con)
         for i in range(5):
@@ -88,7 +88,7 @@ def test_empty_query_survives_single_kind_base(client):
 
 def test_http_defaults_match_module_constants(client):
     """`/recall` без весов и `/recall` с явными константами — один порядок."""
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         _reset(con)
         for i, kind in enumerate(("fact", "decision", "constraint", "settings", "skill")):
@@ -99,7 +99,7 @@ def test_http_defaults_match_module_constants(client):
         con.close()
 
     params = {"q": "сопло печать", "limit": 5, "track_hits": False,
-              "fts_w": contextd.FTS_W, "vec_w": contextd.VEC_W, "ent_w": contextd.ENT_W}
+              "fts_w": anamnesis.FTS_W, "vec_w": anamnesis.VEC_W, "ent_w": anamnesis.ENT_W}
     a = client.get("/recall", params={"q": "сопло печать", "limit": 5,
                                       "track_hits": False}).json()
     b = client.get("/recall", params=params).json()

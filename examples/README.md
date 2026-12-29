@@ -24,7 +24,7 @@ python examples/run_abstract_demo.py
 
 # Только против тестового инстанса!
 export ANAMNESIS_URL=http://127.0.0.1:8090
-export ANAMNESIS_TOKEN=...          # подойдёт и CONTEXTD_TOKEN
+export ANAMNESIS_TOKEN=...          # подойдёт и ANAMNESIS_TOKEN
 python examples/run_abstract_demo.py --apply
 ```
 

@@ -650,7 +650,7 @@ source ./env.sh
 
 def test_module_has_no_database_import_and_parse_file_is_self_contained():
     source = inspect.getsource(cu)
-    assert "import contextd" not in source
+    assert "import anamnesis" not in source
     assert "sqlite3" not in source
     assert callable(cu.parse_file)
     signature = inspect.signature(cu.parse_file)

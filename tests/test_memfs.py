@@ -55,8 +55,8 @@ def test_memfs_write_read_update_facts_history_rollback(client):
     assert client.get("/memfs/file", params={"path": path}).json()["content_hash"] == \
         memfs.content_hash(canonical)
     con = client.app and None
-    import contextd
-    con = contextd._conn()
+    import anamnesis
+    con = anamnesis._conn()
     try:
         rows = con.execute(
             "SELECT * FROM facts WHERE source_path LIKE 'memfs://%' ORDER BY id").fetchall()
@@ -87,7 +87,7 @@ def test_memfs_write_read_update_facts_history_rollback(client):
     r2 = _write(client, path, content2, base_rev=1, message="новая мощность")
     assert r2.status_code == 200, r2.text
     assert r2.json()["action"] == "updated" and r2.json()["rev"] == 2
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         live = con.execute("SELECT * FROM facts WHERE source='memfs' AND invalid_at IS NULL "
                            "ORDER BY id").fetchall()
@@ -109,7 +109,7 @@ def test_memfs_write_read_update_facts_history_rollback(client):
     bs3[0]["tags"] = ["infra"]
     r3 = _write(client, path, memfs.render_markdown(fm3, bs3), base_rev=2)
     assert r3.json()["action"] == "updated" and r3.json()["blocks"] == 2
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         first = con.execute(
             "SELECT * FROM facts WHERE source_path=?",
@@ -139,7 +139,7 @@ def test_memfs_write_read_update_facts_history_rollback(client):
     fm4, bs4 = _blocks(client, path)
     assert bs4[1]["text"] == "Мощность 450 Вт"
     assert bs4[0]["pinned"] is False
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         live = con.execute("SELECT text FROM facts WHERE source='memfs' AND invalid_at IS NULL "
                            "ORDER BY id").fetchall()
@@ -160,7 +160,7 @@ def test_memfs_write_read_update_facts_history_rollback(client):
     assert client.get("/memfs/file", params={"path": path}).status_code == 404
     assert client.get("/memfs/file", params={"path": path, "rev": 5}).json()["content"] == ""
     assert client.delete("/memfs/file", params={"path": path, "base_rev": 5}).json()["deleted"] == 0
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         assert con.execute("SELECT count(*) c FROM facts WHERE source='memfs' "
                            "AND invalid_at IS NULL").fetchone()["c"] == 0
@@ -323,8 +323,8 @@ def test_memfs_ownership_guards_and_readonly_projections(client):
     content = _doc([{"text": "Предпочитает тёмную тему", "tags": ["ui"]}],
                    kind="profile", title="Профиль")
     assert _write(client, path, content).status_code == 200
-    import contextd
-    con = contextd._conn()
+    import anamnesis
+    con = anamnesis._conn()
     try:
         fid = int(con.execute(
             "SELECT id FROM facts WHERE source='memfs' AND text LIKE 'Предпочитает%'"
@@ -399,7 +399,7 @@ def test_memfs_scopes_import_admin(client):
 
 
 def test_memfs_llm_candidates_queue_and_consolidation_exclude_derived(client, monkeypatch):
-    import contextd
+    import anamnesis
     path = "topics/llmguard.md"
     content = _doc([{"text": "Производный факт MemFS для LLM-проверки"}])
     r = _write(client, path, content)
@@ -407,7 +407,7 @@ def test_memfs_llm_candidates_queue_and_consolidation_exclude_derived(client, mo
     fid = r.json()["fact_ids"][0] if r.json().get("fact_ids") else None
     if fid is None:
         rid = client.get("/memfs/file", params={"path": path}).json()["rev"]
-        con = contextd._conn()
+        con = anamnesis._conn()
         try:
             fid = int(con.execute(
                 "SELECT id FROM facts WHERE source='memfs' AND source_path LIKE ? "
@@ -418,21 +418,21 @@ def test_memfs_llm_candidates_queue_and_consolidation_exclude_derived(client, mo
     native = client.post("/remember", json={
         "text": "Нативный сосед для кандидатов", "topic": topic,
         "kind": "fact", "embed": False}).json()["id"]
-    monkeypatch.setattr(contextd, "LLM_ENABLED", True)
-    monkeypatch.setattr(contextd, "LLM_AUTO", True)
-    assert contextd._llm_enqueue_fact(fid) == 0
-    con = contextd._conn()
+    monkeypatch.setattr(anamnesis, "LLM_ENABLED", True)
+    monkeypatch.setattr(anamnesis, "LLM_AUTO", True)
+    assert anamnesis._llm_enqueue_fact(fid) == 0
+    con = anamnesis._conn()
     try:
         fact = dict(con.execute("SELECT * FROM facts WHERE id=?", (fid,)).fetchone())
-        cands = contextd._llm_candidates(con, fid, fact, limit=10)
+        cands = anamnesis._llm_candidates(con, fid, fact, limit=10)
         assert fid not in {c["id"] for c in cands}
         assert native in {c["id"] for c in cands}
         # Dream не выбирает тему, где после исключения MemFS осталось < 2 фактов.
-        picked = contextd._llm_dream_pick(con)
+        picked = anamnesis._llm_dream_pick(con)
         if picked is not None:
             assert fid not in {x["id"] for x in picked["facts"]}
     finally:
         con.close()
-    res = asyncio.run(contextd._llm_consolidate_fact(fid, dry_run=True))
+    res = asyncio.run(anamnesis._llm_consolidate_fact(fid, dry_run=True))
     assert res["status"] == "skipped" and res["applied"] is False
     assert "MemFS" in res["reason"]

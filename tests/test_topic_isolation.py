@@ -8,7 +8,7 @@
 import asyncio
 import hashlib
 
-import contextd
+import anamnesis
 
 
 def _post(client, text, topic, **extra):
@@ -80,10 +80,10 @@ def test_near_duplicate_in_another_topic_is_not_merged(client, mod):
 def test_same_sha_in_another_topic_is_new_fact(client, mod):
     text = "Чанк с одинаковым sha, но из другой темы — это отдельный факт"
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    item = contextd.RememberIn(text=text, topic="project/a", kind="skill")
-    a = asyncio.run(contextd._remember_one(item, sha=digest))
-    item_b = contextd.RememberIn(text=text, topic="project/b", kind="skill")
-    b = asyncio.run(contextd._remember_one(item_b, sha=digest))
+    item = anamnesis.RememberIn(text=text, topic="project/a", kind="skill")
+    a = asyncio.run(anamnesis._remember_one(item, sha=digest))
+    item_b = anamnesis.RememberIn(text=text, topic="project/b", kind="skill")
+    b = asyncio.run(anamnesis._remember_one(item_b, sha=digest))
 
     assert b["action"] == "inserted", b
     assert b["id"] != a["id"]
@@ -163,10 +163,10 @@ def test_exact_same_text_different_kind_same_topic_is_new_fact(client, mod):
 def test_same_sha_different_kind_same_topic_is_new_fact(client, mod):
     text = "Чанк с одинаковым sha, но другим kind в той же теме — отдельный факт"
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    item = contextd.RememberIn(text=text, topic="project/a", kind="skill")
-    a = asyncio.run(contextd._remember_one(item, sha=digest))
-    item_b = contextd.RememberIn(text=text, topic="project/a", kind="policy")
-    b = asyncio.run(contextd._remember_one(item_b, sha=digest))
+    item = anamnesis.RememberIn(text=text, topic="project/a", kind="skill")
+    a = asyncio.run(anamnesis._remember_one(item, sha=digest))
+    item_b = anamnesis.RememberIn(text=text, topic="project/a", kind="policy")
+    b = asyncio.run(anamnesis._remember_one(item_b, sha=digest))
 
     assert b["action"] == "inserted", b
     assert b["id"] != a["id"]

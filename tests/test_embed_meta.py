@@ -12,7 +12,7 @@
 import sqlite3
 import struct
 
-import contextd
+import anamnesis
 
 
 def _meta(con):
@@ -21,8 +21,8 @@ def _meta(con):
 
 def test_health_reports_embedder(client):
     h = client.get("/health").json()
-    assert h["embed_model"] == contextd.EMBED_MODEL, h
-    assert h["embed_dim"] == contextd.EMBED_DIM, h
+    assert h["embed_model"] == anamnesis.EMBED_MODEL, h
+    assert h["embed_dim"] == anamnesis.EMBED_DIM, h
 
 
 def test_doctor_reports_process_wide_embedder(client):
@@ -32,7 +32,7 @@ def test_doctor_reports_process_wide_embedder(client):
     check = next(c for c in body["checks"] if c["name"] == "embed_scope")
     assert check["critical"] is False, check
     assert check["ok"] is True, check
-    assert f"{contextd.EMBED_MODEL}/{contextd.EMBED_DIM}" in check["detail"], check
+    assert f"{anamnesis.EMBED_MODEL}/{anamnesis.EMBED_DIM}" in check["detail"], check
     assert "процесс" in check["detail"] and "store" in check["detail"], check
 
 
@@ -44,21 +44,21 @@ def test_second_store_keeps_own_meta_but_shares_process_embedder(client):
 
     rows = {}
     for slug in ("default", store):
-        con = contextd._conn_for_tenant(slug)
+        con = anamnesis._conn_for_tenant(slug)
         try:
-            rows[slug] = {k: contextd._meta_get(con, k)
+            rows[slug] = {k: anamnesis._meta_get(con, k)
                           for k in ("embed_model", "embed_dim")}
         finally:
             con.close()
     assert rows["default"] == rows[store], rows
-    assert rows[store] == {"embed_model": contextd.EMBED_MODEL,
-                           "embed_dim": str(contextd.EMBED_DIM)}, rows
+    assert rows[store] == {"embed_model": anamnesis.EMBED_MODEL,
+                           "embed_dim": str(anamnesis.EMBED_DIM)}, rows
 
 
 def test_doctor_shows_store_embedder_without_affecting_healthy(client):
     r = client.post("/platform/profiles", json={"slug": "embedold", "name": "Embed old"})
     assert r.status_code == 200, r.text
-    con = contextd._conn_for_tenant("u_embedold")
+    con = anamnesis._conn_for_tenant("u_embedold")
     try:
         con.execute("UPDATE meta SET value='old-model' WHERE key='embed_model'")
         con.commit()
@@ -77,66 +77,66 @@ def test_doctor_shows_store_embedder_without_affecting_healthy(client):
 
 
 def test_startup_records_embedder_once(client):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
-        contextd._sync_embed_meta(con)
+        anamnesis._sync_embed_meta(con)
         stored = _meta(con)
     finally:
         con.close()
-    assert stored.get("embed_model") == contextd.EMBED_MODEL, stored
-    assert stored.get("embed_dim") == str(contextd.EMBED_DIM), stored
-    assert contextd.EMBED_MISMATCH is False
+    assert stored.get("embed_model") == anamnesis.EMBED_MODEL, stored
+    assert stored.get("embed_dim") == str(anamnesis.EMBED_DIM), stored
+    assert anamnesis.EMBED_MISMATCH is False
 
 
 def test_model_change_is_detected(client, monkeypatch):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("UPDATE meta SET value='old-model' WHERE key='embed_model'")
         con.commit()
-        monkeypatch.setattr(contextd, "EMBED_MODEL", "new-model")
-        contextd._sync_embed_meta(con)
+        monkeypatch.setattr(anamnesis, "EMBED_MODEL", "new-model")
+        anamnesis._sync_embed_meta(con)
     finally:
         con.close()
     try:
-        assert contextd.EMBED_MISMATCH is True
+        assert anamnesis.EMBED_MISMATCH is True
         h = client.get("/health").json()
         assert h["embed_mismatch"] is True, h
         assert h["embed_model"] == "new-model"
     finally:
-        con = contextd._conn()
+        con = anamnesis._conn()
         try:
             con.execute("UPDATE meta SET value=? WHERE key='embed_model'",
-                        (contextd.EMBED_MODEL_STORED or "bge-m3",))
+                        (anamnesis.EMBED_MODEL_STORED or "bge-m3",))
             con.commit()
-            monkeypatch.setattr(contextd, "EMBED_MISMATCH", False)
+            monkeypatch.setattr(anamnesis, "EMBED_MISMATCH", False)
         finally:
             con.close()
 
 
 def test_reindex_refuses_while_mismatched(client, monkeypatch):
-    monkeypatch.setattr(contextd, "EMBED_MISMATCH", True)
+    monkeypatch.setattr(anamnesis, "EMBED_MISMATCH", True)
     r = client.post("/reindex", params={"force": "false"})
     assert r.status_code == 400, r.text
     assert "эмбеддер" in r.json()["detail"].lower()
 
 
 def test_force_reindex_clears_vectors(client, monkeypatch):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("INSERT INTO facts(topic,kind,text,created_at,updated_at,valid_from)"
                     " VALUES('t','fact','текст для вектора','2026-12-10','2026-12-10','2026-12-10')")
         fid = con.execute("SELECT id FROM facts WHERE text='текст для вектора'").fetchone()["id"]
         con.execute("INSERT INTO fact_vec(fact_id, embedding) VALUES(?,?)",
-                    (fid, struct.pack(f"{contextd.EMBED_DIM}f", *([0.1] * contextd.EMBED_DIM))))
+                    (fid, struct.pack(f"{anamnesis.EMBED_DIM}f", *([0.1] * anamnesis.EMBED_DIM))))
         con.commit()
         assert con.execute("SELECT count(*) c FROM fact_vec").fetchone()["c"] == 1
     finally:
         con.close()
 
-    monkeypatch.setattr(contextd, "EMBED_MISMATCH", True)
+    monkeypatch.setattr(anamnesis, "EMBED_MISMATCH", True)
     r = client.post("/reindex", params={"force": "true"})
     assert r.status_code == 200, r.text
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         left = con.execute("SELECT count(*) c FROM fact_vec").fetchone()["c"]
         stored = _meta(con)
@@ -144,4 +144,4 @@ def test_force_reindex_clears_vectors(client, monkeypatch):
         con.close()
     # Эмбеддера в тестах нет, поэтому после сброса векторов не появилось.
     assert left == 0, "force должен сбросить старые векторы"
-    assert stored.get("embed_model") == contextd.EMBED_MODEL
+    assert stored.get("embed_model") == anamnesis.EMBED_MODEL

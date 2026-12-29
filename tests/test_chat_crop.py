@@ -9,16 +9,16 @@
 """
 import asyncio
 
-import contextd
+import anamnesis
 
 FILLER = "слово " * 100          # ~600 символов
 NEEDLE = " 8444 "                # ответ в хвосте, далеко за 250 символами
 
 
 def _remember(text, kind="chat", topic="chat/2026-12", tags="test-sess m1"):
-    item = contextd.RememberIn(text=text, kind=kind, topic=topic, tags=tags,
+    item = anamnesis.RememberIn(text=text, kind=kind, topic=topic, tags=tags,
                                source="test")
-    return asyncio.run(contextd._remember_one(item, strict=False))
+    return asyncio.run(anamnesis._remember_one(item, strict=False))
 
 
 def _items(client, **params):

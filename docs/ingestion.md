@@ -32,9 +32,9 @@ MCP-клиента, скрипта или коннектора из `sdk/`. Се
 Минимальный набор переменных окружения клиента:
 
 ```bash
-export CONTEXTD_URL="http://127.0.0.1:8090"
-export CONTEXTD_TOKEN="<токен из /etc/contextd/contextd.env>"
-export CONTEXTD_TEAM=""            # пусто — личное хранилище профиля
+export ANAMNESIS_URL="http://127.0.0.1:8090"
+export ANAMNESIS_TOKEN="<токен из /etc/anamnesis/anamnesis.env>"
+export ANAMNESIS_TEAM=""            # пусто — личное хранилище профиля
 ```
 
 Не храните токен в репозитории, истории shell или логах. Для локальной
@@ -47,15 +47,15 @@ proxy или VPN. Токен передаётся в `X-Context-Token` или
 
 | Компонент | Где задаётся |
 |---|---|
-| HTTP-клиенты, Python/JS SDK, MCP, `session_ingest.py` | `CONTEXTD_URL`, `CONTEXTD_TOKEN`, при необходимости `CONTEXTD_TEAM` |
-| `server/contextd_mcp.py` | те же переменные; запускается как stdio MCP-сервер |
-| `clients/contextd_hook.py` | `CONTEXTD_URL`, `CONTEXTD_TEAM`; токен — `CTXD_TOKEN` в окружении или `~/.anamnesis.env` |
+| HTTP-клиенты, Python/JS SDK, MCP, `session_ingest.py` | `ANAMNESIS_URL`, `ANAMNESIS_TOKEN`, при необходимости `ANAMNESIS_TEAM` |
+| `server/anamnesis_mcp.py` | те же переменные; запускается как stdio MCP-сервер |
+| `clients/anamnesis_hook.py` | `ANAMNESIS_URL`, `ANAMNESIS_TEAM`; токен — `CTXD_TOKEN` в окружении или `~/.anamnesis.env` |
 | `clients/ctx.sh` | `CTXD` (URL) и `CTXD_TOKEN`; читает `~/.anamnesis.env` или файл из `CTXD_ENV` |
-| `scripts/ctx.py`, `scripts/ctx_memfs.py` | `CONTEXTD_URL`, `CONTEXTD_TOKEN` или `CTXD_TOKEN`; читают `~/.anamnesis.env` |
+| `scripts/ctx.py`, `scripts/ctx_memfs.py` | `ANAMNESIS_URL`, `ANAMNESIS_TOKEN` или `CTXD_TOKEN`; читают `~/.anamnesis.env` |
 
 Токены платформы создаются через `/platform/tokens` и показываются один раз.
 Не копируйте их в issue, документацию или примеры. Для локального сервиса
-достаточно root-токена `CONTEXTD_TOKEN`.
+достаточно root-токена `ANAMNESIS_TOKEN`.
 
 ### 2.2. Python SDK
 
@@ -71,8 +71,8 @@ from anamnesis import AnamnesisClient
 from anamnesis_connectors import MemoryDirectoryConnector
 
 client = AnamnesisClient(
-    os.environ.get("CONTEXTD_URL", "http://127.0.0.1:8090"),
-    token=os.environ["CONTEXTD_TOKEN"],
+    os.environ.get("ANAMNESIS_URL", "http://127.0.0.1:8090"),
+    token=os.environ["ANAMNESIS_TOKEN"],
 )
 
 client.remember(
@@ -103,8 +103,8 @@ print(docs.sync())   # files/chunks/batches; записи уходят чере�
 import { AnamnesisClient } from "./sdk/javascript/anamnesis.mjs";
 
 const client = new AnamnesisClient({
-  baseUrl: process.env.CONTEXTD_URL ?? "http://127.0.0.1:8090",
-  token: process.env.CONTEXTD_TOKEN,
+  baseUrl: process.env.ANAMNESIS_URL ?? "http://127.0.0.1:8090",
+  token: process.env.ANAMNESIS_TOKEN,
 });
 
 await client.remember("The order queue uses at-least-once delivery.", {
@@ -119,7 +119,7 @@ runtime-зависимостей. Коннекторы документов и �
 
 ### 2.4. Хук автопамяти
 
-`clients/contextd_hook.py` — тонкий stdin/stdout адаптер для shell-хука
+`clients/anamnesis_hook.py` — тонкий stdin/stdout адаптер для shell-хука
 `pre_llm_call`. Он не содержит логики ранжирования: отправляет запрос на
 `POST /recall_hook` и возвращает готовый блок.
 
@@ -147,23 +147,23 @@ runtime-зависимостей. Коннекторы документов и �
 
 ### 2.5. MCP-сервер
 
-`server/contextd_mcp.py` — stdio MCP-сервер без сторонних зависимостей. Он
+`server/anamnesis_mcp.py` — stdio MCP-сервер без сторонних зависимостей. Он
 предоставляет агенту инструменты над памятью: поиск, запись, граф, код,
 профиль, таймлайн, MemFS и платформу. Запуск из корня репозитория:
 
 ```json
 {
   "command": "python",
-  "args": ["server/contextd_mcp.py"],
+  "args": ["server/anamnesis_mcp.py"],
   "env": {
-    "CONTEXTD_URL": "http://127.0.0.1:8090",
-    "CONTEXTD_TOKEN": "<токен>"
+    "ANAMNESIS_URL": "http://127.0.0.1:8090",
+    "ANAMNESIS_TOKEN": "<токен>"
   }
 }
 ```
 
 Формат конфигурации зависит от вашего MCP-клиента; важны команда, аргумент и
-переменные окружения. Если в env задан `CONTEXTD_TEAM`, все инструменты памяти
+переменные окружения. Если в env задан `ANAMNESIS_TEAM`, все инструменты памяти
 работают в общем store команды. Сервер не требует доступа к файлам репозитория,
 кроме собственного скрипта.
 
@@ -234,7 +234,7 @@ runtime-зависимостей. Коннекторы документов и �
 — архивные) и последние ошибки доступны в `GET /ingest/stats`:
 
 ```bash
-curl -s "$CONTEXTD_URL/ingest/stats" -H "X-Context-Token: $CONTEXTD_TOKEN"
+curl -s "$ANAMNESIS_URL/ingest/stats" -H "X-Context-Token: $ANAMNESIS_TOKEN"
 ```
 
 Воркер считает эмбеддинги и применяет обычные правила дедупликации и
@@ -254,8 +254,8 @@ curl -s "$CONTEXTD_URL/ingest/stats" -H "X-Context-Token: $CONTEXTD_TOKEN"
 ### 3.1. Пример на curl
 
 ```bash
-curl -s -X POST "$CONTEXTD_URL/ingest" \
-  -H "X-Context-Token: $CONTEXTD_TOKEN" -H "Content-Type: application/json" \
+curl -s -X POST "$ANAMNESIS_URL/ingest" \
+  -H "X-Context-Token: $ANAMNESIS_TOKEN" -H "Content-Type: application/json" \
   -d '{"items":[{"text":"Принято решение: релиз готовится в ветке main.",
         "topic":"project/releases","kind":"decision","source":"example"}]}'
 ```
@@ -286,7 +286,7 @@ python server/session_ingest.py --stdin < transcript.txt
 python server/session_ingest.py --once --dry-run
 ```
 
-Переменные: `CONTEXTD_URL`, `CONTEXTD_TOKEN`, `INGEST_LLM_URL`,
+Переменные: `ANAMNESIS_URL`, `ANAMNESIS_TOKEN`, `INGEST_LLM_URL`,
 `INGEST_LLM_KEY`, `INGEST_LLM_MODEL`, `INGEST_INBOX`, `INGEST_DONE`,
 `INGEST_ENV`, `INGEST_MAX_CHARS` (по умолчанию `12000`).
 По умолчанию используется локальный OpenAI-совместимый endpoint; если модель

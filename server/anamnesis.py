@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Anamnesis - local memory service for limited-context LLMs.
 
-Module name ``contextd`` and environment prefix ``CONTEXTD_`` are kept for
+Module name ``anamnesis`` and environment prefix ``ANAMNESIS_`` are kept for
 backward compatibility. Production storage is PostgreSQL + pgvector; SQLite
 with FTS5 + sqlite-vec remains the self-contained fallback mode.
 """
@@ -48,14 +48,14 @@ from code_understanding import (
 )
 import memfs as memfs_fmt
 
-DB_PATH = os.environ.get("CONTEXTD_DB", "/srv/contextd/context.db")
+DB_PATH = os.environ.get("ANAMNESIS_DB", "/srv/anamnesis/context.db")
 BASE_DB_DIR = os.path.dirname(os.path.abspath(DB_PATH))
 TENANT_DIR = os.environ.get(
-    "CONTEXTD_TENANT_DIR", os.path.join(BASE_DB_DIR, "tenants"))
-BACKEND = os.environ.get("CONTEXTD_BACKEND", "sqlite").strip().lower() or "sqlite"
-PG_DSN = os.environ.get("CONTEXTD_PG_DSN", "").strip()
+    "ANAMNESIS_TENANT_DIR", os.path.join(BASE_DB_DIR, "tenants"))
+BACKEND = os.environ.get("ANAMNESIS_BACKEND", "sqlite").strip().lower() or "sqlite"
+PG_DSN = os.environ.get("ANAMNESIS_PG_DSN", "").strip()
 if BACKEND not in ("sqlite", "postgres"):
-    raise RuntimeError(f"contextd: неизвестный CONTEXTD_BACKEND={BACKEND!r}")
+    raise RuntimeError(f"anamnesis: неизвестный ANAMNESIS_BACKEND={BACKEND!r}")
 if BACKEND == "postgres":
     import psycopg
     from pg_store import (PgConnection, init_pg, rebuild_pg_search,  # noqa: F401
@@ -64,14 +64,14 @@ if BACKEND == "postgres":
     DB_ERRORS = (sqlite3.Error, psycopg.Error)
 else:
     DB_ERRORS = sqlite3.Error
-TOKEN = os.environ.get("CONTEXTD_TOKEN", "").strip()
-EMBED_URL = os.environ.get("CONTEXTD_EMBED_URL", "").strip()
-EMBED_MODEL = os.environ.get("CONTEXTD_EMBED_MODEL", "bge-m3")
-EMBED_DIM = int(os.environ.get("CONTEXTD_EMBED_DIM", "1024"))
-DEFAULT_BUDGET = int(os.environ.get("CONTEXTD_BUDGET", "800"))
-CODE_MAX_FILE_BYTES = max(1024, int(os.environ.get("CONTEXTD_CODE_MAX_FILE_BYTES", "262144")))
-CODE_MAX_FILES = max(1, int(os.environ.get("CONTEXTD_CODE_MAX_FILES", "2000")))
-CODE_MAX_TOTAL_BYTES = max(1024, int(os.environ.get("CONTEXTD_CODE_MAX_TOTAL_BYTES", "16777216")))
+TOKEN = os.environ.get("ANAMNESIS_TOKEN", "").strip()
+EMBED_URL = os.environ.get("ANAMNESIS_EMBED_URL", "").strip()
+EMBED_MODEL = os.environ.get("ANAMNESIS_EMBED_MODEL", "bge-m3")
+EMBED_DIM = int(os.environ.get("ANAMNESIS_EMBED_DIM", "1024"))
+DEFAULT_BUDGET = int(os.environ.get("ANAMNESIS_BUDGET", "800"))
+CODE_MAX_FILE_BYTES = max(1024, int(os.environ.get("ANAMNESIS_CODE_MAX_FILE_BYTES", "262144")))
+CODE_MAX_FILES = max(1, int(os.environ.get("ANAMNESIS_CODE_MAX_FILES", "2000")))
+CODE_MAX_TOTAL_BYTES = max(1024, int(os.environ.get("ANAMNESIS_CODE_MAX_TOTAL_BYTES", "16777216")))
 
 # Моделью, которой считаны векторы, нельзя управлять «на глаз»: у bge-m3 и
 # другой модели пространства несовместимы. Что записано в базе, а что в env —
@@ -84,7 +84,7 @@ EMBED_MISMATCH = False
 # Следы хода (поток мыслей, вывод инструментов) — не факты: длинные простыни
 # вытесняют из /recall настоящие записи, поэтому в обычную выдачу они не идут.
 TRACE_KINDS = {"reasoning", "tool", "trace"}
-TRACES_IN_RECALL = os.environ.get("CONTEXTD_TRACES_IN_RECALL", "0") == "1"
+TRACES_IN_RECALL = os.environ.get("ANAMNESIS_TRACES_IN_RECALL", "0") == "1"
 
 _lock = threading.Lock()
 _wake = None
@@ -121,7 +121,7 @@ ROLE_SCOPES = {
     "admin": ("read", "write", "admin"),
 }
 _ANON = Identity("default", "anonymous", ())
-_IDENTITY: ContextVar[Identity | None] = ContextVar("contextd_identity", default=None)
+_IDENTITY: ContextVar[Identity | None] = ContextVar("anamnesis_identity", default=None)
 
 
 def _bump(name: str, n: int = 1) -> None:
@@ -774,7 +774,7 @@ def _sync_embed_meta(con: sqlite3.Connection) -> None:
     dim_changed = bool(EMBED_DIM_STORED) and EMBED_DIM_STORED != EMBED_DIM
     EMBED_MISMATCH = stored_model != EMBED_MODEL or dim_changed
     if EMBED_MISMATCH:
-        print(f"contextd: эмбеддер сменился ({stored_model}/{stored_dim or '?'} -> "
+        print(f"anamnesis: эмбеддер сменился ({stored_model}/{stored_dim or '?'} -> "
               f"{EMBED_MODEL}/{EMBED_DIM}); /reindex без force запрещён, векторы "
               f"пересчитать через POST /reindex?force=true", flush=True)
 
@@ -849,7 +849,7 @@ def _open_sqlite(path: str) -> sqlite3.Connection:
 
 def _open_pg(tenant: str = "default") -> PgConnection:
     if not PG_DSN:
-        raise RuntimeError("contextd: CONTEXTD_BACKEND=postgres, но CONTEXTD_PG_DSN пуст")
+        raise RuntimeError("anamnesis: ANAMNESIS_BACKEND=postgres, но ANAMNESIS_PG_DSN пуст")
     con = PgConnection(PG_DSN)
     if tenant and tenant != "default":
         schema = _tenant_schema(tenant)
@@ -872,7 +872,7 @@ def _ensure_tenant_store(slug: str) -> None:
     if not slug or slug == "default":
         return
     if not _TENANT_SLUG_RE.fullmatch(slug):
-        raise RuntimeError(f"contextd: недопустимый slug тенанта {slug!r}")
+        raise RuntimeError(f"anamnesis: недопустимый slug тенанта {slug!r}")
     if slug in _TENANT_READY:
         return
     with _TENANT_INIT_LOCK:
@@ -954,32 +954,32 @@ PRIORITY_MIN, PRIORITY_MAX = 1, 100
 # проекта, а не от кода. Для fact/constraint TTL по умолчанию НЕ ставится:
 # «сопло 0.6» не протухает оттого, что прошёл год.
 TTL_DAYS_BY_KIND = {
-    "config": int(os.environ.get("CONTEXTD_TTL_CONFIG", "90")),
-    "preference": int(os.environ.get("CONTEXTD_TTL_PREFERENCE", "90")),
-    "discovery": int(os.environ.get("CONTEXTD_TTL_DISCOVERY", "180")),
-    "pattern": int(os.environ.get("CONTEXTD_TTL_PATTERN", "180")),
-    "decision": int(os.environ.get("CONTEXTD_TTL_DECISION", "180")),
-    "architecture": int(os.environ.get("CONTEXTD_TTL_ARCHITECTURE", "365")),
-    "bugfix": int(os.environ.get("CONTEXTD_TTL_BUGFIX", "365")),
-    "policy": int(os.environ.get("CONTEXTD_TTL_POLICY", "365")),
+    "config": int(os.environ.get("ANAMNESIS_TTL_CONFIG", "90")),
+    "preference": int(os.environ.get("ANAMNESIS_TTL_PREFERENCE", "90")),
+    "discovery": int(os.environ.get("ANAMNESIS_TTL_DISCOVERY", "180")),
+    "pattern": int(os.environ.get("ANAMNESIS_TTL_PATTERN", "180")),
+    "decision": int(os.environ.get("ANAMNESIS_TTL_DECISION", "180")),
+    "architecture": int(os.environ.get("ANAMNESIS_TTL_ARCHITECTURE", "365")),
+    "bugfix": int(os.environ.get("ANAMNESIS_TTL_BUGFIX", "365")),
+    "policy": int(os.environ.get("ANAMNESIS_TTL_POLICY", "365")),
     # Следовые классы. Это не знания, а шум хода: «прогнал тест, упало»,
     # «вызвал тул». У них hits=0, и из обычной выдачи они исключены. Держать
     # их дольше недели незачем, но и стирать сразу нельзя: по свежим следам
     # разбирают, что было.
-    "reasoning": int(os.environ.get("CONTEXTD_TTL_REASONING", "7")),
-    "tool": int(os.environ.get("CONTEXTD_TTL_TOOL", "7")),
-    "code": int(os.environ.get("CONTEXTD_TTL_CODE", "7")),
+    "reasoning": int(os.environ.get("ANAMNESIS_TTL_REASONING", "7")),
+    "tool": int(os.environ.get("ANAMNESIS_TTL_TOOL", "7")),
+    "code": int(os.environ.get("ANAMNESIS_TTL_CODE", "7")),
 }
 # Когда показать факт человеку на ревью. Всегда меньше TTL: просроченный
 # review — это «посмотри, ещё верно?», а не «удаляю».
 REVIEW_DAYS_BY_KIND = {
-    ("config", "preference", "settings"): int(os.environ.get("CONTEXTD_REVIEW_FAST", "30")),
-    ("discovery", "pattern", "decision", "fact"): int(os.environ.get("CONTEXTD_REVIEW_MID", "60")),
+    ("config", "preference", "settings"): int(os.environ.get("ANAMNESIS_REVIEW_FAST", "30")),
+    ("discovery", "pattern", "decision", "fact"): int(os.environ.get("ANAMNESIS_REVIEW_MID", "60")),
     ("architecture", "bugfix", "policy", "skill", "chat"):
-        int(os.environ.get("CONTEXTD_REVIEW_SLOW", "180")),
+        int(os.environ.get("ANAMNESIS_REVIEW_SLOW", "180")),
 }
 # Неизвестный тип считается средним: лучше напомнить проверить, чем забыть.
-REVIEW_DAYS_DEFAULT = int(os.environ.get("CONTEXTD_REVIEW_MID", "60"))
+REVIEW_DAYS_DEFAULT = int(os.environ.get("ANAMNESIS_REVIEW_MID", "60"))
 
 
 def _review_days_for(kind: str) -> int | None:
@@ -1091,23 +1091,23 @@ NEAR_DUP_KINDS = {"fact", "decision", "constraint", "settings"}
 # Смысловая консолидация: там, где запись — отдельное утверждение. Для skill и
 # chat она запрещена: там «похожий по смыслу» = соседние чанки одного файла.
 CONSOLIDATE_KINDS = {"fact", "decision", "constraint", "settings"}
-CONTEXTD_SEM_DUP = float(os.environ.get("CONTEXTD_SEM_DUP", "0.93"))
-CONTEXTD_SEM_NEAR = float(os.environ.get("CONTEXTD_SEM_NEAR", "0.78"))
-CONTEXTD_LINK_DF_MAX = int(os.environ.get("CONTEXTD_LINK_DF_MAX", "5000"))
-CONTEXTD_MAINTENANCE_EVERY = int(os.environ.get("CONTEXTD_MAINTENANCE_EVERY", "21600"))
-CONTEXTD_MAINT_PAIRS = int(os.environ.get("CONTEXTD_MAINT_PAIRS", "500"))
+ANAMNESIS_SEM_DUP = float(os.environ.get("ANAMNESIS_SEM_DUP", "0.93"))
+ANAMNESIS_SEM_NEAR = float(os.environ.get("ANAMNESIS_SEM_NEAR", "0.78"))
+ANAMNESIS_LINK_DF_MAX = int(os.environ.get("ANAMNESIS_LINK_DF_MAX", "5000"))
+ANAMNESIS_MAINTENANCE_EVERY = int(os.environ.get("ANAMNESIS_MAINTENANCE_EVERY", "21600"))
+ANAMNESIS_MAINT_PAIRS = int(os.environ.get("ANAMNESIS_MAINT_PAIRS", "500"))
 
 # --- граф знаний -------------------------------------------------------------
 # Графовый канал — дополнительный сигнал к RRF, а не замена поиску. Он
 # включается только при непустом запросе, ходит не глубже GRAPH_HOPS и не
 # разгоняет хабы: у узла с сотнями упоминаний вес делится на sqrt(степени).
 # По умолчанию 0: существующая выдача и её тесты не меняются, пока графовый
-# сигнал не включён явно (graph_w в /recall или CONTEXTD_GRAPH_W в env).
-GRAPH_W = max(0.0, min(3.0, float(os.environ.get("CONTEXTD_GRAPH_W", "0.0"))))
-GRAPH_HOPS = max(1, min(4, int(os.environ.get("CONTEXTD_GRAPH_HOPS", "2"))))
-GRAPH_MAX_DEGREE = max(8, int(os.environ.get("CONTEXTD_GRAPH_MAX_DEGREE", "250")))
-GRAPH_MAX_FRONTIER = max(20, int(os.environ.get("CONTEXTD_GRAPH_MAX_FRONTIER", "250")))
-GRAPH_BACKFILL_BATCH = max(1, min(1000, int(os.environ.get("CONTEXTD_GRAPH_BACKFILL_BATCH", "200"))))
+# сигнал не включён явно (graph_w в /recall или ANAMNESIS_GRAPH_W в env).
+GRAPH_W = max(0.0, min(3.0, float(os.environ.get("ANAMNESIS_GRAPH_W", "0.0"))))
+GRAPH_HOPS = max(1, min(4, int(os.environ.get("ANAMNESIS_GRAPH_HOPS", "2"))))
+GRAPH_MAX_DEGREE = max(8, int(os.environ.get("ANAMNESIS_GRAPH_MAX_DEGREE", "250")))
+GRAPH_MAX_FRONTIER = max(20, int(os.environ.get("ANAMNESIS_GRAPH_MAX_FRONTIER", "250")))
+GRAPH_BACKFILL_BATCH = max(1, min(1000, int(os.environ.get("ANAMNESIS_GRAPH_BACKFILL_BATCH", "200"))))
 GRAPH_NODE_KINDS = {"fact", "concept", "person", "organization", "project", "service",
                     "technology", "document", "place", "event", "other",
                     "name", "code", "ip", "port", "path", "hex", "quoted"}
@@ -1118,19 +1118,19 @@ GRAPH_RELATIONS = {"mentions", "related", "supports", "contradicts", "supersedes
 # --- LLM-консолидация --------------------------------------------------------
 # Без явно заданного URL провайдера ни одного внешнего запроса не будет.
 # Ключ не логируется и не попадает в БД; в ответах API его тоже нет.
-LLM_URL = os.environ.get("CONTEXTD_LLM_URL", "").strip()
-LLM_MODEL = os.environ.get("CONTEXTD_LLM_MODEL", "").strip()
-LLM_API_KEY = os.environ.get("CONTEXTD_LLM_API_KEY", "").strip()
+LLM_URL = os.environ.get("ANAMNESIS_LLM_URL", "").strip()
+LLM_MODEL = os.environ.get("ANAMNESIS_LLM_MODEL", "").strip()
+LLM_API_KEY = os.environ.get("ANAMNESIS_LLM_API_KEY", "").strip()
 LLM_ENABLED = bool(LLM_URL and LLM_MODEL)
-LLM_AUTO = os.environ.get("CONTEXTD_LLM_AUTO", "1").strip().lower() not in ("0", "false", "no")
-LLM_TIMEOUT = max(1.0, float(os.environ.get("CONTEXTD_LLM_TIMEOUT", "60")))
-LLM_MIN_CONF = max(0.0, min(1.0, float(os.environ.get("CONTEXTD_LLM_MIN_CONF", "0.75"))))
-LLM_RELATION_MIN_CONF = max(0.0, min(1.0, float(os.environ.get("CONTEXTD_LLM_RELATION_MIN_CONF", "0.5"))))
-LLM_CANDIDATES = max(1, min(30, int(os.environ.get("CONTEXTD_LLM_CANDIDATES", "8"))))
-LLM_DREAM_EVERY = max(0, int(os.environ.get("CONTEXTD_LLM_DREAM_EVERY", "86400")))
-LLM_DREAM_BATCH = max(2, min(100, int(os.environ.get("CONTEXTD_LLM_DREAM_BATCH", "20"))))
-LLM_DREAM_MIN_CONF = max(0.0, min(1.0, float(os.environ.get("CONTEXTD_LLM_DREAM_MIN_CONF", "0.8"))))
-LLM_MAX_ATTEMPTS = max(1, min(10, int(os.environ.get("CONTEXTD_LLM_MAX_ATTEMPTS", "3"))))
+LLM_AUTO = os.environ.get("ANAMNESIS_LLM_AUTO", "1").strip().lower() not in ("0", "false", "no")
+LLM_TIMEOUT = max(1.0, float(os.environ.get("ANAMNESIS_LLM_TIMEOUT", "60")))
+LLM_MIN_CONF = max(0.0, min(1.0, float(os.environ.get("ANAMNESIS_LLM_MIN_CONF", "0.75"))))
+LLM_RELATION_MIN_CONF = max(0.0, min(1.0, float(os.environ.get("ANAMNESIS_LLM_RELATION_MIN_CONF", "0.5"))))
+LLM_CANDIDATES = max(1, min(30, int(os.environ.get("ANAMNESIS_LLM_CANDIDATES", "8"))))
+LLM_DREAM_EVERY = max(0, int(os.environ.get("ANAMNESIS_LLM_DREAM_EVERY", "86400")))
+LLM_DREAM_BATCH = max(2, min(100, int(os.environ.get("ANAMNESIS_LLM_DREAM_BATCH", "20"))))
+LLM_DREAM_MIN_CONF = max(0.0, min(1.0, float(os.environ.get("ANAMNESIS_LLM_DREAM_MIN_CONF", "0.8"))))
+LLM_MAX_ATTEMPTS = max(1, min(10, int(os.environ.get("ANAMNESIS_LLM_MAX_ATTEMPTS", "3"))))
 
 
 def _llm_chat() -> LLMChatClient:
@@ -1196,42 +1196,42 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
-RERANK_URL = os.environ.get("CONTEXTD_RERANK_URL", "http://127.0.0.1:8083/rerank")
-FTS_W = float(os.environ.get("CONTEXTD_FTS_W", "1.0"))
-VEC_W = float(os.environ.get("CONTEXTD_VEC_W", "0.5"))
-RECENCY_W = float(os.environ.get("CONTEXTD_RECENCY_W", "0.0"))
+RERANK_URL = os.environ.get("ANAMNESIS_RERANK_URL", "http://127.0.0.1:8083/rerank")
+FTS_W = float(os.environ.get("ANAMNESIS_FTS_W", "1.0"))
+VEC_W = float(os.environ.get("ANAMNESIS_VEC_W", "0.5"))
+RECENCY_W = float(os.environ.get("ANAMNESIS_RECENCY_W", "0.0"))
 # Амплитуда веса по kind — см. _final_score. 1.0 = исторические 0.5–1.5,
 # 0 = приоритет не влияет на порядок.
-PRIO_W = float(os.environ.get("CONTEXTD_PRIO_W", "1.0"))
+PRIO_W = float(os.environ.get("ANAMNESIS_PRIO_W", "1.0"))
 # Канал редких термов: вес и порог «редкости» (в записях базы).
-RARE_W = float(os.environ.get("CONTEXTD_RARE_W", "1.0"))
-RARE_DF = int(os.environ.get("CONTEXTD_RARE_DF", "20"))
+RARE_W = float(os.environ.get("ANAMNESIS_RARE_W", "1.0"))
+RARE_DF = int(os.environ.get("ANAMNESIS_RARE_DF", "20"))
 # FTS-скоринг PostgreSQL: термы чаще этого df не участвуют в IDF-сумме.
 # 2000 — практический порог: очень частые слова не должны топить редкий терм.
-PG_RANK_DF = int(os.environ.get("CONTEXTD_PG_RANK_DF", "2000"))
+PG_RANK_DF = int(os.environ.get("ANAMNESIS_PG_RANK_DF", "2000"))
 # BM25-переранжирование top60 PostgreSQL FTS.  ts_rank_cd*IDF даёт мало
 # уровней скора (десятки документов с одинаковым score), к тому же norm=4
 # наказывает повторения термов.  Здесь считается формула FTS5 bm25() по тем же
-# позициям tsvector; отключается CONTEXTD_PG_BM25_RERANK=0.
-PG_BM25_RERANK = os.environ.get("CONTEXTD_PG_BM25_RERANK", "1") not in ("0", "false", "no", "")
-PG_BM25_CANDIDATES = int(os.environ.get("CONTEXTD_PG_BM25_CANDIDATES", "200"))
+# позициям tsvector; отключается ANAMNESIS_PG_BM25_RERANK=0.
+PG_BM25_RERANK = os.environ.get("ANAMNESIS_PG_BM25_RERANK", "1") not in ("0", "false", "no", "")
+PG_BM25_CANDIDATES = int(os.environ.get("ANAMNESIS_PG_BM25_CANDIDATES", "200"))
 # 0 = брать среднюю длину из fact_search.doc_len (с кешем); положительное
 # число — ручной override для фиксированного снимка/эксперимента.
-PG_BM25_AVGDL = float(os.environ.get("CONTEXTD_PG_BM25_AVGDL", "0"))
-PG_BM25_K1 = float(os.environ.get("CONTEXTD_PG_BM25_K1", "1.2"))
-PG_BM25_B = float(os.environ.get("CONTEXTD_PG_BM25_B", "0.75"))
+PG_BM25_AVGDL = float(os.environ.get("ANAMNESIS_PG_BM25_AVGDL", "0"))
+PG_BM25_K1 = float(os.environ.get("ANAMNESIS_PG_BM25_K1", "1.2"))
+PG_BM25_B = float(os.environ.get("ANAMNESIS_PG_BM25_B", "0.75"))
 # Доля старого IDF-скора в нормализованной смеси с BM25 (0 — чистый BM25).
 # В лексическом режиме (vec_w=0) это PG_BM25_BLEND; в гибриде с вектором
 # смесь задаёт PG_BM25_HYBRID_BLEND (отдельная ручка для гибридного режима).
-PG_BM25_BLEND = float(os.environ.get("CONTEXTD_PG_BM25_BLEND", "0.1"))
-PG_BM25_HYBRID_BLEND = float(os.environ.get("CONTEXTD_PG_BM25_HYBRID_BLEND", "0.5"))
+PG_BM25_BLEND = float(os.environ.get("ANAMNESIS_PG_BM25_BLEND", "0.1"))
+PG_BM25_HYBRID_BLEND = float(os.environ.get("ANAMNESIS_PG_BM25_HYBRID_BLEND", "0.5"))
 # Токен-разделитель полей в fact_search.document (см. pg_store.py). Он есть
 # только в PostgreSQL-индексе, в doc_len и BM25-длину не входит.
-PG_FIELD_SENTINEL = "contextdfieldboundary"
+PG_FIELD_SENTINEL = "anamnesisfieldboundary"
 # Константа RRF. 60 — классическая, но при ней верхние ранги почти равны.
 # 18 сильнее различает места. Значение можно переопределить без пересборки
 # индекса.
-RRF_K = float(os.environ.get("CONTEXTD_RRF_K", "18"))
+RRF_K = float(os.environ.get("ANAMNESIS_RRF_K", "18"))
 # Порог хука был 0.015 при RRF_K=60 и соответствовал ~7-му рангу одного
 # канала. Сохраняем тот же ранг при другой константе, а не абсолютное число.
 HOOK_MIN_SCORE = round(min(
@@ -1240,30 +1240,30 @@ HOOK_MIN_SCORE = round(min(
 ), 4)
 _PG_BM25_INFO: dict[tuple[str, str, bool], tuple[float, list[str], float]] = {}
 _PG_AVGDL_CACHE: dict[str, tuple[float, float]] = {}
-RECENCY_DAYS = float(os.environ.get("CONTEXTD_RECENCY_DAYS", "14"))
-CHAT_W = float(os.environ.get("CONTEXTD_CHAT_W", "1.0"))
+RECENCY_DAYS = float(os.environ.get("ANAMNESIS_RECENCY_DAYS", "14"))
+CHAT_W = float(os.environ.get("ANAMNESIS_CHAT_W", "1.0"))
 # Лимит обрезки для чанков истории чата. Ответ часто лежит в середине или
 # хвосте длинного чанка, поэтому для kind=chat действует отдельный, более
 # щедрый лимит. 0 — обрезать как всё остальное.
-CHAT_MAX_CHARS = int(os.environ.get("CONTEXTD_CHAT_MAX_CHARS", "900"))
-ENT_W = float(os.environ.get("CONTEXTD_ENT_W", "0.8"))
+CHAT_MAX_CHARS = int(os.environ.get("ANAMNESIS_CHAT_MAX_CHARS", "900"))
+ENT_W = float(os.environ.get("ANAMNESIS_ENT_W", "0.8"))
 # Порог «хаба»: сущность, встречающаяся в базе чаще, чем в 1% фактов, ничего
-# не различает (sqlite, contextd, jaccard). Считается вживую от размера базы
+# не различает (sqlite, anamnesis, jaccard). Считается вживую от размера базы
 # только в /health; в канале — жёсткое число, чтобы SQL был одним запросом.
-ENT_MAX_DF = int(os.environ.get("CONTEXTD_ENT_MAX_DF", "92"))
+ENT_MAX_DF = int(os.environ.get("ANAMNESIS_ENT_MAX_DF", "92"))
 # Выдача без запроса: доля одного kind в пуле. Без кэпа свежие или частые
 # записи одного типа вытесняют остальные; кэп держит разнообразие.
-EMPTY_KIND_CAP = float(os.environ.get("CONTEXTD_EMPTY_KIND_CAP", "0.35"))
+EMPTY_KIND_CAP = float(os.environ.get("ANAMNESIS_EMPTY_KIND_CAP", "0.35"))
 
 # --- temporal ---
 # Свежесть — надбавка внутри взвешенного RRF, а не четвёртый список каналов.
 # TEMPORAL_W — доля лучшего совпадения: 0.03 значит, что самая старая запись
 # может отстать от самой новой на 3 % base, то есть ~2,3 позиции векторного
 # ранга. Нормировка на max_rrf обязательна: сырые веса каналов берутся из env,
-# и правка CONTEXTD_FTS_W молча меняла бы силу свежести.
-# Кламп обязателен: env не проходит через валидацию FastAPI, и CONTEXTD_TEMPORAL_W=0.5
+# и правка ANAMNESIS_FTS_W молча меняла бы силу свежести.
+# Кламп обязателен: env не проходит через валидацию FastAPI, и ANAMNESIS_TEMPORAL_W=0.5
 # даёт 50 % надбавки — свежесть переворачивает выдачу, а в ответе это не видно.
-TEMPORAL_W = max(0.0, min(0.08, float(os.environ.get("CONTEXTD_TEMPORAL_W", "0.03"))))
+TEMPORAL_W = max(0.0, min(0.08, float(os.environ.get("ANAMNESIS_TEMPORAL_W", "0.03"))))
 TEMPORAL_BUCKET = 0.05         # шаг по (1 - exp(-age/tau)); 20 бакетов = весь диапазон
 TEMPORAL_BUCKETS = 20
 # tau = TTL/2: к моменту истечения срока запись стоит внизу временной шкалы.
@@ -1279,12 +1279,12 @@ TEMPORAL_TAU_DEFAULT = 90
 
 # Пул кандидатов на канал. 60 — компромисс: большее значение повышает полноту
 # на длинном limit, но растёт задержка.
-POOL_MIN = int(os.environ.get("CONTEXTD_POOL_MIN", "60"))
+POOL_MIN = int(os.environ.get("ANAMNESIS_POOL_MIN", "60"))
 
 # Отсев частых термов в FTS-запросе: доля базы, выше которой слово считается
 # шумом и в MATCH не попадает. 0 — выключить фильтр. Обоснование — в docstring
 # `_fts_match`.
-DF_MAX = float(os.environ.get("CONTEXTD_DF_MAX", "0.0"))
+DF_MAX = float(os.environ.get("ANAMNESIS_DF_MAX", "0.0"))
 DF_MIN = 500  # абсолютный порог: на маленькой базе фильтр не включается
 _DF_TTL = 300.0
 _DF_CACHE: dict[tuple[str, str], tuple[float, int]] = {}
@@ -1293,9 +1293,9 @@ _DF_CACHE_MAX = 50_000
 
 # Префиксное совпадение в FTS (`"слово"*` + усечённая основа). Добирает
 # словоформы и поднимает MRR, но матчит больше строк и может быть медленнее.
-# Флаг даёт выбор: `CONTEXTD_FTS_PREFIX=0` — точные словоформы для слабого
+# Флаг даёт выбор: `ANAMNESIS_FTS_PREFIX=0` — точные словоформы для слабого
 # железа.
-FTS_PREFIX = os.environ.get("CONTEXTD_FTS_PREFIX", "1") not in ("0", "false", "no", "")
+FTS_PREFIX = os.environ.get("ANAMNESIS_FTS_PREFIX", "1") not in ("0", "false", "no", "")
 
 # --- слои выдачи L0–L3 ---
 # Кэп слоя ограничивает токены, а не записи: тема чата не должна вытеснять
@@ -1317,8 +1317,8 @@ LAYER_FRESH_DAYS = 14.0
 # но платят за это порядком: запись, идеально совпавшая с запросом, уезжает
 # вниз, потому что её слой исчерпал квоту. Поэтому по умолчанию — поиск по
 # score (слой остаётся меткой и границей обрезки), а квоты включаются явно:
-# layers=true или CONTEXTD_LAYERS=1.
-LAYER_MODE_DEFAULT = os.environ.get("CONTEXTD_LAYERS", "0") == "1"
+# layers=true или ANAMNESIS_LAYERS=1.
+LAYER_MODE_DEFAULT = os.environ.get("ANAMNESIS_LAYERS", "0") == "1"
 
 
 def _layer_shares(budget: int) -> dict[str, int]:
@@ -1594,7 +1594,7 @@ def _priority_for(kind: str, pinned: bool) -> int:
     return PRIORITY_BY_KIND.get(kind, PRIORITY_DEFAULT)
 
 
-QUEUE_KEEP_DAYS = int(os.environ.get("CONTEXTD_QUEUE_KEEP_DAYS", "1"))
+QUEUE_KEEP_DAYS = int(os.environ.get("ANAMNESIS_QUEUE_KEEP_DAYS", "1"))
 
 
 def _queue_prune(con: sqlite3.Connection, days: int | None = None) -> int:
@@ -1602,7 +1602,7 @@ def _queue_prune(con: sqlite3.Connection, days: int | None = None) -> int:
 
     Успешная строка удаляется сразу в `_queue_mark`, поэтому копятся только
     `error` и застрявшие `running` (воркер упал посреди пачки).
-    `CONTEXTD_QUEUE_KEEP_DAYS=0` отключает снос.
+    `ANAMNESIS_QUEUE_KEEP_DAYS=0` отключает снос.
     """
     keep = QUEUE_KEEP_DAYS if days is None else int(days)
     if keep <= 0:
@@ -1624,13 +1624,13 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE facts ADD COLUMN archived_at TEXT NOT NULL DEFAULT ''")
         con.commit()
         cols.add("archived_at")
-        print("contextd: миграция — facts.archived_at (архив)", flush=True)
+        print("anamnesis: миграция — facts.archived_at (архив)", flush=True)
     if "priority" not in cols:
         con.execute("ALTER TABLE facts ADD COLUMN priority INTEGER NOT NULL DEFAULT 50")
         for kind, prio in PRIORITY_BY_KIND.items():
             con.execute("UPDATE facts SET priority=? WHERE kind=?", (prio, kind))
         con.commit()
-        print("contextd: миграция — добавлен priority", flush=True)
+        print("anamnesis: миграция — добавлен priority", flush=True)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_priority ON facts(priority DESC)")
     # Окна валидности: факт не удаляется и не перезаписывается, а гаснет —
     # invalid_at ставится тому, кого вытеснило новое утверждение. Старое
@@ -1639,7 +1639,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE facts ADD COLUMN valid_from TEXT NOT NULL DEFAULT ''")
         con.execute("UPDATE facts SET valid_from=created_at WHERE valid_from=''")
         con.commit()
-        print("contextd: миграция — окна валидности (valid_from)", flush=True)
+        print("anamnesis: миграция — окна валидности (valid_from)", flush=True)
     # Каждую колонку проверяем отдельно. Проверка «по первой колонке группы»
     # ломается на частично мигрированной базе: valid_from есть, invalid_at нет —
     # ветка пропускается, и приложение падает на «no such column: invalid_at».
@@ -1647,7 +1647,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         if name not in cols:
             con.execute(f"ALTER TABLE facts ADD COLUMN {name} {ddl}")
             con.commit()
-            print(f"contextd: миграция — facts.{name}", flush=True)
+            print(f"anamnesis: миграция — facts.{name}", flush=True)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_valid ON facts(invalid_at)")
     con.execute("UPDATE facts SET valid_from=created_at WHERE valid_from='' OR valid_from IS NULL")
     # Срок жизни и счётчики. Колонки добавляются пустыми: проставлять 9 тысячам
@@ -1660,7 +1660,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         if name not in cols:
             con.execute(f"ALTER TABLE facts ADD COLUMN {name} {ddl}")
             con.commit()
-            print(f"contextd: миграция — facts.{name}", flush=True)
+            print(f"anamnesis: миграция — facts.{name}", flush=True)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_expires ON facts(expires_at)")
     _backfill_versions(con)
     # Ревью старых записей. Раньше срок ставился только новым записям, поэтому
@@ -1694,7 +1694,7 @@ def _migrate(con: sqlite3.Connection) -> None:
             touched += 1
         con.commit()
         if touched:
-            print(f"contextd: миграция — срок ревью размазан для {touched} записей",
+            print(f"anamnesis: миграция — срок ревью размазан для {touched} записей",
                   flush=True)
     # Сущности. ent_at — отметка «посчитано», а не NOT EXISTS по fact_entity:
     # у факта может быть ноль сущностей, и тогда NOT EXISTS навсегда оставил бы
@@ -1703,7 +1703,7 @@ def _migrate(con: sqlite3.Connection) -> None:
     if "ent_at" not in cols:
         con.execute("ALTER TABLE facts ADD COLUMN ent_at TEXT")
         con.commit()
-        print("contextd: миграция — facts.ent_at (сущности)", flush=True)
+        print("anamnesis: миграция — facts.ent_at (сущности)", flush=True)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_ent ON facts(id) WHERE ent_at IS NULL")
     # Провенанс до чанка. Колонки добавляются пустыми: у старых записей пути
     # нет, и выдумывать его нельзя — пустая строка честно говорит «неизвестно».
@@ -1714,7 +1714,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         if name not in cols:
             con.execute(f"ALTER TABLE facts ADD COLUMN {name} {ddl}")
             con.commit()
-            print(f"contextd: миграция — facts.{name} (провенанс)", flush=True)
+            print(f"anamnesis: миграция — facts.{name} (провенанс)", flush=True)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_episode ON facts(episode_id) "
                 "WHERE episode_id <> ''")
     # Обратимый архив (WP-4): индекс по признаку архива.
@@ -1735,7 +1735,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path) "
                     "WHERE archived_at = ''")
         con.commit()
-        print("contextd: миграция — ux_facts учитывает source_path и архив", flush=True)
+        print("anamnesis: миграция — ux_facts учитывает source_path и архив", flush=True)
     con.execute("CREATE TABLE IF NOT EXISTS fact_entity(fact_id INTEGER NOT NULL, "
                 "entity TEXT NOT NULL, etype TEXT NOT NULL DEFAULT '', "
                 "weight REAL NOT NULL DEFAULT 1.0, PRIMARY KEY(fact_id, entity)) WITHOUT ROWID")
@@ -1770,7 +1770,7 @@ def _migrate(con: sqlite3.Connection) -> None:
             [(r["id"], _nkey(r["text"]), r["kind"]) for r in rows],
         )
         con.commit()
-        print(f"contextd: миграция — ключи для {missing} фактов", flush=True)
+        print(f"anamnesis: миграция — ключи для {missing} фактов", flush=True)
     con.execute("UPDATE facts SET priority=? WHERE pinned=1 AND priority<?", (PRIORITY_MAX, PRIORITY_MAX))
     # Сироты векторов: /forget и /dedupe удаляли их по несуществующей колонке
     # rowid, ошибка глоталась — в базе оставались векторы удалённых фактов.
@@ -1781,7 +1781,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         if orphan_vec:
             con.execute("DELETE FROM fact_vec WHERE fact_id NOT IN (SELECT id FROM facts)")
             con.commit()
-            print(f"contextd: миграция — убрано {orphan_vec} сиротских векторов", flush=True)
+            print(f"anamnesis: миграция — убрано {orphan_vec} сиротских векторов", flush=True)
     except DB_ERRORS:
         pass  # vec расширение не загрузилось — таблицы нет
     orphan = con.execute(
@@ -1789,19 +1789,19 @@ def _migrate(con: sqlite3.Connection) -> None:
     ).fetchone()[0]
     if orphan:
         con.execute("DELETE FROM fact_keys WHERE fact_id NOT IN (SELECT id FROM facts)")
-        print(f"contextd: миграция — убрано {orphan} ключей от удалённых фактов", flush=True)
+        print(f"anamnesis: миграция — убрано {orphan} ключей от удалённых фактов", flush=True)
     # Хвост для диагностики: строки старше QUEUE_KEEP_DAYS суток не нужны никому.
     stale = _queue_prune(con)
     if stale:
         con.commit()
-        print(f"contextd: миграция — убрано {stale} старых строк очереди", flush=True)
+        print(f"anamnesis: миграция — убрано {stale} старых строк очереди", flush=True)
     try:
         orphan_ent = con.execute(
             "SELECT count(*) FROM fact_entity WHERE fact_id NOT IN (SELECT id FROM facts)"
         ).fetchone()[0]
         if orphan_ent:
             con.execute("DELETE FROM fact_entity WHERE fact_id NOT IN (SELECT id FROM facts)")
-            print(f"contextd: миграция — убрано {orphan_ent} сущностей от удалённых фактов",
+            print(f"anamnesis: миграция — убрано {orphan_ent} сущностей от удалённых фактов",
                   flush=True)
     except DB_ERRORS:
         pass
@@ -1813,7 +1813,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         ).fetchone()[0]
         if orphan_hash:
             con.execute("DELETE FROM fact_hash WHERE fact_id NOT IN (SELECT id FROM facts)")
-            print(f"contextd: миграция — убрано {orphan_hash} sha-строк от удалённых фактов",
+            print(f"anamnesis: миграция — убрано {orphan_hash} sha-строк от удалённых фактов",
                   flush=True)
     except DB_ERRORS:
         pass
@@ -1884,7 +1884,7 @@ def _backfill_versions(con: sqlite3.Connection) -> None:
                             (prev, row["id"]))
             prev = row["id"]
     con.commit()
-    print(f"contextd: миграция — реестр версий для {len(touched)} путей "
+    print(f"anamnesis: миграция — реестр версий для {len(touched)} путей "
           f"({len(new_rows)} версий)", flush=True)
     # Старые связи-противоречия получают карточку конфликта. Это идемпотентно
     # и не переоткрывает уже разрешённые человеком/LLM карточки.
@@ -1923,7 +1923,7 @@ def init_db() -> None:
             con.close()
         _vec_ready = True
         _vec_error = ""
-        print(f"contextd: backend={BACKEND} pgvector ready (dim={EMBED_DIM})", flush=True)
+        print(f"anamnesis: backend={BACKEND} pgvector ready (dim={EMBED_DIM})", flush=True)
         return
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     con = _conn()
@@ -1946,10 +1946,10 @@ def init_db() -> None:
         _vec_ready = True
     except Exception as exc:
         _vec_error = f"{type(exc).__name__}: {exc}"
-        print(f"contextd: sqlite-vec disabled ({_vec_error})", flush=True)
+        print(f"anamnesis: sqlite-vec disabled ({_vec_error})", flush=True)
     con.commit()
     con.close()
-    print(f"contextd: vectors sqlite_vec={_vec_ready}", flush=True)
+    print(f"anamnesis: vectors sqlite_vec={_vec_ready}", flush=True)
 
 
 def _tokens(text: str) -> int:
@@ -2043,7 +2043,7 @@ def _term_df(con: sqlite3.Connection | None, term: str, stem: str | None = None)
                 doc = max(doc, _pg_term_count(con, stem, True))
         except DB_ERRORS as exc:
             _bump("df_fail")
-            print(f"contextd: df недоступен ({type(exc).__name__}: {exc})", flush=True)
+            print(f"anamnesis: df недоступен ({type(exc).__name__}: {exc})", flush=True)
             return 0
         if len(_DF_CACHE) >= _DF_CACHE_MAX:
             _DF_CACHE.clear()
@@ -2073,7 +2073,7 @@ def _term_df(con: sqlite3.Connection | None, term: str, stem: str | None = None)
         # Не кешируем неудачу: иначе «словарь не скомпилирован» тихо выключает
         # фильтр на пять минут и снаружи неотличим от «фильтр не нужен».
         _bump("df_fail")
-        print(f"contextd: df недоступен ({type(exc).__name__}: {exc})", flush=True)
+        print(f"anamnesis: df недоступен ({type(exc).__name__}: {exc})", flush=True)
         return 0
     if len(_DF_CACHE) >= _DF_CACHE_MAX:
         _DF_CACHE.clear()
@@ -2197,7 +2197,7 @@ def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
     компромисс, а не улучшение «вообще»: префиксные формы матчат в разы больше
     строк, из-за чего одни кейсы уезжают вниз, а другие всплывают; по полноте
     выигрыш небольшой, по MRR префикс полезнее, по латентности хуже. Поэтому
-    префикс — флаг `CONTEXTD_FTS_PREFIX`, по умолчанию включённый, и его можно
+    префикс — флаг `ANAMNESIS_FTS_PREFIX`, по умолчанию включённый, и его можно
     снять на слабом железе.
 
     Термы, которые есть больше чем в DF_MAX доле базы, выбрасываются: «на»,
@@ -2452,10 +2452,10 @@ def _pg_bm25_rerank(con, q: str, rows: list, avgdl: float | None = None,
     return [row for _score, _old, row in scored]
 
 
-EMBED_MANY = int(os.environ.get("CONTEXTD_EMBED_MANY", "16"))
+EMBED_MANY = int(os.environ.get("ANAMNESIS_EMBED_MANY", "16"))
 # bge-m3 принимает ≤512 токенов; для русского это примерно 1000 символов.
 # Текст длиннее делим на части и усредняем векторы, а не теряем запись.
-EMBED_MAX_CHARS = int(os.environ.get("CONTEXTD_EMBED_MAX_CHARS", "800"))
+EMBED_MAX_CHARS = int(os.environ.get("ANAMNESIS_EMBED_MAX_CHARS", "800"))
 
 
 def _split_text(text: str, limit: int = EMBED_MAX_CHARS) -> list[str]:
@@ -2540,7 +2540,7 @@ async def _embed(text: str):
             return await _embed_or_split(client, text)
     except Exception as exc:
         _bump("embed_fail")
-        print(f"contextd: embed failed ({type(exc).__name__}: {exc})", flush=True)
+        print(f"anamnesis: embed failed ({type(exc).__name__}: {exc})", flush=True)
         return None
 
 
@@ -2574,7 +2574,7 @@ async def _embed_many(texts: list[str]) -> list:
         try:
             got = await _embed_batch(part)
         except Exception as exc:
-            print(f"contextd: batch embed failed ({type(exc).__name__}), по одной",
+            print(f"anamnesis: batch embed failed ({type(exc).__name__}), по одной",
                   flush=True)
             for i, text in enumerate(part):
                 out[start + i] = await _embed(text)
@@ -2614,7 +2614,7 @@ async def _rerank_scores(q: str, docs: list[str]) -> list[float] | None:
                 scores[idx] = float(item.get("relevance_score", item.get("score", 0.0)))
         return scores
     except Exception as exc:
-        print(f"contextd: rerank failed ({exc})", flush=True)
+        print(f"anamnesis: rerank failed ({exc})", flush=True)
         return None
 
 
@@ -2638,7 +2638,7 @@ def _store_vector(fid: int, vec: list[float], payload: dict | None = None) -> No
                 )
             con.commit()
     except Exception as exc:
-        print(f"contextd: vector upsert failed ({exc})", flush=True)
+        print(f"anamnesis: vector upsert failed ({exc})", flush=True)
     finally:
         con.close()
 
@@ -2886,7 +2886,7 @@ LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 def _check_exposure() -> None:
     """Не подниматься с пустым токеном на внешнем адресе.
 
-    Пустой `CONTEXTD_TOKEN` штатно выключает проверку токена — это нужно тестам.
+    Пустой `ANAMNESIS_TOKEN` штатно выключает проверку токена — это нужно тестам.
     В бою так нельзя: пропущенная строка в env-файле превращает службу памяти в
     открытую книгу для всей сети. Поэтому смотрим, на каком адресе слушаем:
     loopback (или запуск без `--host`, как у TestClient) — можно, любой другой
@@ -2903,7 +2903,7 @@ def _check_exposure() -> None:
             host = arg.split("=", 1)[1]
     if host and host not in LOOPBACK_HOSTS:
         raise RuntimeError(
-            "contextd: CONTEXTD_TOKEN пуст, а служба слушает %s — это открытая "
+            "anamnesis: ANAMNESIS_TOKEN пуст, а служба слушает %s — это открытая "
             "память для всей сети. Задайте токен в env-файле или слушайте "
             "127.0.0.1." % host)
 
@@ -3183,7 +3183,7 @@ def _maintenance_run(dry_run: bool = False) -> dict:
             f"AND source<>'memfs' AND archived_at='' AND pinned=0 "
             f"AND kind IN ({marks}) "
             f"ORDER BY id DESC LIMIT ?",
-            (*sorted(CONSOLIDATE_KINDS), CONTEXTD_MAINT_PAIRS)).fetchall()
+            (*sorted(CONSOLIDATE_KINDS), ANAMNESIS_MAINT_PAIRS)).fetchall()
         for row in rows:
             fid = int(row["id"])
             vec_row = con.execute("SELECT embedding FROM fact_vec WHERE fact_id=?",
@@ -3200,7 +3200,7 @@ def _maintenance_run(dry_run: bool = False) -> dict:
             except (struct.error, ValueError):
                 continue
             for cand in _vec_neighbors(con, vec, row["kind"], limit=3, exclude_id=fid):
-                if cand["cos"] < CONTEXTD_SEM_DUP:
+                if cand["cos"] < ANAMNESIS_SEM_DUP:
                     continue
                 if (cand["topic"] or "") != (row["topic"] or ""):
                     continue
@@ -3276,8 +3276,8 @@ def _maintenance_run(dry_run: bool = False) -> dict:
 
 async def _maintenance_loop() -> None:
     """Регулярный проход. Первый — через минуту после старта, не на старте."""
-    if CONTEXTD_MAINTENANCE_EVERY <= 0:
-        print("contextd: maintenance off (CONTEXTD_MAINTENANCE_EVERY=0)", flush=True)
+    if ANAMNESIS_MAINTENANCE_EVERY <= 0:
+        print("anamnesis: maintenance off (ANAMNESIS_MAINTENANCE_EVERY=0)", flush=True)
         return
     await asyncio.sleep(60)
     while True:
@@ -3285,12 +3285,12 @@ async def _maintenance_loop() -> None:
             try:
                 with _worker_tenant(slug):
                     res = await asyncio.to_thread(_maintenance_run, False)
-                    print(f"contextd: maintenance tenant={slug} "
+                    print(f"anamnesis: maintenance tenant={slug} "
                           f"{json.dumps(res['actions'], ensure_ascii=False)}",
                           flush=True)
             except Exception as exc:
-                print(f"contextd: maintenance tenant={slug} failed ({exc})", flush=True)
-        await asyncio.sleep(max(60, CONTEXTD_MAINTENANCE_EVERY))
+                print(f"anamnesis: maintenance tenant={slug} failed ({exc})", flush=True)
+        await asyncio.sleep(max(60, ANAMNESIS_MAINTENANCE_EVERY))
 
 
 @asynccontextmanager
@@ -3845,11 +3845,11 @@ def _semantic_decision(con: sqlite3.Connection, text: str, vec: list[float],
         return None
     numbers = _numbers_of(text)
     for cand in _vec_neighbors(con, vec, kind, limit=8):
-        if cand["cos"] < CONTEXTD_SEM_NEAR:
+        if cand["cos"] < ANAMNESIS_SEM_NEAR:
             break
         same_numbers = _numbers_of(cand["text"]) == numbers
         same_topic = (cand["topic"] or "") == (topic or "")
-        if cand["cos"] >= CONTEXTD_SEM_DUP and same_numbers and same_topic:
+        if cand["cos"] >= ANAMNESIS_SEM_DUP and same_numbers and same_topic:
             return {"action": "semantic-duplicate", "old_id": cand["id"],
                     "score": cand["cos"]}
         if not same_numbers and same_topic:
@@ -3914,7 +3914,7 @@ def _link_auto(con: sqlite3.Connection, fid: int, text: str, topic: str = "") ->
             f"AND (SELECT count(*) FROM fact_entity x WHERE x.entity=fe.entity) <= ? "
             f"GROUP BY fe.fact_id HAVING count(*)>=2 ORDER BY count(*) DESC LIMIT 3",
             (*names, int(fid), *sorted(CONSOLIDATE_KINDS), topic,
-             CONTEXTD_LINK_DF_MAX)).fetchall()
+             ANAMNESIS_LINK_DF_MAX)).fetchall()
     except DB_ERRORS:
         return 0
     made = 0
@@ -4697,7 +4697,7 @@ def _llm_enqueue_from_result(res: dict) -> int:
         return _llm_enqueue_fact(int(res["id"]))
     except Exception as exc:
         _bump("llm_enqueue_failed")
-        print(f"contextd: llm enqueue failed ({type(exc).__name__})", flush=True)
+        print(f"anamnesis: llm enqueue failed ({type(exc).__name__})", flush=True)
         return 0
 
 
@@ -4856,7 +4856,7 @@ async def _llm_dream_run(dry_run: bool = False) -> dict:
                            tags=ins["tags"], source="llm-dream", embed=True),
                 strict=True)
         except Exception as exc:
-            print(f"contextd: dream insert failed ({type(exc).__name__})", flush=True)
+            print(f"anamnesis: dream insert failed ({type(exc).__name__})", flush=True)
             continue
         iid = res.get("id")
         ins_result = {**ins, "fact_id": iid, "action": res.get("action")}
@@ -4893,7 +4893,7 @@ async def _llm_dream_run(dry_run: bool = False) -> dict:
 async def _llm_worker() -> None:
     if not LLM_ENABLED:
         return
-    print(f"contextd: LLM worker up (model={LLM_MODEL})", flush=True)
+    print(f"anamnesis: LLM worker up (model={LLM_MODEL})", flush=True)
     next_dream: dict[str, float] = {}
     while True:
         did_work = False
@@ -4903,7 +4903,7 @@ async def _llm_worker() -> None:
                 try:
                     job = await asyncio.to_thread(_llm_claim_job)
                 except Exception as exc:
-                    print(f"contextd: llm claim failed tenant={slug} "
+                    print(f"anamnesis: llm claim failed tenant={slug} "
                           f"({type(exc).__name__})", flush=True)
                 if job is not None:
                     did_work = True
@@ -4914,7 +4914,7 @@ async def _llm_worker() -> None:
                                 _llm_finish_job, int(job["id"]), res, "", False)
                         except Exception as exc:
                             msg = str(exc) if isinstance(exc, LLMError) else type(exc).__name__
-                            print(f"contextd: llm job {job.get('id')} failed "
+                            print(f"anamnesis: llm job {job.get('id')} failed "
                                   f"tenant={slug} ({msg})", flush=True)
                             await asyncio.to_thread(
                                 _llm_finish_job, int(job["id"]), None, msg, True)
@@ -4944,7 +4944,7 @@ async def _llm_worker() -> None:
 
 async def _graph_backfill_loop() -> None:
     """Достроить граф существующих фактов небольшими порциями в фоне."""
-    if os.environ.get("CONTEXTD_GRAPH_AUTO_BACKFILL", "1").strip().lower() in ("0", "false", "no"):
+    if os.environ.get("ANAMNESIS_GRAPH_AUTO_BACKFILL", "1").strip().lower() in ("0", "false", "no"):
         return
     await asyncio.sleep(10)
     while True:
@@ -4955,11 +4955,11 @@ async def _graph_backfill_loop() -> None:
                     res = await asyncio.to_thread(
                         _graph_backfill, GRAPH_BACKFILL_BATCH, 5)
                     if res["left"] > 0:
-                        print(f"contextd: graph backfill tenant={slug} "
+                        print(f"anamnesis: graph backfill tenant={slug} "
                               f"left={res['left']}", flush=True)
                         more = True
             except Exception as exc:
-                print(f"contextd: graph backfill tenant={slug} failed "
+                print(f"anamnesis: graph backfill tenant={slug} failed "
                       f"({type(exc).__name__})", flush=True)
         if more:
             await asyncio.sleep(2)
@@ -5419,7 +5419,7 @@ class IngestIn(BaseModel):
     items: list[IngestItem]
 
 
-Q_CLAIM_BATCH = int(os.environ.get("CONTEXTD_Q_BATCH", "16"))
+Q_CLAIM_BATCH = int(os.environ.get("ANAMNESIS_Q_BATCH", "16"))
 
 
 def _claim(n: int) -> list:
@@ -5492,12 +5492,12 @@ def _queue_mark(qid: int, state: str, err: str = "") -> None:
                             (state, err, _now(), qid))
             con.commit()
     except Exception as exc:
-        print(f"contextd: queue mark failed ({exc})", flush=True)
+        print(f"anamnesis: queue mark failed ({exc})", flush=True)
     finally:
         con.close()
 
 
-QUEUE_PRUNE_EVERY = float(os.environ.get("CONTEXTD_QUEUE_PRUNE_EVERY", "600"))
+QUEUE_PRUNE_EVERY = float(os.environ.get("ANAMNESIS_QUEUE_PRUNE_EVERY", "600"))
 
 
 def _queue_prune_pass() -> int:
@@ -5513,7 +5513,7 @@ def _queue_prune_pass() -> int:
 
 
 async def _queue_worker() -> None:
-    print("contextd: ingest worker up", flush=True)
+    print("anamnesis: ingest worker up", flush=True)
     pruned_at: dict[str, float] = {}
     while True:
         did_work = False
@@ -5527,7 +5527,7 @@ async def _queue_worker() -> None:
                 try:
                     batch = _claim(Q_CLAIM_BATCH)
                 except Exception as exc:
-                    print(f"contextd: queue claim failed tenant={slug} ({exc})", flush=True)
+                    print(f"anamnesis: queue claim failed tenant={slug} ({exc})", flush=True)
                     continue
                 if not batch:
                     last = pruned_at.get(slug)
@@ -5542,10 +5542,10 @@ async def _queue_worker() -> None:
                         try:
                             n = _queue_prune_pass()
                             if n:
-                                print(f"contextd: queue pruned {n} stale rows "
+                                print(f"anamnesis: queue pruned {n} stale rows "
                                       f"tenant={slug}", flush=True)
                         except Exception as exc:
-                            print(f"contextd: queue prune failed tenant={slug} "
+                            print(f"anamnesis: queue prune failed tenant={slug} "
                                   f"({exc})", flush=True)
                     continue
                 did_work = True
@@ -5559,7 +5559,7 @@ async def _queue_worker() -> None:
                         for pos, i in enumerate(need):
                             vecs[i] = got[pos]
                     except Exception as exc:
-                        print(f"contextd: batch embed failed tenant={slug} ({exc}), по одной",
+                        print(f"anamnesis: batch embed failed tenant={slug} ({exc}), по одной",
                               flush=True)
                 try:
                     for pos, (qid, item) in enumerate(batch):
@@ -5575,7 +5575,7 @@ async def _queue_worker() -> None:
                             _llm_enqueue_from_result(res)
                             _queue_mark(qid, "done")
                         except Exception as exc:
-                            print(f"contextd: ingest failed tenant={slug} ({exc})", flush=True)
+                            print(f"anamnesis: ingest failed tenant={slug} ({exc})", flush=True)
                             _queue_mark(qid, "error" if _tries(qid) >= 3 else "new",
                                         f"{type(exc).__name__}: {exc}"[:400])
                 finally:
@@ -5936,7 +5936,7 @@ async def _recall_run(
                     )[:fts_pool]
                 except Exception as exc:
                     cur = rows
-                    print(f"contextd: bm25 rerank fallback ({type(exc).__name__}: {exc})",
+                    print(f"anamnesis: bm25 rerank fallback ({type(exc).__name__}: {exc})",
                           flush=True)
             for rank, r in enumerate(cur):
                 merged[r["id"]] = [dict(r), fts_w / (RRF_K + rank)]
@@ -6012,7 +6012,7 @@ async def _recall_run(
                             )
                         except Exception as exc:
                             cur = rows
-                            print("contextd: rare bm25 rerank fallback "
+                            print("anamnesis: rare bm25 rerank fallback "
                                   f"({type(exc).__name__}: {exc})", flush=True)
                 else:
                     rmatch = " OR ".join(f'"{t}"' for t in rare)
@@ -6056,7 +6056,7 @@ async def _recall_run(
                         )
                     hits = [(int(r["fact_id"]), 1.0 - float(r["distance"])) for r in cur]
                 except Exception as exc:
-                    print(f"contextd: vector search failed ({exc})", flush=True)
+                    print(f"anamnesis: vector search failed ({exc})", flush=True)
                 finally:
                     con.close()
             vec_hits = len(hits)
@@ -6372,7 +6372,7 @@ async def _recall_run(
             hcon.commit()
             hcon.close()
         except DB_ERRORS as exc:
-            print(f"contextd: hits не обновились ({exc})", flush=True)
+            print(f"anamnesis: hits не обновились ({exc})", flush=True)
 
     return {
         "query": q,
@@ -6495,7 +6495,7 @@ class HookIn(BaseModel):
 async def recall_hook(body: HookIn):
     """Блок памяти, готовый к вставке в промпт: recall + фильтр по основам слов.
 
-    Вызывается shell-хуком агента (pre_llm_call). contextd на любой запрос
+    Вызывается shell-хуком агента (pre_llm_call). anamnesis на любой запрос
     отдаёт хоть что-то, а RRF-скоры лежат в узкой полосе, поэтому решает не
     score, а пересечение основ слов запроса с текстом факта; score только
     поднимает в списке и отсекает совсем низ rank. Порог по умолчанию
@@ -6547,11 +6547,11 @@ async def recall_hook(body: HookIn):
     if not lines:
         return {"context": "", "n": 0, "dropped": len(res["items"])}
     print(
-        f"contextd: recall_hook n={len(lines)} qlen={len(q)} topics={','.join(sorted({i['topic'] for _, _, i in scored[: len(lines)]}))}",
+        f"anamnesis: recall_hook n={len(lines)} qlen={len(q)} topics={','.join(sorted({i['topic'] for _, _, i in scored[: len(lines)]}))}",
         flush=True,
     )
     return {
-        "context": "Память contextd (найдено по запросу, может быть нерелевантно):\n"
+        "context": "Память anamnesis (найдено по запросу, может быть нерелевантно):\n"
         + "\n".join(lines),
         "n": len(lines),
         "dropped": len(res["items"]) - len(lines),
@@ -6796,7 +6796,7 @@ async def source_version(path: str = Query(..., min_length=3, max_length=512),
         try:
             res = await _remember_one(item, strict=False)
         except Exception as exc:  # одна плохая запись не должна рушить версию
-            print(f"contextd: source_version remember failed ({exc})", flush=True)
+            print(f"anamnesis: source_version remember failed ({exc})", flush=True)
             continue
         fid = res.get("id")
         if fid is None:
@@ -8839,15 +8839,15 @@ def maintenance_status(limit: int = Query(10, ge=1, le=100)):
     finally:
         con.close()
     next_run_in = None
-    if CONTEXTD_MAINTENANCE_EVERY > 0 and rows:
+    if ANAMNESIS_MAINTENANCE_EVERY > 0 and rows:
         try:
             last = datetime.fromisoformat(rows[0]["started_at"])
-            nxt = last + timedelta(seconds=CONTEXTD_MAINTENANCE_EVERY)
+            nxt = last + timedelta(seconds=ANAMNESIS_MAINTENANCE_EVERY)
             next_run_in = max(0, int((nxt - datetime.now(timezone.utc)).total_seconds()))
         except (TypeError, ValueError):
             next_run_in = None
     return {"ok": True, "runs": rows,
-            "every_seconds": CONTEXTD_MAINTENANCE_EVERY or None,
+            "every_seconds": ANAMNESIS_MAINTENANCE_EVERY or None,
             "next_run_in": next_run_in, "due_review": due}
 
 

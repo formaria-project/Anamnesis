@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import time
 
-import contextd
+import anamnesis
 
 
 def _h(token: str) -> dict:
@@ -99,18 +99,18 @@ def test_tenant_isolation_and_roles(client):
                        json={"tenant": "globex", "role": "reader"}).status_code == 403
 
     # физическая изоляция SQLite
-    if contextd.BACKEND == "sqlite":
-        path = contextd._tenant_db_path("acme")
+    if anamnesis.BACKEND == "sqlite":
+        path = anamnesis._tenant_db_path("acme")
         assert os.path.isfile(path)
         assert "acme private fact alpha" in open(path, "rb").read().decode("utf-8", "ignore")
         assert "acme private fact alpha" not in open(
-            contextd.DB_PATH, "rb").read().decode("utf-8", "ignore")
-        con = contextd._conn_for_tenant("acme")
+            anamnesis.DB_PATH, "rb").read().decode("utf-8", "ignore")
+        con = anamnesis._conn_for_tenant("acme")
         try:
             assert con.execute("SELECT count(*) c FROM facts").fetchone()["c"] == 1
         finally:
             con.close()
-        con = contextd._control_conn()
+        con = anamnesis._control_conn()
         try:
             assert con.execute(
                 "SELECT count(*) c FROM facts WHERE text LIKE '%acme private%'"
@@ -140,7 +140,7 @@ def test_token_scopes_revoke_expiry_and_disable(client):
     tid = token_row.json()["id"]
     assert client.get("/stats", headers=_h(tok)).status_code == 200
     # Просрочка проверяется на каждом запросе, даже если срок изменили в БД.
-    con = contextd._control_conn()
+    con = anamnesis._control_conn()
     try:
         con.execute("UPDATE platform_token SET expires_at=? WHERE id=?",
                     ("2001-01-01T00:00:00+00:00", tid))

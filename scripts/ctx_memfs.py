@@ -35,10 +35,10 @@ def _env() -> dict[str, str]:
 
 def _client() -> AnamnesisClient:
     env = _env()
-    url = os.environ.get("CONTEXTD_URL") or env.get("CONTEXTD_URL") or "http://127.0.0.1:8090"
-    token = (os.environ.get("CONTEXTD_TOKEN") or env.get("CONTEXTD_TOKEN")
+    url = os.environ.get("ANAMNESIS_URL") or env.get("ANAMNESIS_URL") or "http://127.0.0.1:8090"
+    token = (os.environ.get("ANAMNESIS_TOKEN") or env.get("ANAMNESIS_TOKEN")
              or env.get("CTXD_TOKEN") or "")
-    team = (os.environ.get("CONTEXTD_TEAM") or env.get("CONTEXTD_TEAM") or "")
+    team = (os.environ.get("ANAMNESIS_TEAM") or env.get("ANAMNESIS_TEAM") or "")
     return AnamnesisClient(url, token=token, timeout=120, team=team or None)
 
 

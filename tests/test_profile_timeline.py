@@ -250,7 +250,7 @@ def test_timeline_cursor_and_ties(client):
 
 
 def test_profile_timeline_do_not_touch_facts_or_require_embeddings(client, monkeypatch):
-    monkeypatch.setattr("contextd._embed", lambda *a, **k: (_ for _ in ()).throw(
+    monkeypatch.setattr("anamnesis._embed", lambda *a, **k: (_ for _ in ()).throw(
         AssertionError("embedding called")))
     before = client.get("/stats").json()["facts"]
     _slot(client, "pref", "lang", "ru")

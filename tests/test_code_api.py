@@ -1,7 +1,7 @@
 """HTTP/MCP API понимания кода: индексация, навигация и изоляция тенантов."""
 from __future__ import annotations
 
-import contextd
+import anamnesis
 
 APP_PY = '''"""Application service."""
 import os
@@ -198,7 +198,7 @@ def test_secret_paths_prune_force_and_limits(client, monkeypatch):
     skipped = {x["path"]: x["reason"] for x in j["skipped"]}
     assert {".env", ".git/config", "node_modules/pkg/index.js", "deploy/private.pem"} <= set(skipped)
     assert len(j["errors"]) == 2
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         rows = con.execute("SELECT path, content FROM code_file").fetchall()
         assert all("TOPSECRET_VALUE" not in str(row["content"]) for row in rows)
@@ -225,17 +225,17 @@ def test_secret_paths_prune_force_and_limits(client, monkeypatch):
     assert rf.json()["indexed"] == 1 and rf.json()["unchanged"] == 0
 
     # слишком большой файл/пачка
-    monkeypatch.setattr(contextd, "CODE_MAX_FILE_BYTES", 64)
+    monkeypatch.setattr(anamnesis, "CODE_MAX_FILE_BYTES", 64)
     big = _index(client, repo="limits", files=[{"path": "big.py", "text": "x = 1\n" * 40}])
     assert big.status_code == 200 and big.json()["indexed"] == 0
     assert big.json()["skipped"][0]["reason"] == "too large"
-    monkeypatch.setattr(contextd, "CODE_MAX_FILE_BYTES", 262144)
-    monkeypatch.setattr(contextd, "CODE_MAX_FILES", 1)
+    monkeypatch.setattr(anamnesis, "CODE_MAX_FILE_BYTES", 262144)
+    monkeypatch.setattr(anamnesis, "CODE_MAX_FILES", 1)
     assert _index(client, repo="limits", files=_files()[:2]).status_code == 413
-    monkeypatch.setattr(contextd, "CODE_MAX_FILES", 2000)
-    monkeypatch.setattr(contextd, "CODE_MAX_TOTAL_BYTES", 100)
+    monkeypatch.setattr(anamnesis, "CODE_MAX_FILES", 2000)
+    monkeypatch.setattr(anamnesis, "CODE_MAX_TOTAL_BYTES", 100)
     assert _index(client, repo="limits", files=_files()[:2]).status_code == 413
-    monkeypatch.setattr(contextd, "CODE_MAX_TOTAL_BYTES", 16777216)
+    monkeypatch.setattr(anamnesis, "CODE_MAX_TOTAL_BYTES", 16777216)
 
     # валидация имени репозитория, удаление и 404
     assert _index(client, repo="bad name", files=[]).status_code == 400
@@ -270,9 +270,9 @@ def test_code_namespace_is_tenant_isolated(client):
 
 
 def test_mcp_code_tools_dispatch(monkeypatch):
-    import contextd_mcp
+    import anamnesis_mcp
 
-    names = {tool["name"] for tool in contextd_mcp.TOOLS}
+    names = {tool["name"] for tool in anamnesis_mcp.TOOLS}
     assert {"code_index", "code_navigate", "platform_whoami"} <= names
     calls = []
 
@@ -280,19 +280,19 @@ def test_mcp_code_tools_dispatch(monkeypatch):
         calls.append((method, path, body, params))
         return {"ok": True}
 
-    monkeypatch.setattr(contextd_mcp, "_call", fake_call)
-    contextd_mcp._dispatch("code_index", {
+    monkeypatch.setattr(anamnesis_mcp, "_call", fake_call)
+    anamnesis_mcp._dispatch("code_index", {
         "repo": "demo", "files": [{"path": "a.py", "text": "x=1\n"}], "prune": True})
     assert calls[-1][0] == "POST" and calls[-1][1] == "/code/index"
     assert calls[-1][2]["prune"] is True and calls[-1][2]["files"][0]["path"] == "a.py"
-    contextd_mcp._dispatch("code_navigate", {
+    anamnesis_mcp._dispatch("code_navigate", {
         "action": "callgraph", "repo": "demo", "symbol": "f", "direction": "callers",
         "depth": 3})
     assert calls[-1][1] == "/code/callgraph"
     assert calls[-1][3]["direction"] == "callers" and calls[-1][3]["depth"] == 3
-    contextd_mcp._dispatch("code_navigate", {
+    anamnesis_mcp._dispatch("code_navigate", {
         "action": "context", "repo": "demo", "query": "getUser", "budget": 500})
     assert calls[-1][1] == "/code/context"
     assert calls[-1][3] == {"repo": "demo", "q": "getUser", "budget": 500}
-    contextd_mcp._dispatch("platform_whoami", {})
+    anamnesis_mcp._dispatch("platform_whoami", {})
     assert calls[-1][1] == "/platform/whoami"

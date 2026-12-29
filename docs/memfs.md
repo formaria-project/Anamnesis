@@ -7,7 +7,7 @@ MemFS — слой памяти Anamnesis, в котором **канониче�
 (или MCP/SDK над ним). Сервис не читает и не пишет файлы на диске.
 
 Формат и упаковщики реализованы в `server/memfs.py` (только стандартная
-библиотека), HTTP-контракт — в `server/contextd.py` (раздел MemFS).
+библиотека), HTTP-контракт — в `server/anamnesis.py` (раздел MemFS).
 
 ## Зоны и пути
 
@@ -170,7 +170,7 @@ README/index/`.anamnesis/manifest.json` пересчитываются из те
 - JavaScript SDK: те же camelCase-методы и snake_case-алиасы; бинарный export
   возвращает `Uint8Array` в `data`.
 - CLI: `python scripts/ctx_memfs.py ls|cat|write|rm|history|diff|rollback|search|export|import|verify-git`
-  (читает `CONTEXTD_URL`/`CONTEXTD_TOKEN` или `~/.anamnesis.env`).
+  (читает `ANAMNESIS_URL`/`ANAMNESIS_TOKEN` или `~/.anamnesis.env`).
 
 ## Границы
 

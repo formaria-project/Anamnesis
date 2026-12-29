@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-import contextd
+import anamnesis
 
 
 def _h(token: str = "", team: str = "") -> dict:
@@ -34,7 +34,7 @@ def _ptoken(client, profile: str, role: str = "editor", name: str = ""):
 
 
 def _facts(tenant: str) -> int:
-    con = contextd._conn_for_tenant(tenant)
+    con = anamnesis._conn_for_tenant(tenant)
     try:
         return int(con.execute("SELECT count(*) AS c FROM facts").fetchone()["c"])
     finally:
@@ -178,19 +178,19 @@ def test_personal_and_team_stores_are_physically_separate(client):
     assert _facts("t_acme") == 2
     assert _facts("t_globex") == 0
     assert _facts("default") == 0
-    if contextd.BACKEND == "sqlite":
-        with open(contextd._tenant_db_path("u_alice"), "rb") as fh:
+    if anamnesis.BACKEND == "sqlite":
+        with open(anamnesis._tenant_db_path("u_alice"), "rb") as fh:
             alice_db = fh.read().decode("utf-8", "ignore")
-        with open(contextd._tenant_db_path("t_acme"), "rb") as fh:
+        with open(anamnesis._tenant_db_path("t_acme"), "rb") as fh:
             team_db = fh.read().decode("utf-8", "ignore")
-        with open(contextd.DB_PATH, "rb") as fh:
+        with open(anamnesis.DB_PATH, "rb") as fh:
             default_db = fh.read().decode("utf-8", "ignore")
         assert personal_text in alice_db and team_text not in alice_db
         assert team_text in team_db and personal_text not in team_db
         assert personal_text not in default_db and team_text not in default_db
     else:
         # PostgreSQL: каждый store — отдельная схема.
-        assert contextd._tenant_schema("u_alice") != contextd._tenant_schema("t_acme")
+        assert anamnesis._tenant_schema("u_alice") != anamnesis._tenant_schema("t_acme")
 
     # Root (legacy) без заголовка — по-прежнему только default.
     assert client.get("/stats").json()["facts"] == 0
@@ -303,7 +303,7 @@ def test_team_admin_membership_and_root_only_management(client):
 
 
 def test_mcp_client_forwards_context_team(monkeypatch):
-    import contextd_mcp as mcp
+    import anamnesis_mcp as mcp
 
     seen = []
 

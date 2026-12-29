@@ -14,7 +14,7 @@
 """
 import asyncio
 
-import contextd
+import anamnesis
 
 TEXT = (
     "def main(step_file, golden):\n"
@@ -28,13 +28,13 @@ SHA = "a" * 64
 
 
 def _remember(text: str = TEXT, sha: str = SHA, path: str = ""):
-    item = contextd.RememberIn(text=text, topic="test/hash", kind="code",
+    item = anamnesis.RememberIn(text=text, topic="test/hash", kind="code",
                                source_path=path)
-    return asyncio.run(contextd._remember_one(item, strict=True, sha=sha))
+    return asyncio.run(anamnesis._remember_one(item, strict=True, sha=sha))
 
 
 def _hash_fact_ids(sha: str = SHA) -> list[int]:
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         return [int(r["fact_id"]) for r in con.execute(
             "SELECT fact_id FROM fact_hash WHERE sha=?", (sha,))]
@@ -58,7 +58,7 @@ def test_remember_after_forget_rebinds_hash(client):
     # id может совпасть: SQLite переиспользует rowid после удаления. Проверяем
     # не номер, а то, что запись живая и sha привязана именно к живой записи.
     assert second.get("id") is not None, second
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         live = con.execute("SELECT 1 FROM facts WHERE id=?", (second["id"],)).fetchone()
     finally:
@@ -77,13 +77,13 @@ def test_source_forget_drops_hash_rows(client):
 
 
 def test_migrate_cleans_orphan_hash_rows(client):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute(
             "INSERT INTO fact_hash(sha, fact_id, kind, created_at) VALUES(?,?,?,?)",
             ("b" * 64, 999999, "code", "2026-12-01T00:00:00+00:00"))
         con.commit()
-        contextd._migrate(con)
+        anamnesis._migrate(con)
         left = con.execute(
             "SELECT count(*) FROM fact_hash WHERE fact_id=999999").fetchone()[0]
     finally:
