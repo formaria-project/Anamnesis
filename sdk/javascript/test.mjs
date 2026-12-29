@@ -295,6 +295,26 @@ test("recall accepts query string, params object and object form", async () => {
   assert.deepEqual(queryOf(calls[3].url), { q: "fresh", budget: "400", flag: "false" });
 });
 
+test("factHistory builds path and context_lines", async () => {
+  const { client, calls } = makeClient(
+    ok({ ok: true, versions: [] }),
+    ok({ ok: true }),
+    ok({ ok: true }),
+  );
+  assert.deepEqual(await client.factHistory(42), { ok: true, versions: [] });
+  assert.equal(calls[0].method, "GET");
+  assert.equal(pathOf(calls[0].url), "/fact/42/history");
+  assert.deepEqual(queryOf(calls[0].url), { context_lines: "2" });
+
+  await client.factHistory(7, 0);
+  assert.equal(pathOf(calls[1].url), "/fact/7/history");
+  assert.deepEqual(queryOf(calls[1].url), { context_lines: "0" });
+
+  await client.factHistory(1, { context_lines: 4 });
+  assert.equal(pathOf(calls[2].url), "/fact/1/history");
+  assert.deepEqual(queryOf(calls[2].url), { context_lines: "4" });
+});
+
 test("context returns string, contextResponse returns dict", async () => {
   const { client, calls } = makeClient(
     ok({ context: "Помню всё", tokens: 12, items: [] }),

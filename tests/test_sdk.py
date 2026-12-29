@@ -261,6 +261,24 @@ def test_recall_variants():
     assert all(call["method"] == "GET" for call in transport.calls)
 
 
+def test_fact_history_builds_path_and_context_lines():
+    client, transport = make_client(
+        json_response({"ok": True, "versions": []}),
+        json_response({"ok": True}), json_response({"ok": True}))
+    assert client.fact_history(42) == {"ok": True, "versions": []}
+    assert transport.calls[0]["method"] == "GET"
+    assert path_of(transport.calls[0]["url"]) == "/fact/42/history"
+    assert query_of(transport.calls[0]["url"]) == {"context_lines": "2"}
+
+    client.fact_history(7, context_lines=0)
+    assert path_of(transport.calls[1]["url"]) == "/fact/7/history"
+    assert query_of(transport.calls[1]["url"]) == {"context_lines": "0"}
+
+    client.fact_history(1, context_lines=None)
+    assert path_of(transport.calls[2]["url"]) == "/fact/1/history"
+    assert query_of(transport.calls[2]["url"]) == {}
+
+
 def test_context_returns_string_and_context_response_returns_dict():
     client, transport = make_client(
         json_response({"context": "Помню всё", "tokens": 12, "items": []}),

@@ -400,6 +400,12 @@ class AnamnesisClient:
         query_params.update(params)
         return self._request("GET", "/recall", params=query_params)
 
+    def fact_history(self, fact_id: int, context_lines: int = 2) -> Any:
+        """GET /fact/{fact_id}/history: версии факта, замены и unified diff."""
+        return self._request(
+            "GET", f"/fact/{_quote_segment(fact_id)}/history",
+            params={"context_lines": context_lines})
+
     def context_response(self, budget: Optional[int] = 800) -> dict[str, Any]:
         """GET /context — полный ответ словарём (``context`` и метаданные)."""
         return self._request("GET", "/context", params={"budget": budget})

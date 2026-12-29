@@ -11,6 +11,7 @@ import asyncio
 import base64
 import difflib
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -6952,6 +6953,200 @@ def source_verify(path: str = Query(..., min_length=3, max_length=512),
         con.close()
     return {"ok": True, "path": path, "hash": digest,
             "confirmed": confirmed, "mismatched": mismatched}
+
+
+# --- история версий факта -----------------------------------------------------
+
+_FACT_HISTORY_COLUMNS = (
+    "id, topic, kind, text, tags, source, pinned, priority, created_at, "
+    "updated_at, valid_from, invalid_at, superseded_by, expires_at, "
+    "review_after, verified_at, duplicate_count, revision_count, "
+    "source_path, source_line, episode_id, source_hash, archived_at"
+)
+
+
+def _fact_history_state(row: dict) -> str:
+    """Состояние версии: архив важнее погашения, не путать с отсутствием замены."""
+    if row.get("archived_at"):
+        return "archived"
+    if row.get("invalid_at"):
+        return "superseded" if row.get("superseded_by") else "inactive"
+    if row.get("superseded_by"):
+        return "superseded"
+    return "active"
+
+
+def _fact_history_row(con, fact_id: int) -> dict | None:
+    row = con.execute(
+        f"SELECT {_FACT_HISTORY_COLUMNS} FROM facts WHERE id=?",
+        (int(fact_id),)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _fact_history_lineage(con, fact_id: int):
+    """Вся связная линия версий факта по связям ``superseded_by``.
+
+    ``superseded_by`` направлен от старой записи к заменившей её. Идём вперёд
+    до актуального конца и назад по всем предшественникам, поэтому запрос по
+    любой версии возвращает одну и ту же линию. Это граф, а не обязательно
+    цепочка: одна новая запись может заменить несколько старых (например,
+    после LLM-консолидации); такие ветви сохраняются в ``parents``/``children``.
+    """
+    start = _fact_history_row(con, int(fact_id))
+    if start is None:
+        return None
+    nodes = {int(start["id"]): start}
+
+    # Вперёд — к последующим версиям (защита от битой ссылки и цикла).
+    cur = start
+    while cur.get("superseded_by"):
+        nxt_id = int(cur["superseded_by"])
+        if nxt_id in nodes:
+            break
+        nxt = _fact_history_row(con, nxt_id)
+        if nxt is None:
+            break
+        nodes[nxt_id] = nxt
+        cur = nxt
+
+    # Назад — ко всем записям, которые были заменены найденными версиями.
+    frontier = set(nodes)
+    while frontier:
+        ids = sorted(frontier)
+        found: list[dict] = []
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            marks = ",".join("?" * len(chunk))
+            found.extend(dict(r) for r in con.execute(
+                f"SELECT {_FACT_HISTORY_COLUMNS} FROM facts "
+                f"WHERE superseded_by IN ({marks})", tuple(chunk)))
+        frontier = set()
+        for row in found:
+            rid = int(row["id"])
+            if rid not in nodes:
+                nodes[rid] = row
+                frontier.add(rid)
+
+    parents = {rid: [] for rid in nodes}
+    children = {rid: [] for rid in nodes}
+    for rid, row in nodes.items():
+        target = row.get("superseded_by")
+        if target is None:
+            continue
+        target = int(target)
+        if target in nodes and target != rid:
+            parents[target].append(rid)
+            children[rid].append(target)
+    return nodes, parents, children
+
+
+def _fact_history_order(nodes: dict, parents: dict, children: dict) -> list[int]:
+    """Топологический порядок от старых версий к новым; детерминированный."""
+    def key(rid: int):
+        return (str(nodes[rid].get("created_at") or ""), int(rid))
+
+    indeg = {rid: len(parents[rid]) for rid in nodes}
+    heap = [(key(rid), rid) for rid in nodes if indeg[rid] == 0]
+    heapq.heapify(heap)
+    order: list[int] = []
+    while heap:
+        _, rid = heapq.heappop(heap)
+        order.append(rid)
+        for cid in children[rid]:
+            indeg[cid] -= 1
+            if indeg[cid] == 0:
+                heapq.heappush(heap, (key(cid), cid))
+    if len(order) < len(nodes):
+        # Цикл возможен только в повреждённых данных: не зависаем, отдаём всё.
+        seen = set(order)
+        order.extend(sorted((rid for rid in nodes if rid not in seen), key=key))
+    return order
+
+
+def _fact_history_head(start_id: int, nodes: dict) -> int:
+    cur = int(start_id)
+    seen = {cur}
+    while True:
+        row = nodes.get(cur)
+        if row is None or not row.get("superseded_by"):
+            return cur
+        nxt = int(row["superseded_by"])
+        if nxt not in nodes or nxt in seen:
+            return cur
+        seen.add(nxt)
+        cur = nxt
+
+
+def _fact_history_change(parent: dict, child: dict, context_lines: int) -> dict:
+    """Unified diff между текстами двух версий (без потери данных в ответе)."""
+    lines = list(difflib.unified_diff(
+        (parent.get("text") or "").splitlines(),
+        (child.get("text") or "").splitlines(),
+        fromfile=f"fact/{parent['id']}", tofile=f"fact/{child['id']}",
+        lineterm="", n=int(context_lines)))
+    added = removed = 0
+    in_hunk = False
+    for line in lines:
+        if line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and line.startswith("+"):
+            added += 1
+        elif in_hunk and line.startswith("-"):
+            removed += 1
+    return {"from_id": int(parent["id"]), "to_id": int(child["id"]),
+            "at": parent.get("invalid_at") or "",
+            "added": added, "removed": removed, "lines": lines}
+
+
+def _fact_history_payload(con, fact_id: int, context_lines: int = 2) -> dict | None:
+    loaded = _fact_history_lineage(con, int(fact_id))
+    if loaded is None:
+        return None
+    nodes, parents, children = loaded
+    order = _fact_history_order(nodes, parents, children)
+    pos = {rid: i for i, rid in enumerate(order)}
+    versions = []
+    for rid in order:
+        row = nodes[rid]
+        versions.append({
+            **row,
+            "id": int(rid),
+            "state": _fact_history_state(row),
+            "parents": sorted(parents[rid], key=lambda x: (pos[x], x)),
+            "children": sorted(children[rid], key=lambda x: (pos[x], x)),
+        })
+    changes = []
+    for rid in order:
+        for pid in sorted(parents[rid], key=lambda x: (pos[x], x)):
+            changes.append(_fact_history_change(nodes[pid], nodes[rid],
+                                                context_lines))
+    return {
+        "ok": True,
+        "fact_id": int(fact_id),
+        "head_id": _fact_history_head(int(fact_id), nodes),
+        "count": len(versions),
+        "order": "oldest_first",
+        "versions": versions,
+        "changes": changes,
+    }
+
+
+@app.get("/fact/{fact_id}/history", dependencies=[Depends(require_token)])
+def fact_history(fact_id: int, context_lines: int = Query(2, ge=0, le=10)):
+    """История версий факта: цепочка замен и что изменилось между версиями.
+
+    Принимает id любой версии и возвращает всю связную линию: и то, что было
+    до неё, и то, чем она была заменена. Версии упорядочены от старой к новой;
+    на каждую связь «предшественник → наследник» отдаётся unified diff.
+    """
+    con = _conn()
+    try:
+        payload = _fact_history_payload(con, int(fact_id), int(context_lines))
+    finally:
+        con.close()
+    if payload is None:
+        raise HTTPException(status_code=404, detail="факт не найден")
+    return payload
 
 
 @app.get("/history", dependencies=[Depends(require_token)])

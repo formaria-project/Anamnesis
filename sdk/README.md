@@ -163,6 +163,7 @@ try {
 | `remember(text, topic="general", kind="fact", tags="", source="sdk", pinned=False, **extra)` | `remember(text, { topic, kind, tags, source, pinned, ...extra })` | `POST /remember` |
 | `remember_bulk(items)` | `rememberBulk(items)` / `remember_bulk(items)` | `POST /remember_bulk` |
 | `recall(query="", **params)` | `recall(query = "", params = {})` | `GET /recall` |
+| `fact_history(fact_id, context_lines=2)` | `factHistory(factId, contextLines = 2)` | `GET /fact/{id}/history` |
 | `context(budget=800)` → `str` | `context(budget = 800)` → `string` | `GET /context` |
 | `context_response(budget=800)` | `contextResponse(budget = 800)` | `GET /context` (весь JSON) |
 | `forget(id=None, topic=None)` | `forget(id, topic)` / `forget({ id, topic })` | `DELETE /forget` |

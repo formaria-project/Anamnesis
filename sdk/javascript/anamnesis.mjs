@@ -544,6 +544,17 @@ export class AnamnesisClient {
     return this.#request("GET", "/recall", { params: search });
   }
 
+  /**
+   * GET /fact/{id}/history. factHistory(id, contextLines = 2)
+   * или factHistory(id, { context_lines, ...params }).
+   */
+  async factHistory(factId, contextLines = 2) {
+    const params = contextLines !== null && typeof contextLines === "object"
+      ? { ...contextLines }
+      : { context_lines: contextLines };
+    return this.#request("GET", `/fact/${encodeURIComponent(String(factId))}/history`, { params });
+  }
+
   /** GET /context — полный ответ словарём. */
   async contextResponse(budget = 800) {
     return this.#request("GET", "/context", { params: { budget } });
