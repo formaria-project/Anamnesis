@@ -436,3 +436,66 @@ def test_pg_search_normalization_matches_unaccent_and_punctuation(api):
         assert fid in _parity_recall(api, "fresh-token")
     finally:
         con.close()
+
+
+def test_pg_migrates_legacy_facts_index_for_archive(api):
+    """Старая схема: facts без archived_at и полный ux_facts.
+
+    Повторный init_pg (как при старте на существующей базе) добавляет
+    колонку и заменяет полный уникальный индекс на частичный: архивная строка
+    перестаёт блокировать новую активную с тем же ключом, а второй активный
+    дубль по-прежнему запрещён. Проверяется ветка tenant-схемы — default
+    вызывает ту же _pg_migrate_facts_archive().
+    """
+    schema = "legacy_archive_mig"
+    con = contextd._control_conn()
+    try:
+        con.execute("SET search_path TO public")
+        con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        con.execute(f"CREATE SCHEMA {schema}")
+        contextd.init_pg(con, dim=contextd.EMBED_DIM, schema=schema)
+        # Откатываем facts к виду до 0.0.3: без archived_at и с полным ux_facts.
+        con.execute(f"DROP INDEX IF EXISTS {schema}.ix_facts_archived")
+        con.execute(f"DROP INDEX IF EXISTS {schema}.ux_facts")
+        con.execute(f"ALTER TABLE {schema}.facts DROP COLUMN archived_at")
+        con.execute(
+            f"CREATE UNIQUE INDEX ux_facts ON {schema}.facts"
+            "(topic, kind, md5(text), source_path)")
+
+        contextd.init_pg(con, dim=contextd.EMBED_DIM, schema=schema)
+
+        cols = {r["column_name"] for r in con.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema=? AND table_name='facts'", (schema,)).fetchall()}
+        assert "archived_at" in cols
+        idx = con.execute(
+            "SELECT indexdef FROM pg_indexes "
+            "WHERE schemaname=? AND indexname='ux_facts'", (schema,)).fetchone()
+        assert idx is not None
+        indexdef = str(idx["indexdef"]).lower()
+        assert "unique" in indexdef and "archived_at" in indexdef and "where" in indexdef
+        assert con.execute(
+            "SELECT 1 FROM pg_indexes WHERE schemaname=? "
+            "AND indexname='ix_facts_archived'", (schema,)).fetchone() is not None
+
+        ts = "2026-12-29T00:00:00+00:00"
+        insert = (
+            f"INSERT INTO {schema}.facts(topic,kind,text,source_path,"
+            "created_at,updated_at,archived_at) "
+            "VALUES('t','fact','same text','',?,?,?)"
+        )
+        # Архивная строка не блокирует новую активную с тем же ключом.
+        con.execute(insert, (ts, ts, "2026-12-29T01:00:00+00:00"))
+        con.execute(insert, (ts, ts, ""))
+        assert con.execute(
+            f"SELECT count(*) c FROM {schema}.facts").fetchone()["c"] == 2
+        # Второй активный дубль частичный индекс по-прежнему не пускает.
+        with pytest.raises(contextd.DB_ERRORS):
+            con.execute(insert, (ts, ts, ""))
+    finally:
+        try:
+            con.execute("SET search_path TO public")
+            con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            con.commit()
+        finally:
+            con.close()
