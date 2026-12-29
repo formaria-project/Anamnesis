@@ -32,7 +32,7 @@
  * snake_case-алиасы (`graph_search`, `code_index`, `remember_bulk`, ...).
  */
 
-export const VERSION = "0.0.1";
+export const VERSION = "0.0.2";
 
 export const DEFAULT_TIMEOUT_MS = 30000;
 

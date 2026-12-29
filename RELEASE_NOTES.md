@@ -1,80 +1,64 @@
-# Anamnesis 0.0.1
+# Anamnesis 0.0.2
 
-**Дата релиза:** 2026-12-28
+**Release date:** 2026-12-29
 
-Первый публичный выпуск Anamnesis — самохостируемого сервиса долговременной
-памяти для LLM-агентов. Быстрый старт, выбор режима и примеры — в
-[`README.md`](README.md) и [`README.ru.md`](README.ru.md); ниже — состав релиза,
-проверка и ссылки на руководства.
+Anamnesis 0.0.2 is a memory-integrity release. It makes record ownership by
+topic explicit, makes historical snapshots respect record TTL, and keeps the
+previous wording when a longer near-duplicate wording replaces a record.
+There are no schema migrations or new dependencies.
 
-## Что входит
+## What's new
 
-- HTTP API и интерактивная OpenAPI-документация `/docs` (также `/redoc` и
-  `/openapi.json`).
-- Два бэкенда на одном коде: SQLite (режим по умолчанию и путь отката) и
-  PostgreSQL 16 + pgvector (production-бэкенд); подробности —
-  [`docs/postgres.md`](docs/postgres.md).
-- Личный и командный режимы: профили `u_<profile>`, общие пространства
-  `t_<team>`, заголовок `X-Context-Team`, роли и скоупы; подробности —
-  [`docs/teamwork.md`](docs/teamwork.md) и [`docs/platform.md`](docs/platform.md).
-- Гибридный поиск с бюджетом токенов, граф знаний и опциональная
-  LLM-консолидация, MemFS, понимание кода, профиль и таймлайн, наполнение через
-  `/remember`, `/ingest` и коннекторы. Обзор — в [`docs/architecture.md`](docs/architecture.md)
-  и [`docs/api.md`](docs/api.md).
-- Python- и JavaScript-SDK без внешних зависимостей, коннекторы для кода и
-  документов, recall-хук `pre_llm_call`, stdio MCP-сервер и CLI.
-- DSH Host-плагин автозаписи [`clients/dsh/ctxagent-auto-ingest/`](clients/dsh/ctxagent-auto-ingest/README.md):
-  после завершённого ответа агента отправляет новые реплики сессии в
-  `POST /ingest`; таймера и опроса нет. В [`docs/api.md`](docs/api.md)
-  описан контракт, по которому такой же плагин можно сделать для другого
-  клиента.
-- Публичные руководства в `docs/`: архитектура, API, поиск, хранилище,
-  граф/LLM, команды, платформа, профиль/таймлайн, MemFS, PostgreSQL,
-  эксплуатация, обновление, как писать в память, наполнение и интеграция клиента.
-- Лицензия **AGPL-3.0-or-later with the additional terms under §7** — полный
-  текст и условия §7(b), §7(c) в [`LICENSE`](LICENSE).
+- **Topic-scoped memory.** Duplicate and near-duplicate detection now works
+  only inside the same store, topic and kind. The same wording in another topic
+  is a separate fact.
+- **Correct historical TTL.** `GET /recall?as_of=T` evaluates `expires_at` at
+  the snapshot date `T`, not against today. A decision that was valid on `T`
+  remains visible in that snapshot after it has expired in ordinary queries.
+- **Versioned merges.** When a longer near-duplicate wording is stored, a new
+  record is created and the previous record is invalidated with
+  `superseded_by`; the old text remains available in history.
 
-## Проверка
+## Changes
 
-- Python SQLite: **559 passed, 2 skipped** (Python 3.12.14, Windows). Пропущены
-  PostgreSQL-модуль (без `CONTEXTD_BACKEND=postgres` и `CONTEXTD_TEST_PG_DSN`) и
-  symlink-тест, недоступный в Windows-окружении.
-- PostgreSQL 16.2 + pgvector 0.6.2 + unaccent 1.1: **33 passed** в локальном
-  CI-эквивалентном прогоне на свежей одноразовой тестовой БД (Python 3.12.14,
-  чистое окружение из `requirements.txt`; пять модулей job'а `postgres`).
-- CI нового публичного репозитория ещё не запускался: workflow с job'ами
-  `test` и `postgres` входит в релиз, его первый прогон — после push.
-- JavaScript SDK: **47/47** тестов (Node.js 24).
-- DSH-плагин автозаписи: **7/7** unit-тестов; индексатор проверен на временной
-  DSH-сессии и локальном mock `/ingest` (две записи, повторный запуск — 0
-  новых), а также на пути запуска с пробелами.
-- Компиляция Python-модулей: без ошибок.
-- Относительные ссылки в Markdown проверены; битых нет.
+### Breaking changes
 
-## Нейтральный пример
+- `merged` now returns the id of the **new** record when the incoming wording
+  is longer. Clients that reuse the returned id for later operations should
+  take the id from the response. When the incoming wording is a shorter or
+  equal subset, it confirms the existing record and returns its id unchanged.
+- Remembering the same or a near-duplicate text under a different topic no
+  longer returns the record from another topic; it inserts a new fact.
 
-В репозитории есть воспроизводимый пример на полностью синтетическом наборе
-вымышленного проекта Meridian:
-[`examples/neutral-benchmark.md`](examples/neutral-benchmark.md).
+### Fixed
 
-На вопрос «какой TTL кеша заявок сейчас» точечный `/recall` вернул одну
-актуальную запись (15 минут) — **33 токена** вместо **10 записей и 456
-токенов** у `/context`: на 90,0 % меньше записей и на 92,8 % меньше
-оценённого контекста. Устаревшее значение 5 минут в выдачу не попало.
-Это иллюстрация экономии контекста на синтетическом наборе, а не общий
-бенчмарк качества; подробности и команда запуска — в самом примере.
+- TTL no longer removes a record from an `as_of` snapshot on a date when the
+  record was still valid. `include_expired=true` bypasses only the TTL check.
+- Background dedupe no longer merges records with different wording.
 
-## Начать работу
+## Verification
 
-Быстрый старт, выбор режима и командный сценарий — в [`README.md`](README.md) и
-[`README.ru.md`](README.ru.md). Перед использованием на публичном адресе
-обязательно задайте `CONTEXTD_TOKEN`: пустой токен отключает проверку и
-подходит только для локального тестового экземпляра. LLM выключена, пока не
-заданы `CONTEXTD_LLM_URL` и `CONTEXTD_LLM_MODEL`.
+- Python SQLite: **571 tests collected, 569 passed, 2 skipped** on Windows
+  with Python 3.12.14. The skips are the PostgreSQL module (not enabled in the
+  SQLite run) and a symlink test unavailable on Windows.
+- PostgreSQL 16 + pgvector: **33 passed** on a separate temporary test
+  database.
+- JavaScript SDK: **47/47** tests passed (Node.js 24).
+- DSH auto-ingest plugin: **7/7** tests passed.
+- Python compilation: no errors.
+- Markdown link check: passed; details are in `TEST_RESULTS.txt`.
 
-## Лицензия
+## Upgrade
 
-Anamnesis распространяется по лицензии **AGPL-3.0-or-later с дополнительными
-условиями §7** (в английской формулировке — AGPL-3.0-or-later with the
-additional terms under §7). Верхняя атрибуция, стандартный текст AGPL v3 и
-дополнительные условия §7(b), §7(c) находятся в [`LICENSE`](LICENSE).
+- Replace the server files and restart the Anamnesis process. No database
+  migration is required; the existing data and configuration remain valid.
+- Update clients that cache the id returned by `merged` to use the new id from
+  the response when a longer wording is stored.
+- Review `docs/api.md` and `docs/storage.md` for the topic and snapshot
+  semantics.
+
+## License
+
+Anamnesis is distributed under **AGPL-3.0-or-later with the additional terms
+under §7**. The attribution, the standard AGPL v3 text, and the additional
+terms in §7(b), §7(c) are in [`LICENSE`](LICENSE).

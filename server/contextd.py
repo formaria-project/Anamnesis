@@ -3091,7 +3091,12 @@ def _expire_overdue(con: sqlite3.Connection, now_iso: str, limit: int = 2000) ->
 
 def _merge_duplicate_pair(con: sqlite3.Connection, keep_id: int, drop_id: int,
                           now_iso: str) -> None:
-    """Слить пару дублей: оставить одну живую запись, вторую погасить."""
+    """Слить точную пару дублей: одинаковая формулировка, вторая гаснет.
+
+    Разные формулировки не склеиваем: это либо версия (её делает _remember_one
+    через superseded), либо два самостоятельных утверждения. Фоновый проход
+    не имеет права перезаписывать текст живой записи.
+    """
     rows = {int(r["id"]): dict(r) for r in con.execute(
         "SELECT id, text, tags, hits, pinned, duplicate_count, source FROM facts "
         "WHERE id IN (?,?)", (int(keep_id), int(drop_id)))}
@@ -3100,8 +3105,9 @@ def _merge_duplicate_pair(con: sqlite3.Connection, keep_id: int, drop_id: int,
     if any((r.get("source") or "") == "memfs" for r in rows.values()):
         return
     keep, drop = rows[int(keep_id)], rows[int(drop_id)]
-    text = keep["text"] if len(keep["text"] or "") >= len(drop["text"] or "") \
-        else drop["text"]
+    if (keep.get("text") or "") != (drop.get("text") or ""):
+        return
+    text = keep["text"]
     tags = " ".join(dict.fromkeys(((keep["tags"] or "") + " " +
                                    (drop["tags"] or "")).split()))
     con.execute(
@@ -3336,6 +3342,13 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
     fid = None
     action = "inserted"
     stored_text = text
+    merge_old = None
+    ins_pinned = bool(item.pinned)
+    ins_source = item.source
+    ins_source_path = item.source_path or ""
+    ins_source_line = int(item.source_line or 0)
+    ins_episode_id = item.episode_id or ""
+    ins_source_hash = item.source_hash or ""
     try:
         # 0. точный повтор по содержимому (sha256): один и тот же файл, команда,
         # кусок рассуждения может прийти из разных сессий.
@@ -3349,8 +3362,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             hit = con.execute(
                 "SELECT h.fact_id, x.source_path FROM fact_hash h "
                 "JOIN facts x ON x.id=h.fact_id WHERE h.sha=? AND x.source<>'memfs' "
-                "AND (x.source_path='' OR x.source_path=?)",
-                (sha, src),
+                "AND x.topic=? AND (x.source_path='' OR x.source_path=?)",
+                (sha, topic, src),
             ).fetchone()
             if hit:
                 _fill_provenance(con, hit["fact_id"], item)
@@ -3380,8 +3393,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             # запись без пути (дозаполним); иначе это другой источник, новый факт.
             cands = con.execute(
                 "SELECT k.fact_id, x.source_path FROM fact_keys k "
-                "JOIN facts x ON x.id=k.fact_id WHERE k.nkey=? AND x.source<>'memfs' "
-                "ORDER BY x.id", (nk,)
+                "JOIN facts x ON x.id=k.fact_id WHERE k.nkey=? AND x.topic=? "
+                "AND x.source<>'memfs' ORDER BY x.id", (nk, topic)
             ).fetchall()
             hit = None
             if cands:
@@ -3454,7 +3467,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             #    словами» (один текст — надмножество другого) сливаем. Другое
             #    утверждение в той же теме (изменилось число, адрес, вывод) —
             #    не дубль, а новая версия: старую гасим, новую пишем отдельно.
-            old = _near_dup(con, text, kind) if kind in NEAR_DUP_KINDS else None
+            old = _near_dup(con, text, kind, topic) if kind in NEAR_DUP_KINDS else None
             supersede: int | None = None
             if old is not None:
                 old_id, old_text, old_tags = old["id"], old["text"], old["tags"]
@@ -3471,27 +3484,38 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                 n_new = sorted(re.findall(r"\d+", text))
                 if small and small <= big and n_old == n_new:
                     merged_tags = " ".join(dict.fromkeys((old_tags + " " + tags).split()))
-                    keep = text if len(text) > len(old_text) else old_text
-                    con.execute(
-                        "UPDATE facts SET text=?, tags=?, updated_at=?, verified_at=?, "
-                        "pinned=CASE WHEN ? > pinned THEN ? ELSE pinned END, "
-                        "priority=CASE WHEN ? > priority THEN ? ELSE priority END, "
-                        "duplicate_count=duplicate_count+1 WHERE id=?",
-                        (keep, merged_tags, ts, ts, 1 if item.pinned else 0,
-                         1 if item.pinned else 0, prio, prio, old_id),
-                    )
-                    con.execute(
-                        "UPDATE facts SET invalid_at=NULL, superseded_by=NULL, "
-                        "valid_from=?, revision_count=revision_count+1 "
-                        "WHERE id=? AND invalid_at IS NOT NULL", (ts, old_id))
-                    con.execute(
-                        "INSERT INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?) "
-                        "ON CONFLICT(fact_id) DO UPDATE SET nkey=excluded.nkey, kind=excluded.kind",
-                        (old_id, _nkey(keep), kind),
-                    )
-                    con.commit()
-                    fid, action, stored_text = old_id, "merged", keep
-                    _index_entities(con, old_id, keep)
+                    if len(text) <= len(old_text):
+                        # Новый текст — подмножество старого: это подтверждение,
+                        # не новая версия. Старый текст не переписываем.
+                        con.execute(
+                            "UPDATE facts SET tags=?, updated_at=?, verified_at=?, "
+                            "duplicate_count=duplicate_count+1, "
+                            "pinned=CASE WHEN ? > pinned THEN ? ELSE pinned END, "
+                            "priority=CASE WHEN ? > priority THEN ? ELSE priority END "
+                            "WHERE id=?",
+                            (merged_tags, ts, ts, 1 if item.pinned else 0,
+                             1 if item.pinned else 0, prio, prio, old_id),
+                        )
+                        con.execute(
+                            "UPDATE facts SET invalid_at=NULL, superseded_by=NULL, "
+                            "valid_from=?, revision_count=revision_count+1 "
+                            "WHERE id=? AND invalid_at IS NOT NULL", (ts, old_id))
+                        con.commit()
+                        return {"id": old_id, "action": "merged", "priority": prio}
+                    # Новый текст длиннее: versioned merge. Старую строку не
+                    # перезаписываем — ниже вставится новая версия, а old уйдёт
+                    # в историю как superseded_by=new_id.
+                    merge_old = dict(old)
+                    tags = merged_tags
+                    ins_pinned = bool(item.pinned or old["pinned"])
+                    prio = max(prio, int(old["priority"] or prio))
+                    if not item.source or item.source == "manual":
+                        ins_source = old["source"] or ins_source
+                    ins_source_path = ins_source_path or (old["source_path"] or "")
+                    ins_source_line = ins_source_line or int(old["source_line"] or 0)
+                    ins_episode_id = ins_episode_id or (old["episode_id"] or "")
+                    ins_source_hash = ins_source_hash or (old["source_hash"] or "")
+                    supersede = old_id
                 elif (old["topic"] or "") == topic and kind in SUPERSEDE_KINDS:
                     supersede = old_id
 
@@ -3538,10 +3562,10 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "source_hash=CASE WHEN excluded.source_hash<>'' "
                     "THEN excluded.source_hash ELSE facts.source_hash END "
                     "RETURNING id, (created_at = ?) AS created",
-                    (topic, kind, text, tags, item.source, 1 if item.pinned else 0,
+                    (topic, kind, text, tags, ins_source, 1 if ins_pinned else 0,
                      prio, ts, ts, ts, expires_at or None, review_after or None, ts,
-                     item.source_path or "", int(item.source_line or 0),
-                     item.episode_id or "", item.source_hash or "", ts),
+                     ins_source_path, ins_source_line,
+                     ins_episode_id, ins_source_hash, ts),
                 )
                 row = cur.fetchone()
                 fid = row["id"]
@@ -3587,6 +3611,12 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                         action = "semantic-supersede"
                     else:
                         action = "superseded"
+                    if merge_old is not None:
+                        action = "merged"
+                        con.execute(
+                            "UPDATE facts SET duplicate_count=? WHERE id=?",
+                            (int(merge_old.get("duplicate_count") or 0) + 1, fid),
+                        )
                     con.commit()
         if sha and fid:
             con.execute(
@@ -3610,20 +3640,23 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                 fid,
                 vec,
                 {"text": stored_text, "topic": topic, "kind": kind, "tags": tags,
-                 "pinned": bool(item.pinned)},
+                 "pinned": ins_pinned},
             )
     return {"id": fid, "action": action, "priority": prio}
 
 
-def _near_dup(con: sqlite3.Connection, text: str, kind: str,
+def _near_dup(con: sqlite3.Connection, text: str, kind: str, topic: str,
               threshold: float = 0.9) -> sqlite3.Row | None:
-    """Самый похожий факт того же kind выше порога. Кандидаты — через FTS.
+    """Самый похожий факт того же kind и topic выше порога. Кандидаты — через FTS.
 
     Числа из сравнения исключены: «порог 0.72» и «порог 0.85» — это одна и та
     же фраза с новым значением, и по основам слов она совпадает на 1.0. Если
     оставить числа в жаккаре, две — единственные — различающиеся основы дают
     0.75 и порог никогда не берётся: вытеснение старой версии не срабатывает
     там, где задумано. Сверка самих чисел идёт отдельно, в _remember_one.
+
+    Границы: только один store (соединение) и одна тема. Одинаковый текст в
+    другой теме — отдельный факт, а не дубль.
     """
     def _nostr(st: set[str]) -> set[str]:
         return {s for s in st if not any(ch.isdigit() for ch in s)}
@@ -3635,22 +3668,30 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str,
         if BACKEND == "postgres":
             tq = pg_tsquery(sorted(stems)[:12], prefix=True, con=con)
             rows = con.execute(
-                "SELECT f.id, f.text, f.tags, f.topic FROM fact_search fs "
+                "SELECT f.id, f.text, f.tags, f.topic, f.priority, f.pinned, "
+                "f.source, f.source_path, f.source_line, f.episode_id, "
+                "f.source_hash, f.duplicate_count "
+                "FROM fact_search fs "
                 "JOIN facts f ON f.id = fs.fact_id "
                 "WHERE fs.document @@ to_tsquery('simple', ?) AND f.kind = ? "
+                "AND f.topic = ? "
                 "AND f.text <> ? AND f.invalid_at IS NULL AND f.source<>'memfs' "
                 "ORDER BY ts_rank_cd(fs.document, to_tsquery('simple', ?)) DESC LIMIT 8",
-                (tq, kind, text, tq),
+                (tq, kind, topic, text, tq),
             ).fetchall()
         else:
             query = " OR ".join(f'"{s}"*' for s in sorted(stems)[:12])
             rows = con.execute(
-                "SELECT f.id, f.text, f.tags, f.topic FROM facts_fts "
+                "SELECT f.id, f.text, f.tags, f.topic, f.priority, f.pinned, "
+                "f.source, f.source_path, f.source_line, f.episode_id, "
+                "f.source_hash, f.duplicate_count "
+                "FROM facts_fts "
                 "JOIN facts f ON f.id = facts_fts.rowid "
-                "WHERE facts_fts MATCH ? AND f.kind = ? AND f.text <> ? AND f.invalid_at IS NULL "
+                "WHERE facts_fts MATCH ? AND f.kind = ? AND f.topic = ? "
+                "AND f.text <> ? AND f.invalid_at IS NULL "
                 "AND f.source<>'memfs' "
                 "ORDER BY rank LIMIT 8",
-                (query, kind, text),
+                (query, kind, topic, text),
             ).fetchall()
     except DB_ERRORS:
         return None
@@ -5693,6 +5734,11 @@ async def _recall_run(
     # Пустая строка трактуется как «бессрочно»: COALESCE в INSERT её не пишет,
     # но унаследованные данные могли прийти откуда угодно.
     now = _now()
+    # as_of — дата наблюдения для всей видимости: и окон valid_from/invalid_at,
+    # и срока expires_at. Без as_of это обычное «сейчас». Раньше TTL всегда
+    # сравнивался с now, поэтому истёкшее сегодня решение исчезало из среза
+    # на прошлую дату, хотя тогда оно ещё действовало.
+    effective_now = as_of or now
     if include_expired:
         exp_f = exp_b = ""
         epar_f: tuple = ()
@@ -5700,7 +5746,7 @@ async def _recall_run(
     else:
         exp_f = " AND (f.expires_at IS NULL OR f.expires_at='' OR f.expires_at > ?)"
         exp_b = " AND (expires_at IS NULL OR expires_at='' OR expires_at > ?)"
-        epar_f = epar_b = (now,)
+        epar_f = epar_b = (effective_now,)
     fts_hits = vec_hits = rare_hits = 0
     ent_map: dict[int, float] = {}
     con = _conn()
@@ -5890,7 +5936,7 @@ async def _recall_run(
                         fr = con.execute("SELECT * FROM facts WHERE id=?", (fid,)).fetchone()
                         if fr and (show_traces or fr["kind"] not in TRACE_KINDS) \
                                 and _valid_now(fr, as_of, include_superseded,
-                                               include_expired, now):
+                                               include_expired, effective_now):
                             merged[fid] = [dict(fr), vec_w / (RRF_K + rank)]
                     finally:
                         con.close()
@@ -5933,7 +5979,7 @@ async def _recall_run(
                     fr = con.execute("SELECT * FROM facts WHERE id=?", (fid,)).fetchone()
                     if fr and (show_traces or fr["kind"] not in TRACE_KINDS) \
                             and _valid_now(fr, as_of, include_superseded,
-                                           include_expired, now):
+                                           include_expired, effective_now):
                         merged[fid] = [dict(fr), graph_w / (RRF_K + rank)]
                         graph_meta[fid] = _hop
                 graph_hits += 1
@@ -5964,7 +6010,7 @@ async def _recall_run(
 
     def _classify(fact) -> str:
         exp = fact.get("expires_at") or ""
-        if include_expired and exp and exp <= now:
+        if include_expired and exp and exp <= effective_now:
             return "L3"
         ra = fact.get("review_after") or ""
         vf = fact.get("valid_from") or ""
