@@ -19,7 +19,13 @@
   SDK helper `factHistory(factId, contextLines = 2)` with the `fact_history`
   snake_case alias.
 
-This release includes all changes from 0.1.0, 0.0.3 and 0.0.2.
+### Fixed
+- DSH auto-ingest indexer strips NUL bytes from message text before chunking,
+  so PostgreSQL does not reject a batch with "text fields cannot contain NUL
+  (0x00) bytes".
+
+This release also includes the changes listed under 0.1.0, 0.0.3 and 0.0.2
+below.
 
 ## 0.1.0 — 2026-12-29
 

@@ -220,7 +220,10 @@ def session_items(events: list[dict], start: int) -> tuple[list[dict], int]:
             role = "A"
         else:
             continue
-        text = redact(text_of(msg)).strip()
+        # PostgreSQL text fields cannot contain NUL bytes. Tool output captured
+        # in chat messages may include them (for example a decoded UTF-16
+        # stream), so strip them before chunking and ingest.
+        text = redact(text_of(msg).replace("\x00", "")).strip()
         if (not text or text.startswith(MAGIC_COMPACTION)
                 or is_tool_transcript(text) or len(text) < MIN_MSG):
             continue
