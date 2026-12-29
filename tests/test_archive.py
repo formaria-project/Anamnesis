@@ -12,6 +12,7 @@
 """
 import asyncio
 import json
+import re
 import sqlite3
 
 import pytest
@@ -1006,12 +1007,18 @@ def test_migration_adds_archived_at_and_partial_unique_index(tmp_path, mod):
     db = tmp_path / "pre-archive.db"
     con = sqlite3.connect(db)
     con.row_factory = sqlite3.Row
-    con.executescript(mod.SCHEMA)
-    # Изображаем базу до WP-4: без archived_at и с полным (не частичным) ux_facts.
-    con.execute("DROP INDEX ux_facts")
-    con.execute("DROP INDEX IF EXISTS ix_facts_archived")
-    con.execute("ALTER TABLE facts DROP COLUMN archived_at")
-    con.execute("CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path)")
+    # Собираем схему до WP-4 напрямую: без archived_at и с полным
+    # (не частичным) ux_facts. DROP COLUMN здесь не используем: в SQLite
+    # 3.45 он падает на колонке, которой предшествуют комментарии, а для
+    # фикстуры миграции нужна именно старая форма таблицы.
+    pre_schema = re.sub(
+        r",\s*(?:--[^\n]*\n\s*)*archived_at TEXT NOT NULL DEFAULT ''",
+        "",
+        mod.SCHEMA,
+        count=1,
+    ).replace(" WHERE archived_at = ''", "")
+    assert "archived_at" not in pre_schema
+    con.executescript(pre_schema)
     con.execute(
         "INSERT INTO facts(topic,kind,text,created_at,updated_at) "
         "VALUES('t','fact','старая запись','2026-01-01','2026-01-01')")
