@@ -13,7 +13,7 @@ review_after не удаляется и не прячется — в выдач�
 import asyncio
 import datetime
 
-import contextd
+import anamnesis
 
 
 def _iso(days: int) -> str:
@@ -22,12 +22,12 @@ def _iso(days: int) -> str:
 
 
 def _remember(text, kind="fact", topic="test/review", **kw):
-    item = contextd.RememberIn(text=text, kind=kind, topic=topic, **kw)
-    return asyncio.run(contextd._remember_one(item, strict=False, embed=False))
+    item = anamnesis.RememberIn(text=text, kind=kind, topic=topic, **kw)
+    return asyncio.run(anamnesis._remember_one(item, strict=False, embed=False))
 
 
 def _row(fid):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         return dict(con.execute(
             "SELECT id, review_after, verified_at, invalid_at FROM facts WHERE id=?",
@@ -67,7 +67,7 @@ def test_traces_get_no_review(client):
 
 
 def test_migration_backfills_old_facts_staggered(client):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("INSERT INTO facts(topic,kind,text,created_at,updated_at,valid_from)"
                     " VALUES('test/review','fact','Старый факт без срока ревью, до миграции',"
@@ -75,10 +75,10 @@ def test_migration_backfills_old_facts_staggered(client):
                     "'2026-01-01T00:00:00+00:00')")
         fid = con.execute("SELECT max(id) FROM facts").fetchone()[0]
         con.commit()
-        contextd._migrate(con)
+        anamnesis._migrate(con)
         first = dict(con.execute(
             "SELECT review_after, verified_at FROM facts WHERE id=?", (fid,)).fetchone())
-        contextd._migrate(con)  # идемпотентно: второй прогон не меняет
+        anamnesis._migrate(con)  # идемпотентно: второй прогон не меняет
         second = dict(con.execute(
             "SELECT review_after, verified_at FROM facts WHERE id=?", (fid,)).fetchone())
     finally:
@@ -168,14 +168,14 @@ def test_sha_duplicate_resets_review_timer(client):
 
     text = "Чанк неизменённого файла приходит снова и подтверждает свою актуальность"
     sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    item = contextd.RememberIn(text=text, kind="skill", topic="test/review",
+    item = anamnesis.RememberIn(text=text, kind="skill", topic="test/review",
                                source_path="C:/skills/review/SKILL.md",
                                review_after="2020-01-01T00:00:00+00:00")
-    first = asyncio.run(contextd._remember_one(item, strict=False, embed=False,
+    first = asyncio.run(anamnesis._remember_one(item, strict=False, embed=False,
                                                sha=sha))
-    again_item = contextd.RememberIn(text=text, kind="skill", topic="test/review",
+    again_item = anamnesis.RememberIn(text=text, kind="skill", topic="test/review",
                                      source_path="C:/skills/review/SKILL.md")
-    again = asyncio.run(contextd._remember_one(again_item, strict=False, embed=False,
+    again = asyncio.run(anamnesis._remember_one(again_item, strict=False, embed=False,
                                                sha=sha))
     assert again["action"] == "sha-duplicate", again
     days = (datetime.datetime.fromisoformat(_row(first["id"])["review_after"])

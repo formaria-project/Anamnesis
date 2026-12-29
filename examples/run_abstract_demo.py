@@ -5,7 +5,7 @@
 вопросы будут использованы. Для запуска против тестового экземпляра:
 
     export ANAMNESIS_URL=http://127.0.0.1:8090
-    export ANAMNESIS_TOKEN=...          # или унаследованный CONTEXTD_TOKEN
+    export ANAMNESIS_TOKEN=...          # или унаследованный ANAMNESIS_TOKEN
     python examples/run_abstract_demo.py --apply
 
 Скрипт пишет только синтетические данные из abstract-dataset.json. Не
@@ -113,8 +113,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dataset", type=Path, default=DATASET, help="путь к абстрактному JSON-набору")
     parser.add_argument("--apply", action="store_true", help="реально писать в тестовый Anamnesis и искать")
-    parser.add_argument("--url", default=os.environ.get("ANAMNESIS_URL", os.environ.get("CONTEXTD_URL", "http://127.0.0.1:8090")))
-    parser.add_argument("--token", default=os.environ.get("ANAMNESIS_TOKEN", os.environ.get("CONTEXTD_TOKEN", "")))
+    parser.add_argument("--url", default=os.environ.get("ANAMNESIS_URL", os.environ.get("ANAMNESIS_URL", "http://127.0.0.1:8090")))
+    parser.add_argument("--token", default=os.environ.get("ANAMNESIS_TOKEN", os.environ.get("ANAMNESIS_TOKEN", "")))
     parser.add_argument("--compact", action="store_true", help="печатать items вместо поля context")
     args = parser.parse_args()
     try:

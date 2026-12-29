@@ -2,8 +2,8 @@
 
 Anamnesis работает в двух режимах, и они используют один и тот же код:
 
-- **Одиночный (автономный) режим** — `CONTEXTD_BACKEND=sqlite`, один владелец,
-  один legacy-токен `CONTEXTD_TOKEN`, данные в `CONTEXTD_DB`. PostgreSQL не
+- **Одиночный (автономный) режим** — `ANAMNESIS_BACKEND=sqlite`, один владелец,
+  один legacy-токен `ANAMNESIS_TOKEN`, данные в `ANAMNESIS_DB`. PostgreSQL не
   нужен; это прежнее поведение, оно не изменилось. Команды и профили можно не
   создавать.
 - **Командный режим** — один сервис Anamnesis, root-владелец, отдельные
@@ -69,7 +69,7 @@ X-Context-Team: acme
   Например, `editor`-токен с членством `reader` в команде сможет только
   читать; `admin`-токен с членством `reader` — тоже только читать.
 
-Root (`is_root=true`, legacy `CONTEXTD_TOKEN`) может открыть любую активную
+Root (`is_root=true`, legacy `ANAMNESIS_TOKEN`) может открыть любую активную
 команду через `X-Context-Team` без membership — это административный доступ.
 Обычный платформенный admin-токен (в том числе default) root'ом не является и
 без профиля/членства в команду не попадёт (`403`). Создание команд и профилей,
@@ -84,7 +84,7 @@ store. Если нужна отдельная аудитория (наприме
 ## Быстрый старт командного режима
 
 Все административные вызовы ниже — с root-токеном
-(`X-Context-Token: $ROOT_TOKEN`, legacy `CONTEXTD_TOKEN`). Замените
+(`X-Context-Token: $ROOT_TOKEN`, legacy `ANAMNESIS_TOKEN`). Замените
 `$ANAMNESIS_URL` на адрес сервиса.
 
 ```bash
@@ -225,9 +225,9 @@ SDK передаёт `X-Context-Team` во всех запросах, если `
 (в JS — `camelCase` и snake_case-алиасы). Полная таблица — в
 [`sdk/README.md`](../sdk/README.md).
 
-MCP-сервер и hook-клиент читают `CONTEXTD_TEAM`: если переменная задана, все
+MCP-сервер и hook-клиент читают `ANAMNESIS_TEAM`: если переменная задана, все
 запросы памяти идут в общий store команды; пусто — в личный store профиля.
-`scripts/ctx.py` и `scripts/ctx_memfs.py` также учитывают `CONTEXTD_TEAM` из
+`scripts/ctx.py` и `scripts/ctx_memfs.py` также учитывают `ANAMNESIS_TEAM` из
 окружения или `~/.anamnesis.env`.
 
 ## Совместимость, миграции и бэкап
@@ -247,8 +247,8 @@ MCP-сервер и hook-клиент читают `CONTEXTD_TEAM`: если п�
   команде» нет: личные и общие данные не смешиваются.
 - Профиль/команда отключаются через `PATCH ... {"status":"disabled"}`; данные
   сохраняются. Включение возвращает доступ. Удаления через API нет.
-- **Бэкап SQLite** включает не только `CONTEXTD_DB`, но и все файлы
-  `CONTEXTD_TENANT_DIR/*.db`, в том числе `u_*.db` и `t_*.db`.
+- **Бэкап SQLite** включает не только `ANAMNESIS_DB`, но и все файлы
+  `ANAMNESIS_TENANT_DIR/*.db`, в том числе `u_*.db` и `t_*.db`.
   **PostgreSQL**: `pg_dump` всей базы включает схемы store-тенантов
   `tenant_u_*`/`tenant_t_*` и control-plane таблицы в `public`. После restore сверьте `platform_team`,
   `platform_profile`, `platform_member`, `platform_tenant`, `platform_token`.

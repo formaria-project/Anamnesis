@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Copy an existing contextd SQLite database into PostgreSQL + pgvector.
+"""Copy an existing anamnesis SQLite database into PostgreSQL + pgvector.
 
 The target database must be empty unless --reset is passed.  The script keeps
 numeric ids, copies every table (including history, links, queue and vectors),
 then rebuilds the search index, creates indexes/triggers and checks row counts.
 
 Usage (from the repository root):
-  CONTEXTD_PG_DSN=postgresql://contextd:pass@127.0.0.1:5432/contextd \
+  ANAMNESIS_PG_DSN=postgresql://anamnesis:pass@127.0.0.1:5432/anamnesis \
       .venv/bin/python scripts/migrate_sqlite_to_pg.py \
-      --sqlite /srv/contextd/context.db
+      --sqlite /srv/anamnesis/context.db
 
 For a live SQLite database make a consistent snapshot first (sqlite3 .backup
 or the built-in backup API), then point --sqlite at the snapshot.
@@ -141,14 +141,14 @@ def verify(pg: PgConnection, sq: sqlite3.Connection) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--sqlite", default=os.environ.get("CONTEXTD_DB", "/srv/contextd/context.db"))
-    ap.add_argument("--dsn", default=os.environ.get("CONTEXTD_PG_DSN", ""))
-    ap.add_argument("--dim", type=int, default=int(os.environ.get("CONTEXTD_EMBED_DIM", "1024")))
-    ap.add_argument("--reset", action="store_true", help="drop target contextd tables before import")
+    ap.add_argument("--sqlite", default=os.environ.get("ANAMNESIS_DB", "/srv/anamnesis/context.db"))
+    ap.add_argument("--dsn", default=os.environ.get("ANAMNESIS_PG_DSN", ""))
+    ap.add_argument("--dim", type=int, default=int(os.environ.get("ANAMNESIS_EMBED_DIM", "1024")))
+    ap.add_argument("--reset", action="store_true", help="drop target anamnesis tables before import")
     ap.add_argument("--skip-vectors", action="store_true")
     args = ap.parse_args()
     if not args.dsn:
-        ap.error("--dsn or CONTEXTD_PG_DSN is required")
+        ap.error("--dsn or ANAMNESIS_PG_DSN is required")
     if not Path(args.sqlite).exists():
         ap.error(f"SQLite database not found: {args.sqlite}")
 

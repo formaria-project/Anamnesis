@@ -31,14 +31,14 @@ jobs:
       - name: Compile check
         run: >-
           python -m py_compile
-          server/contextd.py
-          server/contextd_mcp.py
+          server/anamnesis.py
+          server/anamnesis_mcp.py
           server/pg_store.py
           server/memfs.py
           server/llm_consolidator.py
           server/code_understanding.py
           server/session_ingest.py
-          clients/contextd_hook.py
+          clients/anamnesis_hook.py
           scripts/migrate_sqlite_to_pg.py
           scripts/ctx.py
           scripts/ctx_memfs.py
@@ -64,20 +64,20 @@ jobs:
         # в стандартные contrib-модули официального образа PostgreSQL.
         image: pgvector/pgvector:pg16
         env:
-          POSTGRES_USER: contextd
-          POSTGRES_PASSWORD: contextd_ci
-          POSTGRES_DB: contextd_test
+          POSTGRES_USER: anamnesis
+          POSTGRES_PASSWORD: anamnesis_ci
+          POSTGRES_DB: anamnesis_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U contextd -d contextd_test"
+          --health-cmd "pg_isready -U anamnesis -d anamnesis_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
     env:
-      CONTEXTD_BACKEND: postgres
-      CONTEXTD_PG_DSN: postgresql://contextd:contextd_ci@127.0.0.1:5432/contextd_test
-      CONTEXTD_TEST_PG_DSN: postgresql://contextd:contextd_ci@127.0.0.1:5432/contextd_test
+      ANAMNESIS_BACKEND: postgres
+      ANAMNESIS_PG_DSN: postgresql://anamnesis:anamnesis_ci@127.0.0.1:5432/anamnesis_test
+      ANAMNESIS_TEST_PG_DSN: postgresql://anamnesis:anamnesis_ci@127.0.0.1:5432/anamnesis_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

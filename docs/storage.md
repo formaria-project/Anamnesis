@@ -1,6 +1,6 @@
 # Хранилище
 
-Один файл: `/srv/contextd/context.db` в режиме WAL. Бэкап — копия файла (вместе с
+Один файл: `/srv/anamnesis/context.db` в режиме WAL. Бэкап — копия файла (вместе с
 `-wal`, либо через `sqlite3 .backup`). Основной объём обычно создают `facts` и
 `fact_vec`; если не ограничивать срок жизни следовых классов (`reasoning`,
 `code`, `tool`), они могут доминировать в хранилище.
@@ -115,7 +115,7 @@ CREATE VIRTUAL TABLE fact_vec USING vec0(
 |---|---|---|
 | `code` | `PRN1`, `PSU-450`, `bge_m3`, `GPU-100` | 1.0 |
 | `ip` | `192.0.2.10` (ровно 4 октета 0–255) | 1.0 |
-| `path` | `C:\Users\alice\work`, `/srv/contextd/context.db` | 1.0 |
+| `path` | `C:\Users\alice\work`, `/srv/anamnesis/context.db` | 1.0 |
 | `hex` | `0x1f3a`, `67383ea31c21a16d` | 1.0 |
 | `quoted` | «это дорого обходится» (2+ слова в кавычках) | 1.0 |
 | `port` | только по слову «порт/port» или из `ip:port` | 0.5 |
@@ -136,7 +136,7 @@ CREATE VIRTUAL TABLE fact_vec USING vec0(
 Бэкфилл — `POST /entity_backfill`, батчами, идемпотентно.
 
 Сущность, встречающаяся чаще 1 % базы (`ENT_MAX_DF`, по умолчанию 92), в канал
-не идёт: «sqlite» или «contextd» есть везде и ничего не различает. Порог — жёсткое
+не идёт: «sqlite» или «anamnesis» есть везде и ничего не различает. Порог — жёсткое
 число в SQL, а не вычисляемый вживую max-df: один запрос дешевле подзапроса.
 
 ## Граф, конфликты и LLM-аудит
@@ -383,11 +383,11 @@ select count(*) from facts where archived_at is null;
 
 ```bash
 # горячий бэкап без остановки сервиса
-sqlite3 /srv/contextd/context.db ".backup /srv/contextd/backups/ctx-$(date +%F).db"
+sqlite3 /srv/anamnesis/context.db ".backup /srv/anamnesis/backups/ctx-$(date +%F).db"
 # восстановление
-systemctl stop contextd
-cp /srv/contextd/backups/ctx-YYYY-MM-DD.db /srv/contextd/context.db
-systemctl start contextd
+systemctl stop anamnesis
+cp /srv/anamnesis/backups/ctx-YYYY-MM-DD.db /srv/anamnesis/context.db
+systemctl start anamnesis
 ```
 
 Копирование файла на живой базе без `.backup` тоже обычно работает (WAL), но
@@ -434,7 +434,7 @@ Control-plane (только default):
   роли, пусто = скоупы роли. `revoked_at` — мягкий отзыв.
 
 В именованном тенанте все таблицы памяти/графа/LLM/кода — свои. SQLite:
-`TENANT_DIR/<slug>.db` (по умолчанию `tenants/` рядом с `CONTEXTD_DB`);
+`TENANT_DIR/<slug>.db` (по умолчанию `tenants/` рядом с `ANAMNESIS_DB`);
 PostgreSQL: схема `tenant_<slug>` с поисковым `search_path = tenant_<slug>,
 public`. Таблицы `platform_*` в тенантном хранилище — пустые копии для
 единого `SCHEMA`, авторизация их не читает. Тенант нельзя удалить, только
@@ -442,7 +442,7 @@ public`. Таблицы `platform_*` в тенантном хранилище �
 
 **Бэкап.** Для PostgreSQL `pg_dump` включает все схемы `tenant_*`; проверьте
 их наличие в дампе. Для SQLite копируйте/делайте `.backup` не только
-`CONTEXTD_DB`, но и все файлы `CONTEXTD_TENANT_DIR/*.db` (целостный набор —
+`ANAMNESIS_DB`, но и все файлы `ANAMNESIS_TENANT_DIR/*.db` (целостный набор —
 на остановленном сервисе или согласованно через `sqlite3 .backup` для
 каждого файла). Восстановление — вернуть файлы/схемы на место; реестр
 `platform_tenant` должен соответствовать каталогу. Тенанты создаются пустыми:

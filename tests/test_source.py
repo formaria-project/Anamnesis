@@ -3,7 +3,7 @@
 Файл — единица правки: его читают по порядку строк и убирают из памяти
 целиком, когда файла больше нет.
 """
-import contextd
+import anamnesis
 
 PATH = "C:/skills/fdm/SKILL.md"
 OTHER = "C:/skills/other/SKILL.md"

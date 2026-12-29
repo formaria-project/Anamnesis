@@ -4,13 +4,13 @@
 Здесь нет доступа к базе и нет права менять память. Модуль умеет только
 сформировать безопасный запрос и разобрать ответ модели в JSON-объект.
 Все проверки идентификаторов, confidence и допустимых операций делает
-contextd: модель — источник предложений, а не привилегированный редактор.
+anamnesis: модель — источник предложений, а не привилегированный редактор.
 
-Провайдер задаётся env в contextd:
-  CONTEXTD_LLM_URL     полный URL /v1/chat/completions (обязателен для включения)
-  CONTEXTD_LLM_MODEL   имя модели
-  CONTEXTD_LLM_API_KEY необязательный Bearer-ключ (в логи не попадает)
-  CONTEXTD_LLM_TIMEOUT таймаут запроса в секундах
+Провайдер задаётся env в anamnesis:
+  ANAMNESIS_LLM_URL     полный URL /v1/chat/completions (обязателен для включения)
+  ANAMNESIS_LLM_MODEL   имя модели
+  ANAMNESIS_LLM_API_KEY необязательный Bearer-ключ (в логи не попадает)
+  ANAMNESIS_LLM_TIMEOUT таймаут запроса в секундах
 """
 from __future__ import annotations
 
@@ -193,7 +193,7 @@ class ChatClient:
 
     async def chat_json(self, messages: list[dict], max_tokens: int = 1600) -> dict:
         if not self.url or not self.model:
-            raise LLMError("LLM не настроена: нужны CONTEXTD_LLM_URL и CONTEXTD_LLM_MODEL")
+            raise LLMError("LLM не настроена: нужны ANAMNESIS_LLM_URL и ANAMNESIS_LLM_MODEL")
         headers = {"Content-Type": "application/json", **self.headers}
         if self.api_key:
             headers["Authorization"] = "Bearer " + self.api_key

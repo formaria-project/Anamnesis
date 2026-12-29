@@ -9,13 +9,13 @@
 Тест держит поведение: по умолчанию только живое и содержательное; история и
 следы — явными флагами.
 """
-import contextd
+import anamnesis
 
 
 def _remember(text, kind="fact", topic="test/ctx", **kw):
     import asyncio
-    item = contextd.RememberIn(text=text, kind=kind, topic=topic, **kw)
-    return asyncio.run(contextd._remember_one(item, strict=True))
+    item = anamnesis.RememberIn(text=text, kind=kind, topic=topic, **kw)
+    return asyncio.run(anamnesis._remember_one(item, strict=True))
 
 
 OLD = "Порог дедупликации в поиске по основам слов решили держать на уровне 0.72"

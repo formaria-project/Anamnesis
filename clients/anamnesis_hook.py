@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Тонкий клиент автопамяти для shell-хука (pre_llm_call).
 
-Вся логика отбора (recall, пороги, основы слов, бюджет) живёт в contextd на
+Вся логика отбора (recall, пороги, основы слов, бюджет) живёт в anamnesis на
 сервере: POST /recall_hook. Здесь только stdin -> HTTP -> stdout, поэтому править
-и тюнить нечего: меняешь contextd.py на сервере, клиент остаётся как есть.
+и тюнить нечего: меняешь anamnesis.py на сервере, клиент остаётся как есть.
 
 Формат входа:  {"hook_event_name":"pre_llm_call","session_id":"...","extra":{"user_message":"..."}}
 Формат выхода: {"context":"..."} или пусто (тогда хук ничего не добавляет).
@@ -15,8 +15,8 @@ import os
 import sys
 import urllib.request
 
-BASE = os.environ.get("CONTEXTD_URL", "http://127.0.0.1:8090").rstrip("/")
-TEAM = os.environ.get("CONTEXTD_TEAM", "").strip()
+BASE = os.environ.get("ANAMNESIS_URL", "http://127.0.0.1:8090").rstrip("/")
+TEAM = os.environ.get("ANAMNESIS_TEAM", "").strip()
 ENV_FILE = os.path.join(os.path.expanduser("~"), ".anamnesis.env")
 TIMEOUT = 4.0
 MIN_LEN = 8
@@ -78,7 +78,7 @@ def main() -> None:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception:
-        return  # contextd недоступен — молчим, ход не ломаем
+        return  # anamnesis недоступен — молчим, ход не ломаем
     ctx = (data.get("context") or "").strip()
     if not ctx:
         return

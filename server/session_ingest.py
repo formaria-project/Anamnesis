@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""session_ingest - turn agent transcripts into atomic facts in contextd.
+"""session_ingest - turn agent transcripts into atomic facts in anamnesis.
 
 Drops JSON/Markdown/text transcripts into an inbox, asks the local model to
-extract only durable facts, and stores them via contextd. Falls back to a
+extract only durable facts, and stores them via anamnesis. Falls back to a
 conservative line filter when no model is reachable.
 
 Usage:
@@ -12,12 +12,12 @@ Usage:
   session_ingest.py --once --dry-run  show what would be stored
 
 Environment:
-  CONTEXTD_URL, CONTEXTD_TOKEN
+  ANAMNESIS_URL, ANAMNESIS_TOKEN
   INGEST_LLM_URL    default http://127.0.0.1:8080/v1/chat/completions
   INGEST_LLM_KEY    API key for llama-server
   INGEST_LLM_MODEL  default qwen3.5-4b
-  INGEST_INBOX      default /srv/contextd/inbox
-  INGEST_DONE       default /srv/contextd/processed
+  INGEST_INBOX      default /srv/anamnesis/inbox
+  INGEST_DONE       default /srv/anamnesis/processed
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-ENV_FILE = os.environ.get("INGEST_ENV", "/etc/contextd/ingest.env")
+ENV_FILE = os.environ.get("INGEST_ENV", "/etc/anamnesis/ingest.env")
 if os.path.exists(ENV_FILE):
     with open(ENV_FILE, encoding="utf-8") as _fh:
         for _line in _fh:
@@ -40,13 +40,13 @@ if os.path.exists(ENV_FILE):
                 _k, _v = _line.split("=", 1)
                 os.environ.setdefault(_k.strip(), _v.strip())
 
-CTX_URL = os.environ.get("CONTEXTD_URL", "http://127.0.0.1:8090").rstrip("/")
-CTX_TOKEN = os.environ.get("CONTEXTD_TOKEN", "").strip()
+CTX_URL = os.environ.get("ANAMNESIS_URL", "http://127.0.0.1:8090").rstrip("/")
+CTX_TOKEN = os.environ.get("ANAMNESIS_TOKEN", "").strip()
 LLM_URL = os.environ.get("INGEST_LLM_URL", "http://127.0.0.1:8080/v1/chat/completions")
 LLM_KEY = os.environ.get("INGEST_LLM_KEY", "").strip()
 LLM_MODEL = os.environ.get("INGEST_LLM_MODEL", "qwen3.5-4b")
-INBOX = os.environ.get("INGEST_INBOX", "/srv/contextd/inbox")
-DONE = os.environ.get("INGEST_DONE", "/srv/contextd/processed")
+INBOX = os.environ.get("INGEST_INBOX", "/srv/anamnesis/inbox")
+DONE = os.environ.get("INGEST_DONE", "/srv/anamnesis/processed")
 MAX_CHARS = int(os.environ.get("INGEST_MAX_CHARS", "12000"))
 
 PROMPT = """Ты — экстрактор фактов. Ниже транскрипт работы над проектом.

@@ -7,7 +7,7 @@
 # Это не полный lock всего runtime:
 # - uvicorn[standard] и psycopg[binary] не были установлены в локальном
 #   проверочном окружении (uvicorn — ModuleNotFoundError; PostgreSQL-тесты не
-#   запускались без CONTEXTD_BACKEND=postgres и CONTEXTD_TEST_PG_DSN), поэтому
+#   запускались без ANAMNESIS_BACKEND=postgres и ANAMNESIS_TEST_PG_DSN), поэтому
 #   их версии здесь не зафиксированы;
 # - PostgreSQL 16 + pgvector — production-бэкенд проекта; для CI, PostgreSQL и
 #   контейнерных сборок нужен отдельный полный lock, снятый в чистом окружении

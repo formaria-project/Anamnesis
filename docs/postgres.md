@@ -6,7 +6,7 @@ Anamnesis умеет работать с двумя хранилищами. Post
 `postgres`. SQLite остаётся режимом по умолчанию и путём отката: один файл,
 простая установка и минимальные требования.
 
-Без `CONTEXTD_BACKEND=postgres` сервис работает на SQLite. Оба бэкенда
+Без `ANAMNESIS_BACKEND=postgres` сервис работает на SQLite. Оба бэкенда
 реализуют один HTTP API и общую логику поиска, дедупликации, версий,
 профиля, таймлайна, MemFS и понимания кода.
 
@@ -15,21 +15,21 @@ Anamnesis умеет работать с двумя хранилищами. Post
 1. Поднять PostgreSQL с `pgvector`:
 
    ```bash
-   CONTEXTD_PG_PASSWORD='...' docker compose -f deploy/postgres.compose.yml up -d
+   ANAMNESIS_PG_PASSWORD='...' docker compose -f deploy/postgres.compose.yml up -d
    ```
 
    В `deploy/postgres.compose.yml` используется образ `pgvector/pgvector:pg16`,
-   порт проброшен только на `127.0.0.1:5433`, данные лежат в `/srv/contextd-pg`.
-   Пароль задаётся при первом старте. Храните DSN в `contextd.env` с правами
+   порт проброшен только на `127.0.0.1:5433`, данные лежат в `/srv/anamnesis-pg`.
+   Пароль задаётся при первом старте. Храните DSN в `anamnesis.env` с правами
    `640`; не коммитьте его.
 
 2. Перенести существующую SQLite-базу (только в пустую целевую базу):
 
    ```bash
-   export CONTEXTD_PG_DSN='postgresql://contextd:...@127.0.0.1:5433/contextd'
+   export ANAMNESIS_PG_DSN='postgresql://anamnesis:...@127.0.0.1:5433/anamnesis'
    .venv/bin/python scripts/migrate_sqlite_to_pg.py \
-       --sqlite /srv/contextd/backups/context-before-pg.db \
-       --dsn "$CONTEXTD_PG_DSN" --dim 1024
+       --sqlite /srv/anamnesis/backups/context-before-pg.db \
+       --dsn "$ANAMNESIS_PG_DSN" --dim 1024
    ```
 
    Перед запуском снимите согласованный снимок SQLite через `.backup` или
@@ -38,23 +38,23 @@ Anamnesis умеет работать с двумя хранилищами. Post
    `--reset` удаляет таблицы Anamnesis в целевой базе — используйте только на
    новой базе.
 
-3. В `/etc/contextd/contextd.env` добавить:
+3. В `/etc/anamnesis/anamnesis.env` добавить:
 
    ```dotenv
-   CONTEXTD_BACKEND=postgres
-   CONTEXTD_PG_DSN=postgresql://contextd:...@127.0.0.1:5433/contextd
+   ANAMNESIS_BACKEND=postgres
+   ANAMNESIS_PG_DSN=postgresql://anamnesis:...@127.0.0.1:5433/anamnesis
    ```
 
-   Остальные переменные (`CONTEXTD_EMBED_URL`, веса, токен) не меняются.
-   `CONTEXTD_DB` при PostgreSQL игнорируется.
+   Остальные переменные (`ANAMNESIS_EMBED_URL`, веса, токен) не меняются.
+   `ANAMNESIS_DB` при PostgreSQL игнорируется.
 
-4. Перезапустить `contextd` и проверить `/health`: `backend: "postgres"`,
+4. Перезапустить `anamnesis` и проверить `/health`: `backend: "postgres"`,
    `pgvector: true`, `facts` и `vec_rows` совпадают с исходной базой,
    `vec_orphans: 0`, `entities_pending: 0`. `/doctor` должен вернуть
    `healthy: true`.
 
-5. **Откат.** Остановить сервис, вернуть `CONTEXTD_BACKEND=sqlite` (и
-   `CONTEXTD_DB`), перезапустить. SQLite-файл не изменяется во время работы
+5. **Откат.** Остановить сервис, вернуть `ANAMNESIS_BACKEND=sqlite` (и
+   `ANAMNESIS_DB`), перезапустить. SQLite-файл не изменяется во время работы
    PostgreSQL-режима. Обратной синхронизации нет: запись, сделанная после
    переключения, в SQLite не попадёт.
 
@@ -68,10 +68,10 @@ Anamnesis умеет работать с двумя хранилищами. Post
   Заполняется триггерами на `INSERT/UPDATE/DELETE facts`, GIN-индекс по
   `document`. Документ собирается из нормализованных `text`, `topic`, `tags`
   через `to_tsvector('simple', …)`; служебный токен
-  `contextdfieldboundary` не даёт фразе перейти из одного поля в другое и не
-  входит в `doc_len`. Схема поиска — `pg_search_schema=3` в `meta`.
+  `anamnesisfieldboundary` не даёт фразе перейти из одного поля в другое и не
+  входит в `doc_len`. Схема поиска — `pg_search_schema=4` в `meta`.
 - Нормализация документа и запроса идёт одной SQL-функцией
-  `contextd_search_normalize(raw)`: `lower` → `unaccent` → замена
+  `anamnesis_search_normalize(raw)`: `lower` → `unaccent` → замена
   не-буквенно-цифровых серий пробелами. Она требует расширения `unaccent`;
   `init_pg` пытается создать его при старте. Если у роли нет права `CREATE`,
   установите расширение заранее от администратора БД. Класс `[[:alnum:]]`
@@ -103,24 +103,31 @@ Anamnesis умеет работать с двумя хранилищами. Post
 - **BM25-переранжирование.** `ts_rank_cd` даёт слишком грубый порядок, поэтому
   после отбора широкого пула кандидатов сервер считает BM25 (как FTS5:
   `k1=1.2`, `b=0.75`, IDF по prefix-DF, позиции `tsvector`). Включается по
-  умолчанию; `CONTEXTD_PG_BM25_RERANK=0` отключает. Настраиваются
-  `CONTEXTD_PG_BM25_CANDIDATES` (по умолчанию 200), `_K1`, `_B`,
+  умолчанию; `ANAMNESIS_PG_BM25_RERANK=0` отключает. Настраиваются
+  `ANAMNESIS_PG_BM25_CANDIDATES` (по умолчанию 200), `_K1`, `_B`,
   `_AVGDL` (0 — динамический `avg(fact_search.doc_len)` с кешем 5 минут),
   `_BLEND` (доля старого IDF-скора в лексическом режиме, по умолчанию 0.1)
   и `_HYBRID_BLEND` (та же смесь в гибриде, по умолчанию 0.5).
-- **Границы полей и фразы.** Нормализация и `contextdfieldboundary` не дают
+- **Границы полей и фразы.** Нормализация и `anamnesisfieldboundary` не дают
   фразе из `text` совпасть с `topic` или `tags`. `pg_tsquery` строит фразы
   `<->` и ставит `:*` только на последний токен.
 - **`RRF_K`.** Общий дефолт для SQLite и PostgreSQL — `18`
-  (`CONTEXTD_RRF_K`). Раньше было 60. Абсолютные скоры при 18 примерно втрое
+  (`ANAMNESIS_RRF_K`). Раньше было 60. Абсолютные скоры при 18 примерно втрое
   выше, поэтому стандартный порог `/recall_hook` увеличен с 0.015 до
   `0.0405`. Если задаёте `RRF_K` вручную или передаёте `min_score` в старых
   конфигурациях, пересчитайте порог. Явный `min_score` в запросе главнее
   дефолта; пересборка индекса для смены `RRF_K` не нужна.
-- **Изменения схемы поиска.** При старте `init_pg` проверяет
-  `pg_search_schema`; для старой схемы пересобирает `fact_search.document` и
-  `doc_len`. Это требует права на запись и времени на большой базе; не
-  запускайте миграцию одновременно с записью.
+- **Изменения схемы поиска.** При старте `init_pg` создаёт в текущей схеме
+  функции `anamnesis_search_normalize` и `anamnesis_search_sync` и пересоздаёт
+  триггеры `facts_search_*` на `facts` (включая схемы `tenant_*`, где функции
+  создаются в схеме тенанта). Затем он проверяет `pg_search_schema` в `meta`;
+  если версия не равна текущей (`4`), `fact_search.document` и `doc_len`
+  пересобираются. Версия записывается в `meta` каждой схемы, поэтому после
+  обновления пересборка выполняется и для default, и для тенантов. Функции
+  прежнего поискового контура, оставшиеся в существующей схеме, новой логикой
+  не используются и могут быть удалены вручную после проверки. Это требует
+  права на запись и времени на большой базе; не запускайте миграцию
+  одновременно с записью.
 - **Известные отличия.** `unaccent` расширяет Unicode-нормализацию
   (`ё`/`е`, fullwidth, диакритика); SQLite `unicode61` ведёт себя иначе.
   `pg_trgm` и исправление опечаток не подключены. Гибридный top-N ограничен
@@ -128,9 +135,9 @@ Anamnesis умеет работать с двумя хранилищами. Post
   выдачи с SQLite нет.
 
 Файлы тестов поиска — `tests/test_postgres_backend.py`. После смены
-`CONTEXTD_EMBED_MODEL` (или `CONTEXTD_EMBED_DIM`) нужен
+`ANAMNESIS_EMBED_MODEL` (или `ANAMNESIS_EMBED_DIM`) нужен
 `POST /reindex?force=true`; это общее правило для обоих бэкендов и подробно
-описано в [ops.md](ops.md). `CONTEXTD_EMBED_*` задаются на процесс и общие для
+описано в [ops.md](ops.md). `ANAMNESIS_EMBED_*` задаются на процесс и общие для
 всех store: default (`public`) и схем `tenant_*` (`tenant_u_*`/`tenant_t_*`).
 Модель и размерность пишутся в `meta` каждой схемы при её создании; сверка с
 env на старте и `embed_mismatch` в `/health` относятся к default (`public`), а
@@ -150,16 +157,16 @@ SQLite-прогон без внешних сервисов; PostgreSQL-моду�
 если не задан отдельный тестовый DSN.
 
 Интеграционные тесты PostgreSQL включаются переменной
-`CONTEXTD_TEST_PG_DSN`:
+`ANAMNESIS_TEST_PG_DSN`:
 
 ```bash
-CONTEXTD_BACKEND=postgres \
-CONTEXTD_TEST_PG_DSN='postgresql://contextd:pass@127.0.0.1:5433/contextd_test' \
+ANAMNESIS_BACKEND=postgres \
+ANAMNESIS_TEST_PG_DSN='postgresql://anamnesis:pass@127.0.0.1:5433/anamnesis_test' \
   .venv/bin/python -m pytest -q tests/test_postgres_backend.py
 ```
 
 Используйте только одноразовую базу: фикстура очищает таблицы. Если имя базы в
-DSN не содержит `test` (или равно `contextd`/`postgres`), тесты откажутся
+DSN не содержит `test` (или равно `anamnesis`/`postgres`), тесты откажутся
 запускаться. Удалите тестовую базу после прогона. В CI предусмотрен отдельный
 job `postgres` на Python 3.12 и 3.13 с сервисом `pgvector/pgvector:pg16`.
 
@@ -167,12 +174,12 @@ job `postgres` на Python 3.12 и 3.13 с сервисом `pgvector/pgvector:p
 
 ```bash
 # логический бэкап
-docker exec contextd-pg pg_dump -U contextd -Fc contextd \
-  > /srv/contextd/backups/pg-$(date +%F).dump
+docker exec anamnesis-pg pg_dump -U anamnesis -Fc anamnesis \
+  > /srv/anamnesis/backups/pg-$(date +%F).dump
 
 # восстановление в чистую базу
-docker exec -i contextd-pg pg_restore -U contextd -d contextd --clean --if-exists \
-  < /srv/contextd/backups/pg-YYYY-MM-DD.dump
+docker exec -i anamnesis-pg pg_restore -U anamnesis -d anamnesis --clean --if-exists \
+  < /srv/anamnesis/backups/pg-YYYY-MM-DD.dump
 ```
 
 Дамп включает все схемы, в том числе `tenant_*` (включая store-схемы

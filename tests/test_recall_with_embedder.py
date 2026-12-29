@@ -7,20 +7,20 @@
 """
 import asyncio
 
-import contextd
+import anamnesis
 
 
 def test_recall_with_embedder_returns_200(client, monkeypatch):
-    monkeypatch.setattr(contextd, "EMBED_URL", "http://embed.test/v1/embeddings")
-    monkeypatch.setattr(contextd, "_vec_ready", True)
+    monkeypatch.setattr(anamnesis, "EMBED_URL", "http://embed.test/v1/embeddings")
+    monkeypatch.setattr(anamnesis, "_vec_ready", True)
 
     async def fake_embed(text):
-        return [0.01] * contextd.EMBED_DIM
+        return [0.01] * anamnesis.EMBED_DIM
 
-    monkeypatch.setattr(contextd, "_embed", fake_embed)
-    item = contextd.RememberIn(text="Факт для проверки векторного пути запроса",
+    monkeypatch.setattr(anamnesis, "_embed", fake_embed)
+    item = anamnesis.RememberIn(text="Факт для проверки векторного пути запроса",
                                kind="fact", topic="test/vectors")
-    asyncio.run(contextd._remember_one(item, strict=True, embed=False))
+    asyncio.run(anamnesis._remember_one(item, strict=True, embed=False))
 
     r = client.get("/recall", params={"q": "факт векторного пути", "limit": 5})
     assert r.status_code == 200, r.text

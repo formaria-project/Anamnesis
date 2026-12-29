@@ -23,8 +23,8 @@ Host-плагин DSH, который после **завершённого от
 2. Укажите Anamnesis в окружении или в `~/.anamnesis.env`:
 
    ```dotenv
-   CONTEXTD_URL=http://127.0.0.1:8090
-   CONTEXTD_TOKEN=<токен>
+   ANAMNESIS_URL=http://127.0.0.1:8090
+   ANAMNESIS_TOKEN=<токен>
    ```
 
    Токен не хранится в репозитории и не выводится в логи. Для удалённого
@@ -77,7 +77,7 @@ python clients/dsh/ctxagent-auto-ingest/ingest/dsh_sessions.py
 
 Пример строки конфигурации — в [`cordis.patch.yml`](cordis.patch.yml).
 
-Переменные индексатора: `CONTEXTD_URL`, `CONTEXTD_TOKEN` (также понимаются
+Переменные индексатора: `ANAMNESIS_URL`, `ANAMNESIS_TOKEN` (также понимаются
 `CTXD_URL`/`CTXD_TOKEN`), `ANAMNESIS_DSH_SESSIONS_DIR`,
 `ANAMNESIS_DSH_STATE_DIR`, `ANAMNESIS_DSH_PYTHON`, `ANAMNESIS_DSH_PRIORITY`,
 `ANAMNESIS_DSH_EMBED=0`. Все они описаны в [`docs/DETAIL.md`](docs/DETAIL.md).

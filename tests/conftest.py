@@ -12,29 +12,29 @@ import tempfile
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT / "server"))
 
-_TMP = tempfile.mkdtemp(prefix="contextd-test-")
-os.environ["CONTEXTD_DB"] = os.path.join(_TMP, "context.db")
-os.environ["CONTEXTD_TOKEN"] = ""
-os.environ.pop("CONTEXTD_EMBED_URL", None)
+_TMP = tempfile.mkdtemp(prefix="anamnesis-test-")
+os.environ["ANAMNESIS_DB"] = os.path.join(_TMP, "context.db")
+os.environ["ANAMNESIS_TOKEN"] = ""
+os.environ.pop("ANAMNESIS_EMBED_URL", None)
 # PostgreSQL integration tests opt in explicitly:
-#   CONTEXTD_BACKEND=postgres CONTEXTD_TEST_PG_DSN=... pytest tests/test_postgres_backend.py
-if os.environ.get("CONTEXTD_BACKEND") == "postgres":
-    os.environ.setdefault("CONTEXTD_PG_DSN", os.environ.get("CONTEXTD_TEST_PG_DSN", ""))
+#   ANAMNESIS_BACKEND=postgres ANAMNESIS_TEST_PG_DSN=... pytest tests/test_postgres_backend.py
+if os.environ.get("ANAMNESIS_BACKEND") == "postgres":
+    os.environ.setdefault("ANAMNESIS_PG_DSN", os.environ.get("ANAMNESIS_TEST_PG_DSN", ""))
     from urllib.parse import unquote, urlsplit
-    _pg_name = unquote(urlsplit(os.environ.get("CONTEXTD_PG_DSN", "")).path).lstrip("/")
-    if _pg_name in ("", "contextd", "postgres") or "test" not in _pg_name:
+    _pg_name = unquote(urlsplit(os.environ.get("ANAMNESIS_PG_DSN", "")).path).lstrip("/")
+    if _pg_name in ("", "anamnesis", "postgres") or "test" not in _pg_name:
         raise RuntimeError(
             "refusing destructive PostgreSQL tests: database name must contain "
-            f"'test' (got {_pg_name!r}); use CONTEXTD_TEST_PG_DSN")
+            f"'test' (got {_pg_name!r}); use ANAMNESIS_TEST_PG_DSN")
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-import contextd  # noqa: E402
+import anamnesis  # noqa: E402
 
 
 def _wipe() -> None:
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("DELETE FROM timeline_fact")
         con.execute("DELETE FROM timeline_event")
@@ -71,23 +71,23 @@ def _wipe() -> None:
         con.execute("DELETE FROM platform_profile")
         con.execute("DELETE FROM platform_team")
         con.execute("DELETE FROM platform_token")
-        if contextd.BACKEND == "postgres":
+        if anamnesis.BACKEND == "postgres":
             tenant_rows = con.execute(
                 "SELECT slug FROM platform_tenant WHERE slug<>'default'").fetchall()
             for tr in tenant_rows:
-                schema = contextd._tenant_schema(tr["slug"])
+                schema = anamnesis._tenant_schema(tr["slug"])
                 con.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         con.execute("DELETE FROM platform_tenant WHERE slug<>'default'")
         if not con.execute(
             "SELECT 1 FROM platform_tenant WHERE slug='default'").fetchone():
-            contextd._seed_platform(con)
+            anamnesis._seed_platform(con)
         con.execute("DELETE FROM meta WHERE key LIKE 'llm_dream%'")
         con.execute("DELETE FROM meta WHERE key LIKE 'memfs:%'")
         try:
             con.execute("DELETE FROM fact_vec")
         except Exception:
             pass
-        if contextd.BACKEND == "postgres":
+        if anamnesis.BACKEND == "postgres":
             try:
                 con.execute("DELETE FROM fact_search")
             except Exception:
@@ -97,18 +97,18 @@ def _wipe() -> None:
         con.commit()
     finally:
         con.close()
-    contextd._TENANT_READY.clear()
-    if contextd.BACKEND == "sqlite":
-        shutil.rmtree(contextd.TENANT_DIR, ignore_errors=True)
+    anamnesis._TENANT_READY.clear()
+    if anamnesis.BACKEND == "sqlite":
+        shutil.rmtree(anamnesis.TENANT_DIR, ignore_errors=True)
 
 
 @pytest.fixture()
 def client():
-    with TestClient(contextd.app) as c:
+    with TestClient(anamnesis.app) as c:
         _wipe()
         yield c
 
 
 @pytest.fixture()
 def mod():
-    return contextd
+    return anamnesis

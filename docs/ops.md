@@ -3,27 +3,27 @@
 ## Установка
 
 ```bash
-sudo install -d /opt/contextd /srv/contextd /etc/contextd
-python3 -m venv /opt/contextd/.venv
-/opt/contextd/.venv/bin/pip install fastapi uvicorn httpx pydantic sqlite-vec
-sudo install -m 644 server/contextd.py /opt/contextd/
-sudo install -m 755 server/session_ingest.py /opt/contextd/
+sudo install -d /opt/anamnesis /srv/anamnesis /etc/anamnesis
+python3 -m venv /opt/anamnesis/.venv
+/opt/anamnesis/.venv/bin/pip install fastapi uvicorn httpx pydantic sqlite-vec
+sudo install -m 644 server/anamnesis.py /opt/anamnesis/
+sudo install -m 755 server/session_ingest.py /opt/anamnesis/
 ```
 
-`/etc/contextd/contextd.env` (права `640`, владелец root + сервисный пользователь):
+`/etc/anamnesis/anamnesis.env` (права `640`, владелец root + сервисный пользователь):
 
 ```ini
-CONTEXTD_DB=/srv/contextd/context.db
-CONTEXTD_TOKEN=<32+ случайных символа>
-CONTEXTD_BUDGET=800
-CONTEXTD_EMBED_URL=http://127.0.0.1:8081/v1/embeddings
-CONTEXTD_EMBED_MODEL=bge-m3
-CONTEXTD_EMBED_DIM=1024
-CONTEXTD_FTS_W=1.0
-CONTEXTD_VEC_W=0.5
-CONTEXTD_CHAT_MAX_CHARS=900
-CONTEXTD_EMBED_MAX_CHARS=800
-# CONTEXTD_RERANK_URL=http://127.0.0.1:8083/rerank
+ANAMNESIS_DB=/srv/anamnesis/context.db
+ANAMNESIS_TOKEN=<32+ случайных символа>
+ANAMNESIS_BUDGET=800
+ANAMNESIS_EMBED_URL=http://127.0.0.1:8081/v1/embeddings
+ANAMNESIS_EMBED_MODEL=bge-m3
+ANAMNESIS_EMBED_DIM=1024
+ANAMNESIS_FTS_W=1.0
+ANAMNESIS_VEC_W=0.5
+ANAMNESIS_CHAT_MAX_CHARS=900
+ANAMNESIS_EMBED_MAX_CHARS=800
+# ANAMNESIS_RERANK_URL=http://127.0.0.1:8083/rerank
 ```
 
 Веса `1.0 / 0.5` — значения по умолчанию. Меняйте их только после собственных
@@ -35,19 +35,19 @@ CONTEXTD_EMBED_MAX_CHARS=800
 python3 -c 'import secrets;print(secrets.token_urlsafe(32))'
 ```
 
-Пустой `CONTEXTD_TOKEN` отключает проверку токена (режим для тестов и локального
+Пустой `ANAMNESIS_TOKEN` отключает проверку токена (режим для тестов и локального
 запуска). При этом `_check_exposure()` в `lifespan` отклоняет запуск с не-loopback
 адресом в `--host` и завершает старт с ошибкой в журнале. Пропущенная строка в
 env-файле не открывает память для сети.
 
-Юнит `deploy/contextd.service`: `Restart=always`, `StartLimitBurst=5`,
-`EnvironmentFile=/etc/contextd/contextd.env`, uvicorn с `--no-access-log`;
+Юнит `deploy/anamnesis.service`: `Restart=always`, `StartLimitBurst=5`,
+`EnvironmentFile=/etc/anamnesis/anamnesis.env`, uvicorn с `--no-access-log`;
 access-лог не ведётся.
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable --now contextd
-systemctl status contextd
+sudo systemctl enable --now anamnesis
+systemctl status anamnesis
 ```
 
 ## Перезапуск без sudo
@@ -56,25 +56,25 @@ systemctl status contextd
 рукой только через пароль, работает такой приём:
 
 ```bash
-pid=$(systemctl show -p MainPID --value contextd)
+pid=$(systemctl show -p MainPID --value anamnesis)
 kill "$pid"          # Restart=always поднимет новую версию через ~3 с
 ```
 
-Не `pkill -f contextd`: шаблон совпадёт с собственной командой ssh и убьёт сессию.
+Не `pkill -f anamnesis`: шаблон совпадёт с собственной командой ssh и убьёт сессию.
 
 ## Диагностика
 
 ```bash
 curl -s localhost:8090/health | jq
-journalctl -u contextd -n 50 --no-pager
-journalctl -u contextd | grep recall_hook | tail -5   # n, длина запроса, темы
+journalctl -u anamnesis -n 50 --no-pager
+journalctl -u anamnesis | grep recall_hook | tail -5   # n, длина запроса, темы
 ```
 
 `/health` отвечает даже когда векторная часть мертва:
 
 | Поле | Норма | Что значит отклонение |
 |---|---|---|
-| `vectors` | `true` | `false` — нет `CONTEXTD_EMBED_URL` или ни один бэкенд не поднялся |
+| `vectors` | `true` | `false` — нет `ANAMNESIS_EMBED_URL` или ни один бэкенд не поднялся |
 | `sqlite_vec` | `true` | `false` — `sqlite-vec` не установлен: поиск только лексикой |
 | `facts` | растёт | падает — кто-то зовёт `/forget` (индексаторы делают это штатно) |
 
@@ -96,30 +96,30 @@ journalctl -u contextd | grep recall_hook | tail -5   # n, длина запро
 ### Граф и LLM: что проверить после обновления
 
 1. После рестарта новые таблицы создаются сами. Старые факты достраивает
-   фоновый `_graph_backfill_loop` (порции по `CONTEXTD_GRAPH_BACKFILL_BATCH`,
+   фоновый `_graph_backfill_loop` (порции по `ANAMNESIS_GRAPH_BACKFILL_BATCH`,
    пауза между порциями ~2 с, пока `pending_facts` не станет 0). На большой
    базе это занимает время и немного CPU; прогресс —
    `GET /graph/stats` (`pending_facts`, `nodes`, `edges`). Ускорить/повторить:
    `POST /graph/backfill?max_batches=20`. Отключить фон:
-   `CONTEXTD_GRAPH_AUTO_BACKFILL=0` (тогда только ручной вызов).
+   `ANAMNESIS_GRAPH_AUTO_BACKFILL=0` (тогда только ручной вызов).
 2. Графовый канал recall по умолчанию выключен. Включайте только при необходимости:
-   `CONTEXTD_GRAPH_W=0.2…0.3`, `CONTEXTD_GRAPH_HOPS=2`; сравните `hits@5/MRR`
+   `ANAMNESIS_GRAPH_W=0.2…0.3`, `ANAMNESIS_GRAPH_HOPS=2`; сравните `hits@5/MRR`
    на своём контрольном наборе до/после на своей базе. `graph_w` можно передать
    только на один запрос для пилотного замера. Ограничители от хабов:
-   `CONTEXTD_GRAPH_MAX_DEGREE` (250), `CONTEXTD_GRAPH_MAX_FRONTIER` (250) —
+   `ANAMNESIS_GRAPH_MAX_DEGREE` (250), `ANAMNESIS_GRAPH_MAX_FRONTIER` (250) —
    уменьшайте при избыточной задержке, но тогда часть связей будет не достигнута.
    `graph_w=0` гарантированно не запускает графовый запрос.
-3. LLM выключена, пока не заданы `CONTEXTD_LLM_URL` и `CONTEXTD_LLM_MODEL`.
+3. LLM выключена, пока не заданы `ANAMNESIS_LLM_URL` и `ANAMNESIS_LLM_MODEL`.
    Проверка без записи: `POST /llm/consolidate?fact_id=<id>&dry_run=true` и
    `POST /llm/dream?dry_run=true`. Затем статус — `GET /llm/status`:
    `enabled`, `queue`, `last_job`. Первый реальный запуск лучше делать на
-   одном факте, а не включать `CONTEXTD_LLM_AUTO=1` на потоке.
+   одном факте, а не включать `ANAMNESIS_LLM_AUTO=1` на потоке.
 4. Аудит решений: `GET /llm/jobs`, `GET /consolidation?action=llm-update`
    (`llm-add`, `llm-delete`, `llm-dream`, `conflict-resolve`), `GET /conflicts`.
-   Автоочередь отключается `CONTEXTD_LLM_AUTO=0` (ручные вызовы останутся),
+   Автоочередь отключается `ANAMNESIS_LLM_AUTO=0` (ручные вызовы останутся),
    полное отключение — удалением URL/модели; оба изменения читаются при
    рестарте сервиса.
-5. Dream по умолчанию раз в сутки (`CONTEXTD_LLM_DREAM_EVERY=86400`); для
+5. Dream по умолчанию раз в сутки (`ANAMNESIS_LLM_DREAM_EVERY=86400`); для
    ручной проверки используйте `POST /llm/dream` или уменьшите интервал в
    тестовом контексте. Он не удаляет факты и не закрывает конфликты; новые
    выводы имеют `source='llm-dream'` и связи `derived_from` к свидетельствам.
@@ -140,7 +140,7 @@ journalctl -u contextd | grep recall_hook | tail -5   # n, длина запро
 
 CI проверяет SQLite- и PostgreSQL-тесты на Python 3.12 и 3.13 и отдельно JS SDK.
 PostgreSQL — production-бэкенд; обычный локальный `pytest` — это SQLite-прогон.
-PostgreSQL-тесты требуют `CONTEXTD_BACKEND=postgres`, `CONTEXTD_TEST_PG_DSN` и
+PostgreSQL-тесты требуют `ANAMNESIS_BACKEND=postgres`, `ANAMNESIS_TEST_PG_DSN` и
 отдельной одноразовой тестовой базы.
 
 ## Консолидация, проход и связи
@@ -149,9 +149,9 @@ PostgreSQL-тесты требуют `CONTEXTD_BACKEND=postgres`, `CONTEXTD_TEST
 (`fact`/`decision`/`constraint`/`settings`) перед записью считается вектор и
 ищутся ближайшие живые записи того же типа:
 
-* близость ≥ `CONTEXTD_SEM_DUP` (0.93), те же числа, та же тема → это дубль
+* близость ≥ `ANAMNESIS_SEM_DUP` (0.93), те же числа, та же тема → это дубль
   другими словами: новая строка не создаётся, растёт `duplicate_count`;
-* близость ≥ `CONTEXTD_SEM_NEAR` (0.78), та же тема, другие числа, тип умеет
+* близость ≥ `ANAMNESIS_SEM_NEAR` (0.78), та же тема, другие числа, тип умеет
   вытеснение → новая версия: старая гаснет, появляется связь `supersedes`;
 * тот же смысл, другие числа, обычный `fact` → обе записи живы, но связаны
   `contradicts` (два устройства с похожим описанием — не версия друг друга).
@@ -159,15 +159,15 @@ PostgreSQL-тесты требуют `CONTEXTD_BACKEND=postgres`, `CONTEXTD_TEST
 Каждое решение пишется в `consolidation_log` и видно через `GET /consolidation`:
 если порог оказался слишком мягким, видно, что именно слилось.
 
-**Фоновый проход** (`CONTEXTD_MAINTENANCE_EVERY`, по умолчанию 6 часов,
+**Фоновый проход** (`ANAMNESIS_MAINTENANCE_EVERY`, по умолчанию 6 часов,
 `0` — выключить) объединяет оставшиеся дубли, погашает записи с истёкшим
 `expires_at`, удаляет сирот `fact_hash`/`fact_entity`/`fact_link` и пересобирает
-FTS при расхождении. Ограничение на прогон — `CONTEXTD_MAINT_PAIRS` (500)
+FTS при расхождении. Ограничение на прогон — `ANAMNESIS_MAINT_PAIRS` (500)
 записей.
 Каждый прогон (включая `dry_run`) пишется в `maintenance_log`, смотреть —
 `GET /maintenance`.
 
-**Связи.** `related` — общие идентификаторы в той же теме (`CONTEXTD_LINK_DF_MAX`=5000:
+**Связи.** `related` — общие идентификаторы в той же теме (`ANAMNESIS_LINK_DF_MAX`=5000:
 сущность, встречающаяся чаще, не связывает), `supersedes` — версии,
 `contradicts` — похожий смысл с другими числами, `manual` — руками через
 `POST /link`, `duplicate_of` — итог слияния. Автоматически связываются только
@@ -213,9 +213,9 @@ FTS при расхождении. Ограничение на прогон — 
 
 | класс типов | срок | env |
 |---|---|---|
-| `settings`/`config`/`preference` | 30 дней | `CONTEXTD_REVIEW_FAST` |
-| `fact`/`decision`/`discovery`/`pattern` | 60 дней | `CONTEXTD_REVIEW_MID` |
-| `architecture`/`bugfix`/`policy`/`skill`/`chat` | 180 дней | `CONTEXTD_REVIEW_SLOW` |
+| `settings`/`config`/`preference` | 30 дней | `ANAMNESIS_REVIEW_FAST` |
+| `fact`/`decision`/`discovery`/`pattern` | 60 дней | `ANAMNESIS_REVIEW_MID` |
+| `architecture`/`bugfix`/`policy`/`skill`/`chat` | 180 дней | `ANAMNESIS_REVIEW_SLOW` |
 | следы хода (`reasoning`/`tool`/`trace`) | не проверяются | — |
 
 Просроченная запись не удаляется и не прячется: `/recall` и `/recall_hook`
@@ -234,10 +234,10 @@ FTS при расхождении. Ограничение на прогон — 
 llama-server -m /srv/models/bge-m3-q8.gguf --embeddings -c 8192 --port 8081
 ```
 
-`CONTEXTD_EMBED_URL=http://127.0.0.1:8081/v1/embeddings`, `CONTEXTD_EMBED_DIM=1024`.
+`ANAMNESIS_EMBED_URL=http://127.0.0.1:8081/v1/embeddings`, `ANAMNESIS_EMBED_DIM=1024`.
 Модель принимает **не больше 512 токенов** на вход — поэтому индексаторы режут
 чанки до 700 символов, а сервис на длинный или плотный текст (код, CJK, длинные
-URL) делит вход рекурсивно: сначала по `CONTEXTD_EMBED_MAX_CHARS=800`, при
+URL) делит вход рекурсивно: сначала по `ANAMNESIS_EMBED_MAX_CHARS=800`, при
 повторном отказе — ещё пополам, до трёх уровней, векторы частей усредняются и
 нормализуются. Успешное деление видно в `/health` как `metrics.embed_split`.
 Отказы, которые не лечатся делением, считаются в `metrics.embed_fail`.
@@ -254,7 +254,7 @@ URL) делит вход рекурсивно: сначала по `CONTEXTD_EMB
 метаданные и посчитает заново. Возврат к прежней модели тоже снимает флаг.
 Проверка после смены: `/health` → `embed_mismatch: false` и `vec_rows` растёт.
 
-`CONTEXTD_EMBED_URL/MODEL/DIM` читаются при импорте и общие для всех store
+`ANAMNESIS_EMBED_URL/MODEL/DIM` читаются при импорте и общие для всех store
 процесса (default, именованные тенанты, профили и команды), а `meta` пишется
 в каждый store отдельно. Глобальный `embed_mismatch` в `/health` считается
 только по default-store; расхождение в другом store показывает
@@ -266,8 +266,8 @@ Anamnesis со своими env и БД. После смены модели вы
 ## Бэкап
 
 ```bash
-sqlite3 /srv/contextd/context.db ".backup /srv/contextd/backups/ctx-$(date +%F).db"
-find /srv/contextd/backups -name 'ctx-*.db' -mtime +14 -delete
+sqlite3 /srv/anamnesis/context.db ".backup /srv/anamnesis/backups/ctx-$(date +%F).db"
+find /srv/anamnesis/backups -name 'ctx-*.db' -mtime +14 -delete
 ```
 
 Используйте `.backup`, а не `cp`: копирование файла живой базы с WAL может
@@ -301,9 +301,9 @@ select id, kind, length(text), substr(text,1,60) from facts
 
 Очередь хранит только невыполненные задачи: при успехе `_queue_mark(qid,
 'done')` удаляет строку, а `_queue_prune()` вычищает `error` и застрявшие
-`running` старше `CONTEXTD_QUEUE_KEEP_DAYS` (по умолчанию сутки, `0`
+`running` старше `ANAMNESIS_QUEUE_KEEP_DAYS` (по умолчанию сутки, `0`
 отключает). Очистка выполняется на старте из `_migrate()` и раз в
-`CONTEXTD_QUEUE_PRUNE_EVERY` секунд (600) из воркера. Битый payload воркер не
+`ANAMNESIS_QUEUE_PRUNE_EVERY` секунд (600) из воркера. Битый payload воркер не
 останавливает: `_claim` разбирает JSON **до** отметки `running` и помещает
 нечитаемую строку в `error` с причиной.
 После очистки удалённых строк размер файла SQLite не уменьшается автоматически:
@@ -323,23 +323,23 @@ select id, kind, length(text), substr(text,1,60) from facts
 
 ## Что делать, когда не отвечает
 
-1. `systemctl is-active contextd` — `failed` или `activating`.
-2. `journalctl -u contextd -n 40` — чаще всего `no such column` после миграции или
+1. `systemctl is-active anamnesis` — `failed` или `activating`.
+2. `journalctl -u anamnesis -n 40` — чаще всего `no such column` после миграции или
    `Address already in use`.
 3. `ss -ltnp | grep :8090` — слушает ли порт.
-4. `sqlite3 /srv/contextd/context.db 'select 1'` — открывается ли база вообще
+4. `sqlite3 /srv/anamnesis/context.db 'select 1'` — открывается ли база вообще
    (битый WAL лечится `pragma wal_checkpoint(TRUNCATE)`).
 5. Если юнит в `Start request repeated too quickly`: `systemctl reset-failed
-   contextd` и только потом `start` — без сброса счётчика он не поднимется даже
+   anamnesis` и только потом `start` — без сброса счётчика он не поднимется даже
    после исправления.
 
 ## Тенанты и понимание кода: эксплуатация
 
-**Новые переменные.** `CONTEXTD_TENANT_DIR` — каталог SQLite-файлов тенантов
-(по умолчанию `tenants/` рядом с `CONTEXTD_DB`); каталог должен быть доступен
+**Новые переменные.** `ANAMNESIS_TENANT_DIR` — каталог SQLite-файлов тенантов
+(по умолчанию `tenants/` рядом с `ANAMNESIS_DB`); каталог должен быть доступен
 на запись пользователю сервиса. Лимиты индексации кода:
-`CONTEXTD_CODE_MAX_FILE_BYTES=262144`, `CONTEXTD_CODE_MAX_FILES=2000`,
-`CONTEXTD_CODE_MAX_TOTAL_BYTES=16777216`. Значения читаются на старте; после
+`ANAMNESIS_CODE_MAX_FILE_BYTES=262144`, `ANAMNESIS_CODE_MAX_FILES=2000`,
+`ANAMNESIS_CODE_MAX_TOTAL_BYTES=16777216`. Значения читаются на старте; после
 изменения перезапустите сервис и проверьте `GET /code/status` (там видны
 действующие лимиты).
 
@@ -353,8 +353,8 @@ tenant/role/scopes, а `/recall` — не видеть факты default. Не 
 `SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'tenant_%';`.
 
 **Бэкап с тенантами.** Для SQLite остановите запись или последовательно
-сделайте `sqlite3 "$db" ".backup '$backup'"` для `CONTEXTD_DB` и каждого
-`$CONTEXTD_TENANT_DIR/*.db` (включая личные `u_*.db` и командные `t_*.db`).
+сделайте `sqlite3 "$db" ".backup '$backup'"` для `ANAMNESIS_DB` и каждого
+`$ANAMNESIS_TENANT_DIR/*.db` (включая личные `u_*.db` и командные `t_*.db`).
 Для PostgreSQL — `pg_dump` всей базы: схемы `tenant_*`, включая store-схемы
 `tenant_u_*` и `tenant_t_*`, входят в дамп; после restore сверьте реестры `public.platform_tenant`,
 `public.platform_team`, `public.platform_profile`, `public.platform_member` и
@@ -401,7 +401,7 @@ root. Root может выпустить токен любого профиля.
 
 **Обновление с прошлой версии.** Миграции аддитивны: `platform_*` и `code_*`
 создаются при старте (SQLite `_migrate`, PostgreSQL `_PG_TABLES`). Старый
-`CONTEXTD_TOKEN` остаётся root-токеном default; старые клиенты не меняются.
+`ANAMNESIS_TOKEN` остаётся root-токеном default; старые клиенты не меняются.
 После обновления проверьте `/health`, `/platform/whoami`, `/code/status` и
 сделайте бэкап ДО создания первых тенантов.
 
@@ -424,31 +424,34 @@ PostgreSQL — `_PG_TABLES`/`_PG_INDEXES` в `public` и в схемах тен�
 не меняет. Перед обновлением сделайте бэкап.
 
 **PostgreSQL: `unaccent`, границы полей и пересборка поискового документа.** `init_pg`
-выполняет `CREATE EXTENSION IF NOT EXISTS unaccent` и проверяет
-`meta.pg_search_schema`; для старой схемы (`pg_search_schema != "3"`)
-пересобирает `fact_search.document`/`doc_len` (триггеры обновляют их и дальше
-при INSERT/UPDATE/DELETE). В схеме 3 нормализованные `text`, `topic`, `tags`
-разделены в документе служебным токеном `contextdfieldboundary`: он не даёт
-фразе пересечь границу полей (как FTS5), но не входит в `doc_len` и
-BM25-длину. Это требует прав на создание расширения либо
+выполняет `CREATE EXTENSION IF NOT EXISTS unaccent`, создаёт в текущей схеме
+функции `anamnesis_search_normalize` и `anamnesis_search_sync`, пересоздаёт
+триггеры `facts_search_*` и проверяет `meta.pg_search_schema`; для старой схемы
+(`pg_search_schema != "4"`) пересобирает `fact_search.document`/`doc_len`
+(триггеры обновляют их и дальше при INSERT/UPDATE/DELETE). В схеме 4
+нормализованные `text`, `topic`, `tags` разделены в документе служебным токеном
+`anamnesisfieldboundary`: он не даёт фразе пересечь границу полей (как FTS5), но
+не входит в `doc_len` и BM25-длину. Функции прежнего поискового контура,
+оставшиеся в существующей схеме, не используются; после проверки их можно
+удалить вручную. Это требует прав на создание расширения либо
 заранее установленного `unaccent` в БД; при ошибке прав старт PostgreSQL-
 бэкенда не поднимется — установите расширение администратором БД или дайте
 владельцу БД право `CREATE` в схеме. На большой базе миграция при старте пересобирает `fact_search`; закладывайте
 время на неё и не запускайте миграцию одновременно с записью.
 
-`CONTEXTD_PG_BM25_AVGDL` теперь по умолчанию `0` — средняя длина берётся
+`ANAMNESIS_PG_BM25_AVGDL` теперь по умолчанию `0` — средняя длина берётся
 динамически из `fact_search.doc_len` (результат кешируется на 5 минут, ключ
 включает имя БД/схемы). Положительное значение по-прежнему жёстко задаёт
-avgdl (например, для воспроизведения прежнего результата). `CONTEXTD_PG_BM25_BLEND`
+avgdl (например, для воспроизведения прежнего результата). `ANAMNESIS_PG_BM25_BLEND`
 (по умолчанию 0.1) — доля старого IDF-скора в лексическом режиме,
-`CONTEXTD_PG_BM25_HYBRID_BLEND` (по умолчанию 0.5) — та же смесь в гибриде с вектором. Остальные переменные
-`CONTEXTD_PG_BM25_*` не менялись.
+`ANAMNESIS_PG_BM25_HYBRID_BLEND` (по умолчанию 0.5) — та же смесь в гибриде с вектором. Остальные переменные
+`ANAMNESIS_PG_BM25_*` не менялись.
 
-**`RRF_K` и порог хука.** `CONTEXTD_RRF_K` по умолчанию равен `18` (было `60`);
+**`RRF_K` и порог хука.** `ANAMNESIS_RRF_K` по умолчанию равен `18` (было `60`);
 это общий дефолт для SQLite и PostgreSQL. Абсолютные скоры при 18 примерно
 втрое выше прежних, поэтому стандартный порог `/recall_hook` пересчитан с
 `0.015` на `0.0405` (тот же ~7-й ранг одного канала). Если задаёте
-`CONTEXTD_RRF_K` вручную или передаёте `min_score` в старых конфигах,
+`ANAMNESIS_RRF_K` вручную или передаёте `min_score` в старых конфигах,
 пересчитайте порог; явный `min_score` в теле запроса остаётся главнее
 дефолта. Пересборка индекса для смены `RRF_K` не нужна.
 
@@ -462,12 +465,12 @@ avgdl (например, для воспроизведения прежнего 
 производный факт нужно через `/memfs/file`, rollback или import.
 
 **Тесты на PostgreSQL.** `tests/conftest.py` теперь отказывается запускать
-PG-прогон, если имя БД из `CONTEXTD_PG_DSN`/`CONTEXTD_TEST_PG_DSN` не содержит
-`test` (либо равно `contextd`/`postgres`): фикстура делает `TRUNCATE`.
-Одноразовую БД создавайте отдельно, например `contextd_test_<название>`, и
+PG-прогон, если имя БД из `ANAMNESIS_PG_DSN`/`ANAMNESIS_TEST_PG_DSN` не содержит
+`test` (либо равно `anamnesis`/`postgres`): фикстура делает `TRUNCATE`.
+Одноразовую БД создавайте отдельно, например `anamnesis_test_<название>`, и
 удаляйте после прогона. Рабочую БД в тестах и миграторе не используйте.
 В CI GitHub Actions есть отдельный job `postgres` (Python 3.12/3.13, сервис
-`pgvector/pgvector:pg16`): с `CONTEXTD_BACKEND=postgres` он гоняет
+`pgvector/pgvector:pg16`): с `ANAMNESIS_BACKEND=postgres` он гоняет
 `tests/test_postgres_backend.py`, `tests/test_profile_timeline.py`,
 `tests/test_memfs.py`, `tests/test_platform.py` и `tests/test_teams.py`;
 SQLite job остаётся отдельным. PostgreSQL-тесты рассчитаны на чистую
@@ -479,4 +482,4 @@ SQLite job остаётся отдельным. PostgreSQL-тесты рассч
 `GET /memfs/export?format=json`, а для PostgreSQL —
 `SELECT extname FROM pg_extension` (нужен `unaccent`),
 `SELECT count(*), count(doc_len>0) FROM fact_search` и
-`SELECT value FROM meta WHERE key='pg_search_schema'` (`3`).
+`SELECT value FROM meta WHERE key='pg_search_schema'` (`4`).

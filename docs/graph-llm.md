@@ -4,7 +4,7 @@
 с рёбрами и многошаговым обходом и необязательную LLM-консолидацию памяти.
 Обе возможности аддитивны: существующие факты, `/remember`, `/recall`, версии,
 откат и SQLite-режим продолжают работать. Внешняя LLM по умолчанию **не
-вызывается**: без `CONTEXTD_LLM_URL` и `CONTEXTD_LLM_MODEL` сервис работает
+вызывается**: без `ANAMNESIS_LLM_URL` и `ANAMNESIS_LLM_MODEL` сервис работает
 в прежнем режиме.
 
 ## 1. Модель графа
@@ -73,10 +73,10 @@ SQLite и PostgreSQL; PostgreSQL-схема создаётся в `init_pg()`, S
 Новые факты попадают в граф сразу. Уже накопленные факты достраиваются:
 
 - `POST /graph/backfill?max_batches=5` — ручной идемпотентный проход порциями
-  (`CONTEXTD_GRAPH_BACKFILL_BATCH`, по умолчанию 200 фактов за батч);
+  (`ANAMNESIS_GRAPH_BACKFILL_BATCH`, по умолчанию 200 фактов за батч);
 - фоновая задача после старта сервиса раз в примерно 10 секунд достраивает
   порции, пока `pending_facts` не станет нулём, затем спит час
-  (`CONTEXTD_GRAPH_AUTO_BACKFILL=0` отключает);
+  (`ANAMNESIS_GRAPH_AUTO_BACKFILL=0` отключает);
 - после обхода фактов активные `fact_link` также зеркалятся в граф.
 
 `GET /graph/stats` показывает `nodes`, `edges`, распределение по типам и
@@ -135,7 +135,7 @@ curl -sG "$ANAMNESIS_URL/graph/facts" \
   `directed=true` следует только `src → dst`, `relation=...` фильтрует тип.
 - BFS не обходит погашенные факты (`invalid_at`), если они не запрошены
   отдельно как сама цель; рёбра с `invalid_at` исключены.
-- Размер фронта и число узлов ограничены (`CONTEXTD_GRAPH_MAX_FRONTIER`,
+- Размер фронта и число узлов ограничены (`ANAMNESIS_GRAPH_MAX_FRONTIER`,
   по умолчанию 250), поэтому граф с хабами не приводит к неограниченному
   запросу.
 - `mentions` генерируются автоматически; ручное создание `mentions` через API
@@ -145,8 +145,8 @@ curl -sG "$ANAMNESIS_URL/graph/facts" \
 
 `/recall` получил необязательный канал `graph`:
 
-- `graph_w` (по умолчанию `CONTEXTD_GRAPH_W`, который по умолчанию равен `0`);
-- `graph_hops` (по умолчанию `CONTEXTD_GRAPH_HOPS=2`, 1…4).
+- `graph_w` (по умолчанию `ANAMNESIS_GRAPH_W`, который по умолчанию равен `0`);
+- `graph_hops` (по умолчанию `ANAMNESIS_GRAPH_HOPS=2`, 1…4).
 
 При `graph_w > 0` канал берёт семена из сущностей запроса и нескольких лучших
 фактов основных каналов, идёт по графу вглубь до `graph_hops` и добавляет
@@ -157,7 +157,7 @@ curl -sG "$ANAMNESIS_URL/graph/facts" \
 
 Сигнал выключен по умолчанию, чтобы не менять проверенную выдачу и её
 бенчмарки. Включить можно на конкретный запрос (`?graph_w=0.3`) или для всего
-сервиса (`CONTEXTD_GRAPH_W=0.3`). Это дополнительный сигнал, а не замена
+сервиса (`ANAMNESIS_GRAPH_W=0.3`). Это дополнительный сигнал, а не замена
 лексики/векторов; он экспериментальный, поэтому не стоит сразу ставить вес
 больше `0.5` без проверки на своей базе.
 
@@ -217,28 +217,28 @@ LLM и Dream только **создают открытые** карточки/�
 
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
-| `CONTEXTD_LLM_URL` | пусто | Полный URL OpenAI-совместимого `POST /v1/chat/completions`; без него LLM выключена |
-| `CONTEXTD_LLM_MODEL` | пусто | Имя модели у провайдера; нужно вместе с URL |
-| `CONTEXTD_LLM_API_KEY` | пусто | Необязательный Bearer-ключ; не пишется в БД, логи и ответы API |
-| `CONTEXTD_LLM_AUTO` | `1` | Автоматически ставить `/remember` в очередь (при включённой LLM) |
-| `CONTEXTD_LLM_TIMEOUT` | `60` | Таймаут HTTP-запроса, секунды |
-| `CONTEXTD_LLM_MIN_CONF` | `0.75` | Минимальная уверенность для опасных `UPDATE`/`DELETE` |
-| `CONTEXTD_LLM_RELATION_MIN_CONF` | `0.5` | Минимальная уверенность отдельной связи |
-| `CONTEXTD_LLM_CANDIDATES` | `8` | Максимум кандидатов, показываемых модели (1…30) |
-| `CONTEXTD_LLM_DREAM_EVERY` | `86400` | Интервал фонового Dream, секунды; `0` выключает периодический запуск |
-| `CONTEXTD_LLM_DREAM_BATCH` | `20` | Фактов одной темы в батче Dream (2…100) |
-| `CONTEXTD_LLM_DREAM_MIN_CONF` | `0.8` | Порог для нового вывода/конфликта Dream |
-| `CONTEXTD_LLM_MAX_ATTEMPTS` | `3` | Попыток задания очереди до статуса `error` (1…10) |
+| `ANAMNESIS_LLM_URL` | пусто | Полный URL OpenAI-совместимого `POST /v1/chat/completions`; без него LLM выключена |
+| `ANAMNESIS_LLM_MODEL` | пусто | Имя модели у провайдера; нужно вместе с URL |
+| `ANAMNESIS_LLM_API_KEY` | пусто | Необязательный Bearer-ключ; не пишется в БД, логи и ответы API |
+| `ANAMNESIS_LLM_AUTO` | `1` | Автоматически ставить `/remember` в очередь (при включённой LLM) |
+| `ANAMNESIS_LLM_TIMEOUT` | `60` | Таймаут HTTP-запроса, секунды |
+| `ANAMNESIS_LLM_MIN_CONF` | `0.75` | Минимальная уверенность для опасных `UPDATE`/`DELETE` |
+| `ANAMNESIS_LLM_RELATION_MIN_CONF` | `0.5` | Минимальная уверенность отдельной связи |
+| `ANAMNESIS_LLM_CANDIDATES` | `8` | Максимум кандидатов, показываемых модели (1…30) |
+| `ANAMNESIS_LLM_DREAM_EVERY` | `86400` | Интервал фонового Dream, секунды; `0` выключает периодический запуск |
+| `ANAMNESIS_LLM_DREAM_BATCH` | `20` | Фактов одной темы в батче Dream (2…100) |
+| `ANAMNESIS_LLM_DREAM_MIN_CONF` | `0.8` | Порог для нового вывода/конфликта Dream |
+| `ANAMNESIS_LLM_MAX_ATTEMPTS` | `3` | Попыток задания очереди до статуса `error` (1…10) |
 
 Пример локального провайдера (URL и модель зависят от вашего сервера):
 
 ```bash
 # не храните реальный ключ в git; файл env — 600/640
-CONTEXTD_LLM_URL=http://127.0.0.1:8080/v1/chat/completions
-CONTEXTD_LLM_MODEL=local-instruct
-CONTEXTD_LLM_API_KEY=
-CONTEXTD_LLM_AUTO=1
-CONTEXTD_LLM_DREAM_EVERY=86400
+ANAMNESIS_LLM_URL=http://127.0.0.1:8080/v1/chat/completions
+ANAMNESIS_LLM_MODEL=local-instruct
+ANAMNESIS_LLM_API_KEY=
+ANAMNESIS_LLM_AUTO=1
+ANAMNESIS_LLM_DREAM_EVERY=86400
 ```
 
 `GET /llm/status` показывает `enabled`, `auto`, модель, счётчики очереди и
@@ -250,7 +250,7 @@ CONTEXTD_LLM_DREAM_EVERY=86400
 
 Новая запись уже сохранена обычным `/remember`; LLM не блокирует горячую
 запись. В очереди она получает задание `kind='consolidate'`. Worker собирает
-до `CONTEXTD_LLM_CANDIDATES` живых кандидатов того же типа (`fact`, `decision`,
+до `ANAMNESIS_LLM_CANDIDATES` живых кандидатов того же типа (`fact`, `decision`,
 `constraint`, `settings`): по теме, общим сущностям, существующим связям и
 векторным соседям. В модель уходят только `id`, тема, тип и текст кандидатов.
 
@@ -273,7 +273,7 @@ CONTEXTD_LLM_DREAM_EVERY=86400
 | Операция | Что делает код после проверки |
 |---|---|
 | `ADD` | Оставляет новую запись, старые не меняет. Разрешены проверенные связи `relations` |
-| `UPDATE` | Только если `confidence >= CONTEXTD_LLM_MIN_CONF` и есть живые `target_ids` из candidates: мягко погашает каждый target (`invalid_at`, `superseded_by=new`), ставит `supersedes(new → target)`, повышает revision новой записи |
+| `UPDATE` | Только если `confidence >= ANAMNESIS_LLM_MIN_CONF` и есть живые `target_ids` из candidates: мягко погашает каждый target (`invalid_at`, `superseded_by=new`), ставит `supersedes(new → target)`, повышает revision новой записи |
 | `DELETE` | Только при том же пороге. Мягко погашает **саму новую** запись, при наличии живого `keep_ids[0]` ставит `superseded_by` и связь `duplicate_of(new → keep)`. Старый факт не удаляется по выбору модели |
 | `NOOP` | Ничего не меняет |
 
@@ -311,7 +311,7 @@ CONTEXTD_LLM_DREAM_EVERY=86400
 | `err`, `started_at`, `finished_at` | Ошибка и тайминги |
 | `result` | Валидированный JSON-результат/решение для аудита (не сырой HTTP-ответ) |
 
-- При включённой LLM и `CONTEXTD_LLM_AUTO=1` эндпоинты `/remember`,
+- При включённой LLM и `ANAMNESIS_LLM_AUTO=1` эндпоинты `/remember`,
   `/remember_bulk` и успешный ingest ставят задание для действий `inserted`,
   `updated`, `superseded`, `semantic-supersede` и только для kind из
   `CONSOLIDATE_KINDS`. Внутренние вызовы (`_remember_one` из Dream, отката,
@@ -320,7 +320,7 @@ CONTEXTD_LLM_DREAM_EVERY=86400
 - Один worker (`_llm_worker`) забирает задания по одному, пишет `running` и
   увеличивает `tries`. При исключении провайдера/валидации задание
   возвращается в `new` с задержкой 5, 10, 20… секунд (максимум 300) до
-  `CONTEXTD_LLM_MAX_ATTEMPTS`, затем `error`. Успех — `done`, `result`.
+  `ANAMNESIS_LLM_MAX_ATTEMPTS`, затем `error`. Успех — `done`, `result`.
 - `llm_job` не заменяет `consolidation_log`: применённое изменение дополнительно
   пишется как `llm-add`, `llm-update`, `llm-delete`, `llm-dream`,
   `llm-dream`/`derived_from`, `conflict-resolve`.
@@ -335,12 +335,12 @@ CONTEXTD_LLM_DREAM_EVERY=86400
 ### Dream: фоновый синтез
 
 Dream — отдельный `kind='dream'` в той же очереди. Фоновый worker ставит его
-раз в `CONTEXTD_LLM_DREAM_EVERY` секунд после старта; `0` выключает только
+раз в `ANAMNESIS_LLM_DREAM_EVERY` секунд после старта; `0` выключает только
 периодичность, ручной `POST /llm/dream` остаётся.
 
 1. Выбирается тема, в которой минимум два живых факта типа `CONSOLIDATE_KINDS`.
    Темы обходятся по кругу (`llm_dream_topic_cursor`), внутри темы батч
-   сдвигается на `CONTEXTD_LLM_DREAM_BATCH` через offset в `meta`; это не даёт
+   сдвигается на `ANAMNESIS_LLM_DREAM_BATCH` через offset в `meta`; это не даёт
    каждый день видеть только первые записи. Курсор сдвигается **после**
    успешного применения, поэтому retry повторяет тот же батч.
 2. Модель видит только id, тему, тип и усечённый текст фактов этой темы и
@@ -365,7 +365,7 @@ Dream — отдельный `kind='dream'` в той же очереди. Фо�
 
 3. Код принимает только выводы:
    - с не менее чем **двумя различными** `evidence_ids` из этого батча;
-   - с `confidence >= CONTEXTD_LLM_DREAM_MIN_CONF`;
+   - с `confidence >= ANAMNESIS_LLM_DREAM_MIN_CONF`;
    - с допустимым `kind`, длиной и прошедшие обычный фильтр `_garbage`;
    - с уникальным текстом в пределах ответа.
 
@@ -393,10 +393,10 @@ Dream — отдельный `kind='dream'` в той же очереди. Фо�
   проверяет создание, запись и обход на отдельной PostgreSQL-базе.
 - **Совместимость `/recall`.** При `graph_w=0` графовый канал не выполняется
   вовсе, выдача и `channels` прежние (добавлено только поле `graph_hops: 0` в
-  элементы). По умолчанию `CONTEXTD_GRAPH_W=0`. Старый `/conflicts` по
+  элементы). По умолчанию `ANAMNESIS_GRAPH_W=0`. Старый `/conflicts` по
   умолчанию отдаёт открытые активные пары, но теперь это карточки
   `fact_conflict`, а ответ расширен полями `id/status/source/resolution/...`.
-- **Секреты.** `CONTEXTD_LLM_API_KEY` передаётся только в заголовке запроса и
+- **Секреты.** `ANAMNESIS_LLM_API_KEY` передаётся только в заголовке запроса и
   никогда не возвращается `/llm/status`, не пишется в `llm_job`/логи; ошибки
   провайдера не включают промпт/URL с query. Ключ всё же стоит держать в
   файле с правами 600/640, а сервис — за TLS-прокси.

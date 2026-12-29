@@ -8,22 +8,22 @@
 import asyncio
 import math
 
-import contextd
+import anamnesis
 
 
 def _vec(*main: float) -> list[float]:
-    vec = list(main) + [0.0] * (contextd.EMBED_DIM - len(main))
+    vec = list(main) + [0.0] * (anamnesis.EMBED_DIM - len(main))
     norm = math.sqrt(sum(x * x for x in vec)) or 1.0
     return [x / norm for x in vec]
 
 
 def _remember(text, **kw):
-    item = contextd.RememberIn(text=text, **kw)
-    return asyncio.run(contextd._remember_one(item, strict=False, embed=kw.get("embed", True)))
+    item = anamnesis.RememberIn(text=text, **kw)
+    return asyncio.run(anamnesis._remember_one(item, strict=False, embed=kw.get("embed", True)))
 
 
 def _count(sql, params=()):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         return con.execute(sql, params).fetchone()[0]
     finally:
@@ -31,13 +31,13 @@ def _count(sql, params=()):
 
 
 def test_maintenance_merges_semantic_duplicates(client, monkeypatch):
-    monkeypatch.setattr(contextd, "_vec_ready", True)
+    monkeypatch.setattr(anamnesis, "_vec_ready", True)
     same = _vec(1.0, 0.0, 0.0)
 
     async def fake_embed(text):
         return same
 
-    monkeypatch.setattr(contextd, "_embed", fake_embed)
+    monkeypatch.setattr(anamnesis, "_embed", fake_embed)
     a = _remember("Правило печати: первый слой проверять по юбке", kind="fact")
     b = _remember("Правило печати — первый слой проверять по юбке", kind="fact")
     # консолидация при записи могла уже слить их; если нет — сливает проход
@@ -57,7 +57,7 @@ def test_maintenance_expires_old_traces(client):
     r = client.post("/maintenance/run", params={"dry_run": False})
     assert r.status_code == 200, r.text
     assert r.json()["actions"]["expired"] >= 1, r.json()
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         row = con.execute("SELECT invalid_at FROM facts WHERE id=?",
                           (res["id"],)).fetchone()
@@ -69,7 +69,7 @@ def test_maintenance_expires_old_traces(client):
 def test_maintenance_cleans_hash_orphans(client):
     res = _remember("Факт, у которого потом удалим строку мимо API для проверки уборки",
                     kind="fact")
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("INSERT OR REPLACE INTO fact_hash(sha,fact_id,kind,created_at) "
                     "VALUES('orphan-sha', 999999, 'fact', '2026-01-01')")

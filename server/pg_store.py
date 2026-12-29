@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PostgreSQL/pgvector storage helpers for contextd.
+"""PostgreSQL/pgvector storage helpers for anamnesis.
 
 The service keeps the same HTTP API and application logic.  This module only
 supplies a small sqlite3-shaped connection wrapper (``execute`` returns a
@@ -22,7 +22,7 @@ PG_TEXT_CONFIG = "simple"
 # Версия формата лексического индекса PostgreSQL. Меняется вместе с
 # токенизатором/триггером; отсутствие или старое значение в meta запускает
 # идемпотентную пересборку fact_search при старте (включая схемы тенантов).
-PG_SEARCH_SCHEMA_VERSION = "3"
+PG_SEARCH_SCHEMA_VERSION = "4"
 
 _PG_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _PG_NORM_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
@@ -36,7 +36,7 @@ def pg_search_tokens(text: str) -> list[str]:
     частью слова.  PostgreSQL ``simple`` parser, наоборот, оставляет
     ``state.json``/``owner/date/link`` одной лексемой и сохраняет диакритику.
     Поэтому документ перед ``to_tsvector`` проходит
-    ``contextd_search_normalize`` (unaccent + lower + пунктуация → пробел),
+    ``anamnesis_search_normalize`` (unaccent + lower + пунктуация → пробел),
     а запрос режется этим же Python-нормализатором.  Для текста без
     Latin-диакритики результат совпадает с unicode61; ``unaccent`` также
     складывает ``ё``/``й``, что является осознанным расширением PG-поиска.
@@ -51,7 +51,7 @@ def pg_query_tokens(con, text: str) -> list[str]:
 
     Python-фолбэк ``pg_search_tokens`` полезен без соединения, но он не
     повторяет таблицу ``unaccent`` один в один (например, ``й``/``ß``/``ø``).
-    В рабочем PG-поиске поэтому спрашиваем ``contextd_search_normalize`` у
+    В рабочем PG-поиске поэтому спрашиваем ``anamnesis_search_normalize`` у
     самой БД и кешируем результат по (db_key, term): запрос и документ не
     могут разойтись.  Кеш короткий, как и остальные кеши поиска.
     """
@@ -64,7 +64,7 @@ def pg_query_tokens(con, text: str) -> list[str]:
     if hit and now - hit[0] < 300.0:
         return list(hit[1])
     row = con.execute(
-        "SELECT contextd_search_normalize(?) AS n", (raw,)).fetchone()
+        "SELECT anamnesis_search_normalize(?) AS n", (raw,)).fetchone()
     norm = str(row["n"] or "") if row else ""
     toks = tuple(norm.split())
     if len(_PG_NORM_CACHE) >= 4096:
@@ -714,7 +714,7 @@ CREATE INDEX IF NOT EXISTS ix_fact_vec_embedding ON fact_vec USING hnsw (embeddi
 """
 
 _PG_NORMALIZE_FN = """
-CREATE OR REPLACE FUNCTION contextd_search_normalize(raw text) RETURNS text
+CREATE OR REPLACE FUNCTION anamnesis_search_normalize(raw text) RETURNS text
 LANGUAGE sql STABLE STRICT PARALLEL SAFE AS $$
   SELECT btrim(regexp_replace(
       lower(public.unaccent(coalesce(raw, ''))),
@@ -723,7 +723,7 @@ $$;
 """
 
 _PG_SEARCH_FN = """
-CREATE OR REPLACE FUNCTION contextd_search_sync() RETURNS trigger
+CREATE OR REPLACE FUNCTION anamnesis_search_sync() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
   nt text; np text; ng text;
@@ -738,13 +738,13 @@ BEGIN
   -- токен: он занимает позицию и не даёт фразе склеить конец одного поля
   -- с началом другого.  Одинаковые sentinel-токены есть в документе у всех
   -- записей и не встречаются в запросах пользователя.
-  nt := contextd_search_normalize(coalesce(NEW.text, ''));
-  np := contextd_search_normalize(coalesce(NEW.topic, ''));
-  ng := contextd_search_normalize(coalesce(NEW.tags, ''));
+  nt := anamnesis_search_normalize(coalesce(NEW.text, ''));
+  np := anamnesis_search_normalize(coalesce(NEW.topic, ''));
+  ng := anamnesis_search_normalize(coalesce(NEW.tags, ''));
   norm := nt ||
-      ' contextdfieldboundary ' ||
+      ' anamnesisfieldboundary ' ||
       np ||
-      ' contextdfieldboundary ' ||
+      ' anamnesisfieldboundary ' ||
       ng;
   -- Длина документа для BM25 не включает служебные sentinel-токены:
   -- она должна остаться прежней (сумма слов трёх полей).
@@ -760,13 +760,13 @@ END
 $$;
 DROP TRIGGER IF EXISTS facts_search_ai ON facts;
 CREATE TRIGGER facts_search_ai AFTER INSERT ON facts
-  FOR EACH ROW EXECUTE FUNCTION contextd_search_sync();
+  FOR EACH ROW EXECUTE FUNCTION anamnesis_search_sync();
 DROP TRIGGER IF EXISTS facts_search_au ON facts;
 CREATE TRIGGER facts_search_au AFTER UPDATE OF text, topic, tags ON facts
-  FOR EACH ROW EXECUTE FUNCTION contextd_search_sync();
+  FOR EACH ROW EXECUTE FUNCTION anamnesis_search_sync();
 DROP TRIGGER IF EXISTS facts_search_ad ON facts;
 CREATE TRIGGER facts_search_ad AFTER DELETE ON facts
-  FOR EACH ROW EXECUTE FUNCTION contextd_search_sync();
+  FOR EACH ROW EXECUTE FUNCTION anamnesis_search_sync();
 """
 
 
@@ -864,14 +864,14 @@ def rebuild_pg_search(con: PgConnection) -> None:
     con.execute("TRUNCATE fact_search")
     con.execute(
         "INSERT INTO fact_search(fact_id, document, doc_len) "
-        "SELECT id, to_tsvector('simple', nt || ' contextdfieldboundary ' || np || "
-        "' contextdfieldboundary ' || ng), "
+        "SELECT id, to_tsvector('simple', nt || ' anamnesisfieldboundary ' || np || "
+        "' anamnesisfieldboundary ' || ng), "
         "CASE WHEN plain = '' THEN 0 "
         "ELSE length(plain) - length(replace(plain, ' ', '')) + 1 END "
         "FROM (SELECT id, nt, np, ng, btrim(nt || ' ' || np || ' ' || ng) AS plain "
-        "FROM (SELECT id, contextd_search_normalize(coalesce(text,'')) AS nt, "
-        "contextd_search_normalize(coalesce(topic,'')) AS np, "
-        "contextd_search_normalize(coalesce(tags,'')) AS ng FROM facts) p) s"
+        "FROM (SELECT id, anamnesis_search_normalize(coalesce(text,'')) AS nt, "
+        "anamnesis_search_normalize(coalesce(topic,'')) AS np, "
+        "anamnesis_search_normalize(coalesce(tags,'')) AS ng FROM facts) p) s"
     )
     con.execute(
         "INSERT INTO meta(key, value) VALUES('pg_search_schema', ?) "

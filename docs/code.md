@@ -70,9 +70,9 @@ Anamnesis умеет индексировать исходники и отвеч
   `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.ssh/*`, `.aws/credentials`,
   а также `.git/`, `node_modules/`, `vendor/`, `.venv/`, `build/`, `dist/`,
   `target/`, `__pycache__/` и т.п. Они попадают в `skipped` с причиной.
-- Лимиты по умолчанию: `CONTEXTD_CODE_MAX_FILE_BYTES=262144` (один файл),
-  `CONTEXTD_CODE_MAX_FILES=2000` (файлов за запрос),
-  `CONTEXTD_CODE_MAX_TOTAL_BYTES=16777216` (суммарно за запрос). Превышения —
+- Лимиты по умолчанию: `ANAMNESIS_CODE_MAX_FILE_BYTES=262144` (один файл),
+  `ANAMNESIS_CODE_MAX_FILES=2000` (файлов за запрос),
+  `ANAMNESIS_CODE_MAX_TOTAL_BYTES=16777216` (суммарно за запрос). Превышения —
   `413` или `skipped: too large`.
 - Индекс хранит полный текст разрешённых файлов в `code_file.content`: без
   него нельзя вернуть snippet определения. Бэкапы БД теперь
@@ -193,14 +193,14 @@ callgraph/impact — 4, `limit` impact — 500.
 
 ## MCP
 
-В `contextd_mcp.py` добавлены инструменты:
+В `anamnesis_mcp.py` добавлены инструменты:
 
 - `code_index` — отправить файлы в индекс (`repo`, `files[{path,text}]`, `prune`, `force`).
 - `code_navigate` — единая навигация: `repos`, `status`, `search`, `outline`,
   `definition`, `symbol`, `references`, `callgraph`, `impact`, `context`.
 - `platform_whoami` — показать тенанта/роль/скоупы текущего токена.
 
-Инструменты не обходят авторизацию: MCP использует `CONTEXTD_TOKEN` и обычный
+Инструменты не обходят авторизацию: MCP использует `ANAMNESIS_TOKEN` и обычный
 HTTP API, поэтому для клиента тенанта задайте его токен.
 
 ## Ограничения и развитие

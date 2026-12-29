@@ -14,7 +14,7 @@
   4. кеш фраз живёт по тому же TTL и не путает базы;
   5. канал действительно двигает иглу в выдаче, а `rare_w=0` его выключает.
 """
-import contextd
+import anamnesis
 
 _Q = ("INSERT INTO facts(topic,kind,text,created_at,updated_at,valid_from,priority) "
       "VALUES('test','fact',?,'2026-12-01T00:00:00+00:00','2026-12-01T00:00:00+00:00',"
@@ -25,20 +25,20 @@ def _reset(con) -> None:
     con.execute("DELETE FROM facts")
     con.execute("INSERT INTO facts_fts(facts_fts) VALUES('rebuild')")
     con.commit()
-    contextd._DF_CACHE.clear()
-    contextd._DF_TOTAL.clear()
-    contextd._PHRASE_DF.clear()
+    anamnesis._DF_CACHE.clear()
+    anamnesis._DF_TOTAL.clear()
+    anamnesis._PHRASE_DF.clear()
 
 
 def _rebuild(con) -> None:
     con.execute("INSERT INTO facts_fts(facts_fts) VALUES('rebuild')")
     con.commit()
-    contextd._PHRASE_DF.clear()
+    anamnesis._PHRASE_DF.clear()
 
 
 def test_phrase_df_measures_whole_term_not_words(client):
     """`validate_model_spec` редок целиком, хотя каждое слово обычное."""
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         _reset(con)
         for i in range(300):
@@ -47,37 +47,37 @@ def test_phrase_df_measures_whole_term_not_words(client):
             con.execute(_Q, (f"validate_model_spec ловит ошибку {i}",))
         _rebuild(con)
 
-        assert contextd._phrase_df(con, "validate model spec") == 6
-        assert contextd._term_df(con, "model") == 306
+        assert anamnesis._phrase_df(con, "validate model spec") == 6
+        assert anamnesis._term_df(con, "model") == 306
 
-        rare = contextd._rare_terms("что сказано про validate_model_spec", con, 10)
+        rare = anamnesis._rare_terms("что сказано про validate_model_spec", con, 10)
         assert "validate model spec" in rare, rare
     finally:
         con.close()
 
 
 def test_frequent_term_and_service_words_not_rare(client):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         _reset(con)
         for i in range(300):
             con.execute(_Q, (f"порт наполнитель запись {i}",))
         _rebuild(con)
-        rare = contextd._rare_terms("напомни что сказано про порт", con, 10)
+        rare = anamnesis._rare_terms("напомни что сказано про порт", con, 10)
         assert rare == [], f"служебное слово и частый терм попали в канал: {rare}"
     finally:
         con.close()
 
 
 def test_threshold_filters_by_count(client):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         _reset(con)
         for i in range(6):
             con.execute(_Q, (f"sketch.arc.three_poi вызов {i}",))
         _rebuild(con)
-        assert "sketch arc three poi" in contextd._rare_terms("sketch.arc.three_poi", con, 10)
-        assert contextd._rare_terms("sketch.arc.three_poi", con, 3) == [], (
+        assert "sketch arc three poi" in anamnesis._rare_terms("sketch.arc.three_poi", con, 10)
+        assert anamnesis._rare_terms("sketch.arc.three_poi", con, 3) == [], (
             "шесть записей выше порога 3 — канал должен молчать"
         )
     finally:
@@ -87,17 +87,17 @@ def test_threshold_filters_by_count(client):
 def test_phrase_cache_isolated_between_databases(client, tmp_path):
     """Частота фразы из базы A не должна применяться к базе B."""
     import sqlite3
-    a = contextd._conn()
+    a = anamnesis._conn()
     b = sqlite3.connect(str(tmp_path / "other.db"))
     try:
-        b.executescript(contextd.SCHEMA)
+        b.executescript(anamnesis.SCHEMA)
         _reset(a)
         for i in range(4):
             a.execute(_Q, (f"custom_key_alpha строка {i}",))
         _rebuild(a)
-        contextd._PHRASE_DF.clear()
-        assert contextd._phrase_df(a, "custom key alpha") == 4
-        assert contextd._phrase_df(b, "custom key alpha") == 0
+        anamnesis._PHRASE_DF.clear()
+        assert anamnesis._phrase_df(a, "custom key alpha") == 4
+        assert anamnesis._phrase_df(b, "custom key alpha") == 0
     finally:
         a.close()
         b.close()
@@ -105,7 +105,7 @@ def test_phrase_cache_isolated_between_databases(client, tmp_path):
 
 def test_channel_lifts_needle_and_switch_off(client):
     """Игла с редким фразовым термином — первая; при `rare_w=0` канал молчит."""
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         for i in range(300):
             con.execute(_Q, (f"что сказано про порт и наполнитель, раздел {i}",))

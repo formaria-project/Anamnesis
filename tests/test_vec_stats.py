@@ -6,12 +6,12 @@
 import sqlite3
 import struct
 
-import contextd
+import anamnesis
 
 
 def _put_vector(fid: int, dim: int | None = None) -> None:
-    dim = dim or contextd.EMBED_DIM
-    con = contextd._conn()
+    dim = dim or anamnesis.EMBED_DIM
+    con = anamnesis._conn()
     try:
         con.execute("INSERT INTO facts(topic,kind,text,created_at,updated_at,valid_from)"
                     " VALUES('t','fact',?, '2026-12-10','2026-12-10','2026-12-10')",
@@ -27,7 +27,7 @@ def _put_vector(fid: int, dim: int | None = None) -> None:
 
 def test_vec_stats_counts_rows_and_facts(client):
     fid = _put_vector(1)
-    stats = contextd._vec_stats()
+    stats = anamnesis._vec_stats()
     assert stats["rows"] >= 1
     assert stats["facts"] >= 1
     assert stats["orphans"] == 0, stats
@@ -35,19 +35,19 @@ def test_vec_stats_counts_rows_and_facts(client):
 
 def test_vec_stats_sees_orphan_after_direct_delete(client):
     fid = _put_vector(2)
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("DELETE FROM facts WHERE id=?", (fid,))
         con.commit()
     finally:
         con.close()
-    stats = contextd._vec_stats()
+    stats = anamnesis._vec_stats()
     assert stats["orphans"] >= 1, stats
 
 
 def test_health_matches_vec_stats(client):
     _put_vector(3)
     h = client.get("/health").json()
-    stats = contextd._vec_stats()
+    stats = anamnesis._vec_stats()
     assert h["vec_rows"] == stats["rows"], (h["vec_rows"], stats)
     assert h["vec_orphans"] == stats["orphans"], (h["vec_orphans"], stats)

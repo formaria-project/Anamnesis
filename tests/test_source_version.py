@@ -11,7 +11,7 @@
 одного файла не трогает другие."""
 import asyncio
 
-import contextd
+import anamnesis
 
 PATH_A = "C:/skills/alpha/SKILL.md"
 PATH_B = "C:/skills/beta/SKILL.md"
@@ -43,7 +43,7 @@ def _live(client, path):
 
 
 def _all_rows(text_part):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         return [dict(r) for r in con.execute(
             "SELECT id, text, invalid_at, superseded_by, pinned, hits, source_hash "
@@ -77,7 +77,7 @@ def test_stable_chunk_keeps_id_and_counters(client):
                                          (STABLE, 40, {"pinned": True})])
     before = _all_rows("Этот раздел не менялся")
     assert before and before[0]["pinned"] == 1
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("UPDATE facts SET hits=7 WHERE id=?", (before[0]["id"],))
         con.commit()
@@ -95,7 +95,7 @@ def test_stable_chunk_keeps_id_and_counters(client):
 def test_changed_chunk_carries_pinned_and_hits(client):
     _version(client, PATH_A, "hash-v1", [(f"U: {V1_A}", 1, {"pinned": True})])
     before = _all_rows("версия один")[0]
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("UPDATE facts SET hits=5 WHERE id=?", (before["id"],))
         con.commit()

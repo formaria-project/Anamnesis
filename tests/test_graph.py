@@ -1,12 +1,12 @@
 """Типизированный граф знаний: узлы/рёбра, обход, сигнал recall, конфликты."""
 import asyncio
 
-import contextd
+import anamnesis
 
 
 def _remember(text, **kw):
-    item = contextd.RememberIn(text=text, **kw)
-    return asyncio.run(contextd._remember_one(item, strict=False,
+    item = anamnesis.RememberIn(text=text, **kw)
+    return asyncio.run(anamnesis._remember_one(item, strict=False,
                                               embed=kw.get("embed", False)))
 
 
@@ -131,7 +131,7 @@ def test_conflict_object_resolution_soft_invalidates_loser(client):
                            json={"action": "keep_a", "note": "верен порт A"}).json()
     assert resolved["ok"] and resolved["winner_id"] == a["id"]
     assert resolved["loser_id"] == b["id"]
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         old = con.execute("SELECT invalid_at,superseded_by FROM facts WHERE id=?",
                           (b["id"],)).fetchone()
@@ -156,7 +156,7 @@ def test_conflict_object_resolution_soft_invalidates_loser(client):
 def test_graph_backfill_and_forget_cleanup(client):
     fid = _remember("Резервный узел BackfillNode 203.0.113.7 используется для проверки",
                     topic="graph/backfill", kind="fact")["id"]
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         con.execute("DELETE FROM graph_edge")
         con.execute("DELETE FROM graph_node")
@@ -176,9 +176,9 @@ def test_graph_backfill_and_forget_cleanup(client):
 
 
 def test_mcp_memory_graph_tool_dispatches(monkeypatch):
-    import contextd_mcp
+    import anamnesis_mcp
 
-    names = {tool["name"] for tool in contextd_mcp.TOOLS}
+    names = {tool["name"] for tool in anamnesis_mcp.TOOLS}
     assert "memory_graph" in names
     calls = []
 
@@ -186,14 +186,14 @@ def test_mcp_memory_graph_tool_dispatches(monkeypatch):
         calls.append((method, path, params))
         return {"ok": True, "found": True}
 
-    monkeypatch.setattr(contextd_mcp, "_call", fake_call)
-    out = contextd_mcp._dispatch("memory_graph", {
+    monkeypatch.setattr(anamnesis_mcp, "_call", fake_call)
+    out = anamnesis_mcp._dispatch("memory_graph", {
         "action": "path", "src": 3, "dst": 9, "hops": 2, "directed": True})
     assert '"found":true' in out
     assert calls[-1][0] == "GET" and calls[-1][1] == "/graph/path"
     assert calls[-1][2]["src"] == 3 and calls[-1][2]["dst"] == 9
     assert calls[-1][2]["max_hops"] == 2 and calls[-1][2]["directed"] == "true"
-    contextd_mcp._dispatch("memory_graph", {"action": "search", "query": "Nova",
+    anamnesis_mcp._dispatch("memory_graph", {"action": "search", "query": "Nova",
                                             "kind": "service", "limit": 5})
     assert calls[-1][1] == "/graph/search"
     assert calls[-1][2] == {"q": "Nova", "limit": 5, "kind": "service"}

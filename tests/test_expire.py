@@ -4,7 +4,7 @@ TTL в схеме был, но `reasoning`/`tool`/`code` его не получ�
 росло вечно. Срок ставится новым записям при вставке, старым — только явным
 `/expire`, и `expire` по умолчанию ничего не пишет.
 """
-import contextd
+import anamnesis
 
 
 def _rows(mod, kind, n=1):

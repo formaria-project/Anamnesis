@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# contextd helper for an Anamnesis server.
+# anamnesis helper for an Anamnesis server.
 # Usage: ctx.sh health | recall <q> [limit] | remember <text> [topic] [kind] | reindex
 set -u
 

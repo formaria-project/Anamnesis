@@ -10,7 +10,7 @@
  *
  * const client = new AnamnesisClient({
  *   baseUrl: "http://127.0.0.1:8090",
- *   token: process.env.CONTEXTD_TOKEN,
+ *   token: process.env.ANAMNESIS_TOKEN,
  * });
  * await client.remember("PSU450 тянет одну карту ~180 Вт", {
  *   topic: "infra/power", kind: "constraint",

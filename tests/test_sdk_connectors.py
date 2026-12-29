@@ -81,7 +81,7 @@ def test_collect_returns_sorted_posix_files_with_utf8_text(tmp_path):
         "src/b.py": "# привет\nprint('ёж')\n",
         "src/a.ts": "export const x = 1;\n",
         "README.md": "# Документация\n",
-        "deploy/config.yml": "service: contextd\n",
+        "deploy/config.yml": "service: anamnesis\n",
         "data.json": '{"ok": true}\n',
         "app.jsx": "export default function App() { return null; }\n",
         "deep/nested/main.go": "package main\n",

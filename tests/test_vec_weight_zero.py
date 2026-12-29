@@ -6,7 +6,7 @@
     Р»РµРєСЃРёС‡РµСЃРєРёРµ С…РёС‚С‹ (Р·Р°РјРµСЂ РЅР° 220 РєРµР№СЃР°С…: 152 РїРѕРїР°РґР°РЅРёСЏ РїСЂРѕС‚РёРІ 158 Р±РµР· РІРµРєС‚РѕСЂР°).
 """
 
-import contextd
+import anamnesis
 
 
 def _seed(client, texts):
@@ -24,7 +24,7 @@ def test_vec_w_zero_does_not_call_embedder(client, monkeypatch):
         calls.append(text)
         raise AssertionError("СЌРјР±РµРґРґРёРЅРі РїСЂРё vec_w=0 РЅРµ РЅСѓР¶РµРЅ")
 
-    monkeypatch.setattr(contextd, "_embed", boom)
+    monkeypatch.setattr(anamnesis, "_embed", boom)
     r = client.get("/recall", params={"q": "РµР¶РёРєРё", "vec_w": 0, "fts_w": 1,
                                       "ent_w": 0, "track_hits": "false"})
     assert r.status_code == 200, r.text
@@ -40,8 +40,8 @@ def test_vec_w_positive_still_embeds(client, monkeypatch):
         calls.append(text)
         return [0.0] * 1024
 
-    monkeypatch.setattr(contextd, "_embed", fake_embed)
-    monkeypatch.setattr(contextd, "_vec_ready", False)
+    monkeypatch.setattr(anamnesis, "_embed", fake_embed)
+    monkeypatch.setattr(anamnesis, "_vec_ready", False)
     r = client.get("/recall", params={"q": "СЃСѓСЃР»РёРєРё", "vec_w": 0.5, "fts_w": 1,
                                       "ent_w": 0, "track_hits": "false"})
     assert r.status_code == 200, r.text

@@ -7,10 +7,10 @@
 from __future__ import annotations
 
 import io
+import importlib.util
 import json
 import pathlib
 import socket
-import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -18,9 +18,15 @@ import urllib.request
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "sdk" / "python"))
 
-from anamnesis import AnamnesisClient, AnamnesisError  # noqa: E402
+# Серверный модуль и Python SDK называются одинаково; в общем pytest-процессе
+# `anamnesis` уже занят сервером (см. conftest.py). Загружаем SDK по пути.
+_spec = importlib.util.spec_from_file_location(
+    "anamnesis_sdk", ROOT / "sdk" / "python" / "anamnesis.py")
+_sdk = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_sdk)
+AnamnesisClient = _sdk.AnamnesisClient
+AnamnesisError = _sdk.AnamnesisError
 
 TOKEN = "test-secret-token-0123456789"
 BASE = "http://127.0.0.1:8090"

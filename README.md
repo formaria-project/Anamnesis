@@ -21,12 +21,12 @@ LLM is optional.
 
 | Mode | Who it is for | How it works |
 |---|---|---|
-| **Standalone / local** | one user or one agent | one store and one legacy token, `CONTEXTD_TOKEN`; SQLite by default, or PostgreSQL |
+| **Standalone / local** | one user or one agent | one store and one legacy token, `ANAMNESIS_TOKEN`; SQLite by default, or PostgreSQL |
 | **Team** | several people and shared spaces | personal profile stores `u_<profile>` and shared team stores `t_<team>`; the `X-Context-Team` header selects a team store for one request |
 
 | Backend | Role | What it provides |
 |---|---|---|
-| **SQLite** | default and rollback path | one file (`CONTEXTD_DB`) plus per-tenant files in `CONTEXTD_TENANT_DIR`; optional vectors via `sqlite-vec`; no separate server |
+| **SQLite** | default and rollback path | one file (`ANAMNESIS_DB`) plus per-tenant files in `ANAMNESIS_TENANT_DIR`; optional vectors via `sqlite-vec`; no separate server |
 | **PostgreSQL 16 + pgvector** | production backend | `tsvector` full-text search and `pgvector` HNSW vectors; a separate schema per tenant/store; requires the `vector` and `unaccent` extensions |
 
 One request uses exactly one store — personal or a chosen team. Results from
@@ -46,9 +46,9 @@ backend comparison see [postgres.md](docs/postgres.md).
   `budget` and `dropped`.
 - **Memory without prompt-cache invalidation.** The `pre_llm_call` hook inserts
   retrieved memory into the user message, not into the system prompt.
-- **Works without an LLM.** `CONTEXTD_LLM_URL` and `CONTEXTD_LLM_MODEL` are
+- **Works without an LLM.** `ANAMNESIS_LLM_URL` and `ANAMNESIS_LLM_MODEL` are
   unset by default, so no external LLM requests are made. Embeddings are
-  optional too: without `CONTEXTD_EMBED_URL`, lexical and entity channels keep
+  optional too: without `ANAMNESIS_EMBED_URL`, lexical and entity channels keep
   working.
 - **Physical isolation for profiles and teams.** Each profile and team has its
   own SQLite file or PostgreSQL schema. Token scopes and the role of a team
@@ -65,30 +65,30 @@ python3 -m venv .venv
 pip install -r requirements.txt
 mkdir -p data
 
-export CONTEXTD_BACKEND=sqlite
-export CONTEXTD_DB="$PWD/data/context.db"
-export CONTEXTD_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export ANAMNESIS_BACKEND=sqlite
+export ANAMNESIS_DB="$PWD/data/context.db"
+export ANAMNESIS_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 
-uvicorn --app-dir server contextd:app --host 127.0.0.1 --port 8090
+uvicorn --app-dir server anamnesis:app --host 127.0.0.1 --port 8090
 ```
 
-In another terminal, with the same `CONTEXTD_TOKEN` exported:
+In another terminal, with the same `ANAMNESIS_TOKEN` exported:
 
 ```bash
 curl -s http://127.0.0.1:8090/health
 
 curl -s -X POST http://127.0.0.1:8090/remember \
-  -H "X-Context-Token: $CONTEXTD_TOKEN" -H 'Content-Type: application/json' \
+  -H "X-Context-Token: $ANAMNESIS_TOKEN" -H 'Content-Type: application/json' \
   -d '{"topic":"project/queue","kind":"decision","text":"The order queue uses at-least-once delivery."}'
 
 curl -s -G http://127.0.0.1:8090/recall \
-  -H "X-Context-Token: $CONTEXTD_TOKEN" \
+  -H "X-Context-Token: $ANAMNESIS_TOKEN" \
   --data-urlencode 'q=order queue delivery' --data-urlencode 'budget=500'
 ```
 
 `/recall` returns `items`, the assembled `context`, and metrics such as
 `tokens_est`, `budget` and `dropped`. OpenAPI documentation is served at
-`http://127.0.0.1:8090/docs` and `/openapi.json`. `CONTEXTD_TOKEN` is the root
+`http://127.0.0.1:8090/docs` and `/openapi.json`. `ANAMNESIS_TOKEN` is the root
 (legacy) token: set it on any public address, because an empty token disables
 checks and is intended only for a local test instance.
 
@@ -99,9 +99,9 @@ is in [`deploy/postgres.compose.yml`](deploy/postgres.compose.yml); it publishes
 the port only on `127.0.0.1:5433`.
 
 ```bash
-export CONTEXTD_BACKEND=postgres
-export CONTEXTD_PG_DSN='postgresql://contextd:CHANGE_ME@127.0.0.1:5433/contextd'
-export CONTEXTD_TOKEN='CHANGE_ME'
+export ANAMNESIS_BACKEND=postgres
+export ANAMNESIS_PG_DSN='postgresql://anamnesis:CHANGE_ME@127.0.0.1:5433/anamnesis'
+export ANAMNESIS_TOKEN='CHANGE_ME'
 # Run the same uvicorn command as above.
 ```
 
@@ -109,13 +109,13 @@ To move an existing SQLite database, take a consistent snapshot first and run
 the migrator against an **empty target database only**:
 
 ```bash
-CONTEXTD_PG_DSN="$CONTEXTD_PG_DSN" python scripts/migrate_sqlite_to_pg.py \
+ANAMNESIS_PG_DSN="$ANAMNESIS_PG_DSN" python scripts/migrate_sqlite_to_pg.py \
   --sqlite data/context.db
 ```
 
 Never point the migrator or tests at a production database. Systemd examples
-are in [`deploy/contextd.service`](deploy/contextd.service) and
-[`deploy/contextd.env.example`](deploy/contextd.env.example); the schema, search
+are in [`deploy/anamnesis.service`](deploy/anamnesis.service) and
+[`deploy/anamnesis.env.example`](deploy/anamnesis.env.example); the schema, search
 settings and tenant details are in [docs/postgres.md](docs/postgres.md).
 
 ## Example: write, update, recall within budget
@@ -152,13 +152,13 @@ and the absence of an embedder. Details and caveats:
 ## Team mode in one screen
 
 Team mode is the same server with profiles, teams and platform tokens. The
-legacy `CONTEXTD_TOKEN` acts as root for administration; the full model,
+legacy `ANAMNESIS_TOKEN` acts as root for administration; the full model,
 membership rules and error codes are in [docs/teamwork.md](docs/teamwork.md) and
 [docs/platform.md](docs/platform.md). Tokens are shown once — save the value.
 
 ```bash
 export ANAMNESIS_URL=http://127.0.0.1:8090
-ROOT_TOKEN="$CONTEXTD_TOKEN"   # the instance's legacy root token
+ROOT_TOKEN="$ANAMNESIS_TOKEN"   # the instance's legacy root token
 
 # 1. Team acme and its shared store t_acme.
 curl -s -X POST "$ANAMNESIS_URL/platform/teams" \
@@ -198,8 +198,8 @@ to separate audiences, create another team. API tables, roles and limits are in
 |---|---|
 | **HTTP API** | `curl` or any HTTP client; OpenAPI at `/docs` and `/openapi.json`; endpoint reference in [docs/api.md](docs/api.md) |
 | **Python / JavaScript SDK** | dependency-free clients in [`sdk/python/`](sdk/python) and [`sdk/javascript/`](sdk/javascript); reference and connector API in [sdk/README.md](sdk/README.md) |
-| **`pre_llm_call` hook** | [`clients/contextd_hook.py`](clients/contextd_hook.py) reads a hook event from stdin, calls `POST /recall_hook` and returns a `context` block for the user message; see [docs/ingestion.md](docs/ingestion.md) |
-| **stdio MCP server** | `python server/contextd_mcp.py`; set `CONTEXTD_URL`, `CONTEXTD_TOKEN` and optionally `CONTEXTD_TEAM`; see [docs/ingestion.md](docs/ingestion.md) |
+| **`pre_llm_call` hook** | [`clients/anamnesis_hook.py`](clients/anamnesis_hook.py) reads a hook event from stdin, calls `POST /recall_hook` and returns a `context` block for the user message; see [docs/ingestion.md](docs/ingestion.md) |
+| **stdio MCP server** | `python server/anamnesis_mcp.py`; set `ANAMNESIS_URL`, `ANAMNESIS_TOKEN` and optionally `ANAMNESIS_TEAM`; see [docs/ingestion.md](docs/ingestion.md) |
 | **CLI helpers** | [`clients/ctx.sh`](clients/ctx.sh), [`scripts/ctx.py`](scripts/ctx.py) and [`scripts/ctx_memfs.py`](scripts/ctx_memfs.py); read `~/.anamnesis.env` or environment variables |
 | **Batch and connectors** | `POST /ingest` queues batches for the in-process worker; `POST /source/version` publishes versioned chunks; document and code connectors live in the SDKs; see [docs/ingestion.md](docs/ingestion.md) |
 | **DSH auto-ingest plugin** | [`clients/dsh/ctxagent-auto-ingest/`](clients/dsh/ctxagent-auto-ingest/README.md): a DSH Host plugin that waits for a completed `turn/end` and sends the new session messages to `POST /ingest`; the generic client-plugin contract is in [docs/api.md](docs/api.md#клиентский-плагин-запись-после-завершения-ответа) |
@@ -218,7 +218,7 @@ sys.path.insert(0, "sdk/python")
 
 from anamnesis import AnamnesisClient
 
-client = AnamnesisClient("http://127.0.0.1:8090", token=os.environ["CONTEXTD_TOKEN"])
+client = AnamnesisClient("http://127.0.0.1:8090", token=os.environ["ANAMNESIS_TOKEN"])
 client.remember("The order queue uses at-least-once delivery.", topic="project/queue", kind="decision")
 print(client.recall("order queue delivery", budget=500)["context"])
 ```
@@ -231,26 +231,26 @@ The main environment variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `CONTEXTD_BACKEND` | `sqlite` | Storage backend: `sqlite` or `postgres` |
-| `CONTEXTD_DB` | `/srv/contextd/context.db` | SQLite database path (ignored in PostgreSQL mode) |
-| `CONTEXTD_PG_DSN` | — | PostgreSQL connection string |
-| `CONTEXTD_TOKEN` | — | Root/legacy token for `X-Context-Token` or `Authorization: Bearer`; empty disables checks (local/test only) |
-| `CONTEXTD_TENANT_DIR` | `<directory of CONTEXTD_DB>/tenants` | SQLite directory for named tenants and profile/team stores (`u_*.db`, `t_*.db`); in PostgreSQL stores use schemas `tenant_<store>` (`tenant_u_alice`, `tenant_t_acme`) and this variable is not used |
-| `CONTEXTD_EMBED_URL` | — | OpenAI-compatible `/v1/embeddings` endpoint; without it no embeddings are computed. Process-wide: shared by all stores (default, named tenants, profile/team stores) |
-| `CONTEXTD_EMBED_MODEL`, `CONTEXTD_EMBED_DIM` | `bge-m3`, `1024` | Embedding model and dimension. Process-wide and shared by all stores; for a different model run a separate Anamnesis instance with its own env and database. Changing the model in an existing store requires `POST /reindex?force=true` |
-| `CONTEXTD_BUDGET` | `800` | Default token budget |
-| `CONTEXTD_GRAPH_W` | `0` | Weight of the graph signal in recall; `0` disables it |
-| `CONTEXTD_LLM_URL`, `CONTEXTD_LLM_MODEL` | — | OpenAI-compatible chat endpoint and model; both unset means LLM is off |
-| `CONTEXTD_LLM_API_KEY` | — | Optional provider API key |
-| `CONTEXTD_CODE_MAX_FILE_BYTES` | `262144` | Per-file limit for code indexing |
+| `ANAMNESIS_BACKEND` | `sqlite` | Storage backend: `sqlite` or `postgres` |
+| `ANAMNESIS_DB` | `/srv/anamnesis/context.db` | SQLite database path (ignored in PostgreSQL mode) |
+| `ANAMNESIS_PG_DSN` | — | PostgreSQL connection string |
+| `ANAMNESIS_TOKEN` | — | Root/legacy token for `X-Context-Token` or `Authorization: Bearer`; empty disables checks (local/test only) |
+| `ANAMNESIS_TENANT_DIR` | `<directory of ANAMNESIS_DB>/tenants` | SQLite directory for named tenants and profile/team stores (`u_*.db`, `t_*.db`); in PostgreSQL stores use schemas `tenant_<store>` (`tenant_u_alice`, `tenant_t_acme`) and this variable is not used |
+| `ANAMNESIS_EMBED_URL` | — | OpenAI-compatible `/v1/embeddings` endpoint; without it no embeddings are computed. Process-wide: shared by all stores (default, named tenants, profile/team stores) |
+| `ANAMNESIS_EMBED_MODEL`, `ANAMNESIS_EMBED_DIM` | `bge-m3`, `1024` | Embedding model and dimension. Process-wide and shared by all stores; for a different model run a separate Anamnesis instance with its own env and database. Changing the model in an existing store requires `POST /reindex?force=true` |
+| `ANAMNESIS_BUDGET` | `800` | Default token budget |
+| `ANAMNESIS_GRAPH_W` | `0` | Weight of the graph signal in recall; `0` disables it |
+| `ANAMNESIS_LLM_URL`, `ANAMNESIS_LLM_MODEL` | — | OpenAI-compatible chat endpoint and model; both unset means LLM is off |
+| `ANAMNESIS_LLM_API_KEY` | — | Optional provider API key |
+| `ANAMNESIS_CODE_MAX_FILE_BYTES` | `262144` | Per-file limit for code indexing |
 
-The full list is in [`server/contextd.py`](server/contextd.py). Keep secrets in
+The full list is in [`server/anamnesis.py`](server/anamnesis.py). Keep secrets in
 an environment file outside the repository and set restrictive permissions.
-An empty `CONTEXTD_TOKEN` disables token checks; the service then refuses to
+An empty `ANAMNESIS_TOKEN` disables token checks; the service then refuses to
 start with a non-loopback `--host` and is intended only for tests or local use.
 For remote access, use a TLS-terminating reverse proxy or a private network.
-LLM consolidation and dream are disabled until both `CONTEXTD_LLM_URL` and
-`CONTEXTD_LLM_MODEL` are set.
+LLM consolidation and dream are disabled until both `ANAMNESIS_LLM_URL` and
+`ANAMNESIS_LLM_MODEL` are set.
 
 ## Project layout
 
@@ -296,7 +296,7 @@ node sdk/javascript/test.mjs
 ```
 
 `pytest -q` covers SQLite; `tests/test_postgres_backend.py` is skipped without
-`CONTEXTD_BACKEND=postgres` and `CONTEXTD_TEST_PG_DSN`. The CI workflow
+`ANAMNESIS_BACKEND=postgres` and `ANAMNESIS_TEST_PG_DSN`. The CI workflow
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) defines two jobs: `test`
 (compile check, SQLite pytest, JavaScript SDK tests) and `postgres` (five
 PostgreSQL modules on a disposable `pgvector/pgvector:pg16` database). A local
@@ -304,9 +304,9 @@ equivalent of the PostgreSQL job needs a **fresh disposable** database whose
 name contains `test`:
 
 ```bash
-export CONTEXTD_BACKEND=postgres
-export CONTEXTD_PG_DSN='postgresql://contextd:***@127.0.0.1:5433/contextd_test'
-export CONTEXTD_TEST_PG_DSN="$CONTEXTD_PG_DSN"
+export ANAMNESIS_BACKEND=postgres
+export ANAMNESIS_PG_DSN='postgresql://anamnesis:***@127.0.0.1:5433/anamnesis_test'
+export ANAMNESIS_TEST_PG_DSN="$ANAMNESIS_PG_DSN"
 
 pytest -q tests/test_postgres_backend.py tests/test_profile_timeline.py \
   tests/test_memfs.py tests/test_platform.py tests/test_teams.py

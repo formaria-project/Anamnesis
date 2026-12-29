@@ -9,23 +9,23 @@ contradicts (похожий смысл, разные числа) и manual (по
 import asyncio
 import math
 
-import contextd
+import anamnesis
 
 
 def _vec(*main: float) -> list[float]:
-    vec = list(main) + [0.0] * (contextd.EMBED_DIM - len(main))
+    vec = list(main) + [0.0] * (anamnesis.EMBED_DIM - len(main))
     norm = math.sqrt(sum(x * x for x in vec)) or 1.0
     return [x / norm for x in vec]
 
 
 def _remember(text, **kw):
-    item = contextd.RememberIn(text=text, **kw)
-    return asyncio.run(contextd._remember_one(item, strict=False,
+    item = anamnesis.RememberIn(text=text, **kw)
+    return asyncio.run(anamnesis._remember_one(item, strict=False,
                                               embed=kw.get("embed", True)))
 
 
 def _links(src=None, dst=None, kind=None):
-    con = contextd._conn()
+    con = anamnesis._conn()
     try:
         sql = "SELECT * FROM fact_link WHERE invalid_at IS NULL"
         params = []
@@ -44,9 +44,9 @@ def _links(src=None, dst=None, kind=None):
 
 
 def test_shared_entities_create_related_link(client):
-    a = _remember("Сервер 192.0.2.10 держит память contextd на диске DISK1",
+    a = _remember("Сервер 192.0.2.10 держит память anamnesis на диске DISK1",
                   kind="fact", topic="infra/server")
-    b = _remember("На 192.0.2.10 диск DISK1 — единственный быстрый для contextd",
+    b = _remember("На 192.0.2.10 диск DISK1 — единственный быстрый для anamnesis",
                   kind="fact", topic="infra/server")
     links = _links()
     assert links, "факты с общими редкими сущностями должны быть связаны"
@@ -72,13 +72,13 @@ def test_rest_endpoints_related_and_links(client):
 
 
 def test_supersede_link_created(client, monkeypatch):
-    monkeypatch.setattr(contextd, "_vec_ready", True)
+    monkeypatch.setattr(anamnesis, "_vec_ready", True)
     old_v, new_v = _vec(1.0, 0.0), _vec(0.97, 0.05)
 
     async def fake_embed(text):
         return old_v if "45" in text else new_v
 
-    monkeypatch.setattr(contextd, "_embed", fake_embed)
+    monkeypatch.setattr(anamnesis, "_embed", fake_embed)
     a = _remember("Порог нависания 45 градусов для PLA", kind="settings",
                   topic="print/profile")
     b = _remember("Порог нависания 50 градусов для PLA", kind="settings",
@@ -89,13 +89,13 @@ def test_supersede_link_created(client, monkeypatch):
 
 
 def test_conflicts_detects_different_values(client, monkeypatch):
-    monkeypatch.setattr(contextd, "_vec_ready", True)
+    monkeypatch.setattr(anamnesis, "_vec_ready", True)
     near = _vec(1.0, 0.02)
 
     async def fake_embed(text):
         return near
 
-    monkeypatch.setattr(contextd, "_embed", fake_embed)
+    monkeypatch.setattr(anamnesis, "_embed", fake_embed)
     a = _remember("Температура сопла для PETG — 240 градусов", kind="fact",
                   topic="print/profile")
     b = _remember("Температура сопла для PETG — 250 градусов", kind="fact",
