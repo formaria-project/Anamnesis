@@ -974,10 +974,10 @@ Dream создаёт выводы только с ≥2 свидетельств�
 
 ```bash
 # сколько уйдёт в архив — ничего не пишется
-curl -X POST "$ANAMNESIS_URL/expire?days=7" -H "X-Context-Token: $CTXD_TOKEN"
+curl -X POST "$ANAMNESIS_URL/expire?days=7" -H "X-Context-Token: $ANAMNESIS_TOKEN"
 
 # применить
-curl -X POST "$ANAMNESIS_URL/expire?days=7&dry_run=false" -H "X-Context-Token: $CTXD_TOKEN"
+curl -X POST "$ANAMNESIS_URL/expire?days=7&dry_run=false" -H "X-Context-Token: $ANAMNESIS_TOKEN"
 ```
 
 `/expire` не запускается автоматически при миграции: установка срока старым

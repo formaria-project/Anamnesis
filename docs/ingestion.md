@@ -51,7 +51,8 @@ proxy или VPN. Токен передаётся в `X-Context-Token` или
 | `server/anamnesis_mcp.py` | те же переменные; запускается как stdio MCP-сервер |
 | `clients/anamnesis_hook.py` | `ANAMNESIS_URL`, `ANAMNESIS_TEAM`; токен — `CTXD_TOKEN` в окружении или `~/.anamnesis.env` |
 | `clients/ctx.sh` | `CTXD` (URL) и `CTXD_TOKEN`; читает `~/.anamnesis.env` или файл из `CTXD_ENV` |
-| `scripts/ctx.py`, `scripts/ctx_memfs.py` | `ANAMNESIS_URL`, `ANAMNESIS_TOKEN` или `CTXD_TOKEN`; читают `~/.anamnesis.env` |
+| `scripts/ctx.py` | `ANAMNESIS_URL`, `ANAMNESIS_TEAM`; токен — `CTXD_TOKEN` в окружении или `~/.anamnesis.env` |
+| `scripts/ctx_memfs.py` | `ANAMNESIS_URL`, `ANAMNESIS_TOKEN`; также читает legacy `CTXD_TOKEN` из `~/.anamnesis.env` |
 
 Токены платформы создаются через `/platform/tokens` и показываются один раз.
 Не копируйте их в issue, документацию или примеры. Для локального сервиса
