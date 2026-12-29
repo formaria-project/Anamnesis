@@ -682,7 +682,10 @@ POST /rollback?path=C:/skills/x/SKILL.md&as_of=2026-12-01T00:00:00+00:00
 
 Проверки: `facts_keys`, `facts_fts`, `hash_orphans`, `entity_orphans`,
 `vec_orphans`, `embeddings`, `versions`, `dup_text`, `queue` (критичные) и
-`review`, `archive`, `size` (информационные). `healthy` = все критичные `ok`.
+`review`, `archive`, `size`, `embed_scope` (информационные). `healthy` = все
+критичные `ok`. `embed_scope` сравнивает модель/размерность из env с записью
+в `meta` текущего store; при расхождении `ok: false`, но на `healthy` это не
+влияет (модель одна на процесс и все store — см. `docs/platform.md`).
 `facts_keys`/`facts_fts`/сироты проверяют все строки, включая архивные;
 `versions`, `dup_text`, `review` и счётчик `live` — только активные. Проверка
 `archive` показывает `в архиве N, активных M`; `size` тоже содержит число
