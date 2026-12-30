@@ -19,6 +19,7 @@ import re
 import threading
 import time
 import unicodedata
+from datetime import datetime, timezone
 
 from logging_setup import LOG
 
@@ -27,10 +28,33 @@ PG_TEXT_CONFIG = "simple"
 # токенизатором/триггером; отсутствие или старое значение в meta запускает
 # идемпотентную пересборку fact_search при старте (включая схемы тенантов).
 PG_SEARCH_SCHEMA_VERSION = "4"
+# Версия SQL-схемы PostgreSQL. Старые базы без записи в meta проходят
+# нумерованные миграции из _PG_MIGRATIONS; новые таблицы создаются сразу
+# актуальными, а сами миграции идемпотентны и проверяют фактическое состояние.
+PG_SCHEMA_VERSION = 1
 
 _PG_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _PG_NORM_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
 _DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+
+
+def _pg_wire_value(value):
+    """Привести значения БД к прежнему строковому контракту API.
+
+    SQLite хранит время текстом, PostgreSQL timestamptz возвращает
+    ``datetime``.  Наружу оба бэкенда обязаны отдавать одинаковые ISO-строки
+    в UTC с суффиксом ``+00:00``; psycopg отдаёт зону как ZoneInfo, поэтому
+    просто ``isoformat()`` дал бы ``Z``/иное имя зоны.
+    """
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat()
+    return value
+
+
+def _pg_wire_row(row: dict) -> "PgRow":
+    return PgRow((key, _pg_wire_value(value)) for key, value in row.items())
 
 
 def _is_escape_string(sql: str, quote_at: int) -> bool:
@@ -385,7 +409,10 @@ class PgConnection:
     def __init__(self, dsn: str, pooled: bool = False):
         import psycopg  # imported lazily: sqlite deployments need no psycopg
         from psycopg.rows import dict_row
+        from psycopg import ClientCursor
 
+        self._client_cursor = ClientCursor
+        self._dict_row = dict_row
         self._pool = None
         self._closed = False
         if pooled:
@@ -408,9 +435,19 @@ class PgConnection:
         if self._closed:
             raise RuntimeError("PostgreSQL connection is closed")
 
+    def _cursor(self):
+        """Клиентский курсор: ``%s`` подставляется как типизированный литерал.
+
+        Это важно для совместимости: приложение исторически передаёт даты
+        строками, а timestamptz-колонки PostgreSQL не принимают параметр
+        типа text.  ClientCursor, как libpq-литералы, оставляет тип unknown,
+        и сервер сам выводит timestamptz/JSONB/text из контекста запроса.
+        """
+        return self._client_cursor(self._conn, row_factory=self._dict_row)
+
     def execute(self, sql: str, params=()):
         self._check_open()
-        cur = self._conn.cursor()
+        cur = self._cursor()
         try:
             try:
                 cur.execute("SAVEPOINT ctxd_stmt")
@@ -422,7 +459,7 @@ class PgConnection:
                     params = ()
                 cur.execute(self._translate(sql), params)
                 desc = cur.description
-                rows = [PgRow(r) for r in cur.fetchall()] if desc is not None else []
+                rows = [_pg_wire_row(dict(r)) for r in cur.fetchall()] if desc is not None else []
                 rc = cur.rowcount
             except Exception:
                 # SQLite callers sometimes catch sqlite3.Error and continue
@@ -452,7 +489,7 @@ class PgConnection:
 
     def executemany(self, sql: str, seq):
         self._check_open()
-        cur = self._conn.cursor()
+        cur = self._cursor()
         try:
             try:
                 cur.execute("SAVEPOINT ctxd_stmt")
@@ -605,41 +642,56 @@ CREATE TABLE IF NOT EXISTS facts(
   source TEXT NOT NULL DEFAULT 'manual',
   pinned INTEGER NOT NULL DEFAULT 0,
   priority INTEGER NOT NULL DEFAULT 50,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL,
   hits INTEGER NOT NULL DEFAULT 0,
   valid_from TEXT NOT NULL DEFAULT '',
-  invalid_at TEXT,
+  invalid_at TIMESTAMPTZ,
   superseded_by BIGINT,
   expires_at TEXT,
   review_after TEXT,
   verified_at TEXT NOT NULL DEFAULT '',
   duplicate_count INTEGER NOT NULL DEFAULT 0,
   revision_count INTEGER NOT NULL DEFAULT 0,
-  ent_at TEXT,
+  ent_at TIMESTAMPTZ,
   source_path TEXT NOT NULL DEFAULT '',
   source_line INTEGER NOT NULL DEFAULT 0,
   episode_id TEXT NOT NULL DEFAULT '',
   source_hash TEXT NOT NULL DEFAULT '',
-  archived_at TEXT NOT NULL DEFAULT ''
+  archived_at TEXT NOT NULL DEFAULT '',
+  CONSTRAINT facts_priority_chk CHECK (priority BETWEEN 1 AND 100),
+  CONSTRAINT facts_pinned_chk CHECK (pinned IN (0, 1)),
+  CONSTRAINT facts_counts_chk CHECK (
+    hits >= 0 AND duplicate_count >= 0 AND revision_count >= 0
+    AND source_line >= 0),
+  CONSTRAINT facts_core_nonempty_chk CHECK (
+    topic <> '' AND kind <> '' AND text <> ''),
+  CONSTRAINT facts_superseded_fk FOREIGN KEY(superseded_by)
+    REFERENCES facts(id) ON DELETE SET NULL
 );
 CREATE TABLE IF NOT EXISTS fact_keys(
   fact_id BIGINT PRIMARY KEY,
   nkey TEXT NOT NULL,
-  kind TEXT NOT NULL DEFAULT ''
+  kind TEXT NOT NULL DEFAULT '',
+  CONSTRAINT fact_keys_fact_fk FOREIGN KEY(fact_id)
+    REFERENCES facts(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS fact_entity(
   fact_id BIGINT NOT NULL,
   entity TEXT NOT NULL,
   etype TEXT NOT NULL DEFAULT '',
   weight DOUBLE PRECISION NOT NULL DEFAULT 1.0,
-  PRIMARY KEY(fact_id, entity)
+  PRIMARY KEY(fact_id, entity),
+  CONSTRAINT fact_entity_fact_fk FOREIGN KEY(fact_id)
+    REFERENCES facts(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS fact_hash(
   sha TEXT PRIMARY KEY,
   fact_id BIGINT NOT NULL,
   kind TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL
+  created_at TIMESTAMPTZ NOT NULL,
+  CONSTRAINT fact_hash_fact_fk FOREIGN KEY(fact_id)
+    REFERENCES facts(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS meta(
   key TEXT PRIMARY KEY,
@@ -649,7 +701,7 @@ CREATE TABLE IF NOT EXISTS source_version(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
   path TEXT NOT NULL,
   hash TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
   n_chunks INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'live',
   prev_id BIGINT,
@@ -662,7 +714,7 @@ CREATE TABLE IF NOT EXISTS version_chunk(
 );
 CREATE TABLE IF NOT EXISTS consolidation_log(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-  created_at TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
   action TEXT NOT NULL,
   fact_id BIGINT,
   other_id BIGINT,
@@ -676,8 +728,8 @@ CREATE TABLE IF NOT EXISTS fact_link(
   kind TEXT NOT NULL DEFAULT 'related',
   confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
   note TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  invalid_at TEXT
+  created_at TIMESTAMPTZ NOT NULL,
+  invalid_at TIMESTAMPTZ
 );
 CREATE TABLE IF NOT EXISTS graph_node(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -685,8 +737,8 @@ CREATE TABLE IF NOT EXISTS graph_node(
   kind TEXT NOT NULL DEFAULT 'concept',
   name TEXT NOT NULL DEFAULT '',
   fact_id BIGINT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL
 );
 CREATE TABLE IF NOT EXISTS graph_edge(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -696,9 +748,9 @@ CREATE TABLE IF NOT EXISTS graph_edge(
   fact_id BIGINT NOT NULL DEFAULT 0,
   confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
   evidence TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  invalid_at TEXT
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL,
+  invalid_at TIMESTAMPTZ
 );
 CREATE TABLE IF NOT EXISTS fact_conflict(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -711,9 +763,9 @@ CREATE TABLE IF NOT EXISTS fact_conflict(
   note TEXT NOT NULL DEFAULT '',
   resolution TEXT NOT NULL DEFAULT '',
   resolution_note TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  resolved_at TEXT
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL,
+  resolved_at TIMESTAMPTZ
 );
 CREATE TABLE IF NOT EXISTS llm_job(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -722,16 +774,16 @@ CREATE TABLE IF NOT EXISTS llm_job(
   state TEXT NOT NULL DEFAULT 'new',
   tries INTEGER NOT NULL DEFAULT 0,
   err TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  started_at TEXT,
-  finished_at TEXT,
-  next_try_at TEXT,
+  created_at TIMESTAMPTZ NOT NULL,
+  started_at TIMESTAMPTZ,
+  finished_at TIMESTAMPTZ,
+  next_try_at TIMESTAMPTZ,
   result TEXT NOT NULL DEFAULT '{}'
 );
 CREATE TABLE IF NOT EXISTS maintenance_log(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-  started_at TEXT NOT NULL,
-  finished_at TEXT,
+  started_at TIMESTAMPTZ NOT NULL,
+  finished_at TIMESTAMPTZ,
   dry_run INTEGER NOT NULL DEFAULT 0,
   actions TEXT NOT NULL DEFAULT '{}',
   ok INTEGER NOT NULL DEFAULT 1,
@@ -744,17 +796,17 @@ CREATE TABLE IF NOT EXISTS ingest_queue(
   state TEXT NOT NULL DEFAULT 'new',
   tries INTEGER NOT NULL DEFAULT 0,
   err TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  started_at TEXT,
-  finished_at TEXT
+  created_at TIMESTAMPTZ NOT NULL,
+  started_at TIMESTAMPTZ,
+  finished_at TIMESTAMPTZ
 );
 CREATE TABLE IF NOT EXISTS platform_tenant(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
   slug TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'active',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL
 );
 CREATE TABLE IF NOT EXISTS platform_token(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -764,10 +816,10 @@ CREATE TABLE IF NOT EXISTS platform_token(
   token_prefix TEXT NOT NULL DEFAULT '',
   role TEXT NOT NULL DEFAULT 'reader',
   scopes TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  last_used_at TEXT,
-  expires_at TEXT,
-  revoked_at TEXT
+  created_at TIMESTAMPTZ NOT NULL,
+  last_used_at TIMESTAMPTZ,
+  expires_at TIMESTAMPTZ,
+  revoked_at TIMESTAMPTZ
 );
 CREATE TABLE IF NOT EXISTS platform_team(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -775,8 +827,8 @@ CREATE TABLE IF NOT EXISTS platform_team(
   name TEXT NOT NULL DEFAULT '',
   tenant_slug TEXT NOT NULL UNIQUE,
   status TEXT NOT NULL DEFAULT 'active',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL
 );
 CREATE TABLE IF NOT EXISTS platform_profile(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -784,24 +836,24 @@ CREATE TABLE IF NOT EXISTS platform_profile(
   name TEXT NOT NULL DEFAULT '',
   tenant_slug TEXT NOT NULL UNIQUE,
   status TEXT NOT NULL DEFAULT 'active',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL
 );
 CREATE TABLE IF NOT EXISTS platform_member(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
   team_slug TEXT NOT NULL,
   profile_slug TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'reader',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL,
   UNIQUE(team_slug, profile_slug)
 );
 CREATE TABLE IF NOT EXISTS code_repo(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
   description TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL
 );
 CREATE TABLE IF NOT EXISTS code_file(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -814,7 +866,7 @@ CREATE TABLE IF NOT EXISTS code_file(
   line_count INTEGER NOT NULL DEFAULT 1,
   parse_error TEXT NOT NULL DEFAULT '',
   parser TEXT NOT NULL DEFAULT '',
-  indexed_at TEXT NOT NULL,
+  indexed_at TIMESTAMPTZ NOT NULL,
   UNIQUE(repo_id, path)
 );
 CREATE TABLE IF NOT EXISTS code_symbol(
@@ -831,8 +883,8 @@ CREATE TABLE IF NOT EXISTS code_symbol(
   docstring TEXT NOT NULL DEFAULT '',
   tokens TEXT NOT NULL DEFAULT '',
   is_exported INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL
 );
 CREATE TABLE IF NOT EXISTS code_edge(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -855,14 +907,14 @@ CREATE TABLE IF NOT EXISTS profile_slot(
   source TEXT NOT NULL DEFAULT 'manual',
   source_fact_id BIGINT,
   version INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL,
   PRIMARY KEY(topic, sub_topic)
 );
 CREATE TABLE IF NOT EXISTS timeline_event(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-  occurred_at TEXT NOT NULL,
-  occurred_end TEXT NOT NULL,
+  occurred_at TIMESTAMPTZ NOT NULL,
+  occurred_end TIMESTAMPTZ NOT NULL,
   granularity TEXT NOT NULL,
   title TEXT NOT NULL,
   detail TEXT NOT NULL DEFAULT '',
@@ -871,8 +923,8 @@ CREATE TABLE IF NOT EXISTS timeline_event(
   dedupe_key TEXT NOT NULL DEFAULT '',
   search_text TEXT NOT NULL DEFAULT '',
   version INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL
 );
 CREATE TABLE IF NOT EXISTS timeline_fact(
   event_id BIGINT NOT NULL,
@@ -888,13 +940,13 @@ CREATE TABLE IF NOT EXISTS memfs_doc(
   content_hash TEXT NOT NULL DEFAULT '',
   rev INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'live',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL
 );
 CREATE TABLE IF NOT EXISTS memfs_commit(
   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
   parent_id BIGINT,
-  created_at TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
   source TEXT NOT NULL DEFAULT 'api',
   message TEXT NOT NULL DEFAULT '',
   tree_hash TEXT NOT NULL DEFAULT '',
@@ -908,7 +960,7 @@ CREATE TABLE IF NOT EXISTS memfs_revision(
   content TEXT NOT NULL DEFAULT '',
   content_hash TEXT NOT NULL DEFAULT '',
   commit_id BIGINT,
-  created_at TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
   source TEXT NOT NULL DEFAULT 'api',
   note TEXT NOT NULL DEFAULT '',
   UNIQUE(doc_id, rev)
@@ -918,17 +970,21 @@ CREATE TABLE IF NOT EXISTS memfs_block(
   block_id TEXT NOT NULL,
   fact_id BIGINT NOT NULL DEFAULT 0,
   position INTEGER NOT NULL DEFAULT 0,
-  retired_at TEXT,
+  retired_at TIMESTAMPTZ,
   PRIMARY KEY(doc_id, block_id)
 );
 CREATE TABLE IF NOT EXISTS fact_search(
   fact_id BIGINT PRIMARY KEY,
   document tsvector NOT NULL,
-  doc_len INTEGER NOT NULL DEFAULT 0
+  doc_len INTEGER NOT NULL DEFAULT 0,
+  CONSTRAINT fact_search_fact_fk FOREIGN KEY(fact_id)
+    REFERENCES facts(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS fact_vec(
   fact_id BIGINT PRIMARY KEY,
-  embedding vector({dim}) NOT NULL
+  embedding vector({dim}) NOT NULL,
+  CONSTRAINT fact_vec_fact_fk FOREIGN KEY(fact_id)
+    REFERENCES facts(id) ON DELETE CASCADE
 );
 """
 
@@ -1012,7 +1068,9 @@ CREATE INDEX IF NOT EXISTS ix_memfs_block_doc
 CREATE INDEX IF NOT EXISTS ix_memfs_block_fact ON memfs_block(fact_id);
 CREATE INDEX IF NOT EXISTS ix_iq_state ON ingest_queue(state, prio DESC, id);
 CREATE INDEX IF NOT EXISTS ix_fact_search_document ON fact_search USING GIN(document);
-CREATE INDEX IF NOT EXISTS ix_fact_vec_embedding ON fact_vec USING hnsw (embedding vector_l2_ops);
+CREATE INDEX IF NOT EXISTS ix_fact_vec_embedding
+  ON fact_vec USING hnsw (embedding {hnsw_ops})
+  WITH (m = {hnsw_m}, ef_construction = {hnsw_efc});
 """
 
 _PG_NORMALIZE_FN = """
@@ -1072,6 +1130,282 @@ CREATE TRIGGER facts_search_ad AFTER DELETE ON facts
 """
 
 
+_PG_TIMESTAMPTZ_COLUMNS = (
+    ("facts", "created_at"), ("facts", "updated_at"),
+    ("facts", "invalid_at"), ("facts", "ent_at"),
+    ("fact_hash", "created_at"), ("source_version", "created_at"),
+    ("consolidation_log", "created_at"),
+    ("fact_link", "created_at"), ("fact_link", "invalid_at"),
+    ("graph_node", "created_at"), ("graph_node", "updated_at"),
+    ("graph_edge", "created_at"), ("graph_edge", "updated_at"),
+    ("graph_edge", "invalid_at"),
+    ("fact_conflict", "created_at"), ("fact_conflict", "updated_at"),
+    ("fact_conflict", "resolved_at"),
+    ("llm_job", "created_at"), ("llm_job", "started_at"),
+    ("llm_job", "finished_at"), ("llm_job", "next_try_at"),
+    ("maintenance_log", "started_at"), ("maintenance_log", "finished_at"),
+    ("ingest_queue", "created_at"), ("ingest_queue", "started_at"),
+    ("ingest_queue", "finished_at"),
+    ("platform_tenant", "created_at"), ("platform_tenant", "updated_at"),
+    ("platform_token", "created_at"), ("platform_token", "last_used_at"),
+    ("platform_token", "expires_at"), ("platform_token", "revoked_at"),
+    ("platform_team", "created_at"), ("platform_team", "updated_at"),
+    ("platform_profile", "created_at"), ("platform_profile", "updated_at"),
+    ("platform_member", "created_at"), ("platform_member", "updated_at"),
+    ("code_repo", "created_at"), ("code_repo", "updated_at"),
+    ("code_file", "indexed_at"),
+    ("code_symbol", "created_at"), ("code_symbol", "updated_at"),
+    ("profile_slot", "created_at"), ("profile_slot", "updated_at"),
+    ("timeline_event", "occurred_at"), ("timeline_event", "occurred_end"),
+    ("timeline_event", "created_at"), ("timeline_event", "updated_at"),
+    ("memfs_doc", "created_at"), ("memfs_doc", "updated_at"),
+    ("memfs_commit", "created_at"), ("memfs_revision", "created_at"),
+    ("memfs_block", "retired_at"),
+)
+
+_FACTS_CHECKS = (
+    ("facts_priority_chk", "priority BETWEEN 1 AND 100"),
+    ("facts_pinned_chk", "pinned IN (0, 1)"),
+    ("facts_counts_chk",
+     "hits >= 0 AND duplicate_count >= 0 AND revision_count >= 0 "
+     "AND source_line >= 0"),
+    ("facts_core_nonempty_chk", "topic <> '' AND kind <> '' AND text <> ''"),
+)
+
+_FACTS_FOREIGN_KEYS = (
+    ("facts_superseded_fk", "facts", "superseded_by", "facts(id)",
+     "ON DELETE SET NULL"),
+    ("fact_keys_fact_fk", "fact_keys", "fact_id", "facts(id)",
+     "ON DELETE CASCADE"),
+    ("fact_hash_fact_fk", "fact_hash", "fact_id", "facts(id)",
+     "ON DELETE CASCADE"),
+    ("fact_entity_fact_fk", "fact_entity", "fact_id", "facts(id)",
+     "ON DELETE CASCADE"),
+    ("fact_search_fact_fk", "fact_search", "fact_id", "facts(id)",
+     "ON DELETE CASCADE"),
+    ("fact_vec_fact_fk", "fact_vec", "fact_id", "facts(id)",
+     "ON DELETE CASCADE"),
+)
+
+_FACT_ORPHAN_CLEANUPS = (
+    ("fact_search",
+     "DELETE FROM fact_search s WHERE NOT EXISTS "
+     "(SELECT 1 FROM facts f WHERE f.id = s.fact_id)"),
+    ("fact_keys",
+     "DELETE FROM fact_keys k WHERE NOT EXISTS "
+     "(SELECT 1 FROM facts f WHERE f.id = k.fact_id)"),
+    ("fact_hash",
+     "DELETE FROM fact_hash h WHERE NOT EXISTS "
+     "(SELECT 1 FROM facts f WHERE f.id = h.fact_id)"),
+    ("fact_entity",
+     "DELETE FROM fact_entity e WHERE NOT EXISTS "
+     "(SELECT 1 FROM facts f WHERE f.id = e.fact_id)"),
+    ("fact_vec",
+     "DELETE FROM fact_vec v WHERE NOT EXISTS "
+     "(SELECT 1 FROM facts f WHERE f.id = v.fact_id)"),
+    ("facts.superseded_by",
+     "UPDATE facts f SET superseded_by = NULL WHERE superseded_by IS NOT NULL "
+     "AND NOT EXISTS (SELECT 1 FROM facts p WHERE p.id = f.superseded_by)"),
+)
+
+
+def _pg_hnsw_int(name: str, default: int, low: int, high: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        LOG.warning("%s=%r is not an integer, using %s", name, raw, default)
+        return default
+    if value < low or value > high:
+        LOG.warning("%s=%s is outside %s..%s, using %s",
+                    name, value, low, high, default)
+        return default
+    return value
+
+
+def _pg_hnsw_settings() -> dict:
+    """Параметры HNSW из окружения (читаются на старте/создании индекса)."""
+    metric = os.environ.get("ANAMNESIS_PG_VEC_METRIC", "l2").strip().lower()
+    if metric in ("cos", "cosine"):
+        metric = "cosine"
+    elif metric in ("l2", "euclid", "euclidean", ""):
+        metric = "l2"
+    else:
+        LOG.warning("ANAMNESIS_PG_VEC_METRIC=%r is unknown, using l2", metric)
+        metric = "l2"
+    return {
+        "m": _pg_hnsw_int("ANAMNESIS_PG_HNSW_M", 16, 2, 100),
+        "ef_construction": _pg_hnsw_int(
+            "ANAMNESIS_PG_HNSW_EF_CONSTRUCTION", 64, 4, 1000),
+        "ef_search": _pg_hnsw_int(
+            "ANAMNESIS_PG_HNSW_EF_SEARCH", 40, 1, 1000),
+        "metric": metric,
+    }
+
+
+def pg_vector_operator() -> str:
+    """SQL-оператор расстояния, согласованный с выбранным HNSW-индексом."""
+    return "<=>" if _pg_hnsw_settings()["metric"] == "cosine" else "<->"
+
+
+def _pg_hnsw_opclass(metric: str) -> str:
+    return "vector_cosine_ops" if metric == "cosine" else "vector_l2_ops"
+
+
+def _pg_hnsw_create_sql(settings: dict) -> str:
+    opclass = _pg_hnsw_opclass(str(settings["metric"]))
+    return (
+        "CREATE INDEX ix_fact_vec_embedding ON fact_vec USING hnsw "
+        f"(embedding {opclass}) WITH (m = {int(settings['m'])}, "
+        f"ef_construction = {int(settings['ef_construction'])})"
+    )
+
+
+def _pg_ensure_hnsw_index(con: PgConnection) -> None:
+    """Создать HNSW с нужной метрикой/параметрами или пересобрать при смене.
+
+    HNSW-индекс старого образца без явных WITH использует те же дефолты
+    (m=16, ef_construction=64), поэтому его не трогаем.  При смене метрики
+    или параметров через ANAMNESIS_* индекс пересобирается один раз; это
+    может занять время на большой базе и требует бэкапа.
+    """
+    settings = _pg_hnsw_settings()
+    row = con.execute(
+        "SELECT c.reloptions, pg_get_indexdef(c.oid) AS definition "
+        "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = current_schema() "
+        "AND c.relname = 'ix_fact_vec_embedding'").fetchone()
+    opclass = _pg_hnsw_opclass(str(settings["metric"]))
+    if row is None:
+        con.execute(_pg_hnsw_create_sql(settings))
+        return
+    definition = str(row["definition"] or "").lower()
+    raw_options = row["reloptions"] or []
+    options = {}
+    for part in raw_options:
+        if isinstance(part, str) and "=" in part:
+            key, value = part.split("=", 1)
+            options[key] = value
+    try:
+        current_m = int(options.get("m", "16"))
+        current_efc = int(options.get("ef_construction", "64"))
+    except (TypeError, ValueError):
+        current_m, current_efc = -1, -1
+    if (opclass in definition
+            and current_m == int(settings["m"])
+            and current_efc == int(settings["ef_construction"])):
+        return
+    LOG.info("HNSW: пересборка индекса (metric=%s, m=%s, ef_construction=%s)",
+             settings["metric"], settings["m"], settings["ef_construction"])
+    con.execute("DROP INDEX IF EXISTS ix_fact_vec_embedding")
+    con.execute(_pg_hnsw_create_sql(settings))
+
+
+def pg_apply_hnsw_search(con) -> None:
+    """Применить ef_search к текущему соединению перед векторным запросом."""
+    ef_search = _pg_hnsw_settings()["ef_search"]
+    con.execute("SET hnsw.ef_search = " + str(ef_search))
+
+
+def _pg_column_data_type(con: PgConnection, table: str, column: str) -> str:
+    row = con.execute(
+        "SELECT data_type FROM information_schema.columns "
+        "WHERE table_schema = current_schema() "
+        "AND table_name = ? AND column_name = ?", (table, column)).fetchone()
+    return str(row["data_type"] or "") if row else ""
+
+
+def _pg_cleanup_fact_orphans_for_fk(con: PgConnection) -> None:
+    """Убрать сирот перед включением FK (как это уже делает SQLite-миграция)."""
+    for label, sql in _FACT_ORPHAN_CLEANUPS:
+        try:
+            cur = con.execute(sql)
+            removed = int(cur.rowcount or 0)
+            if removed:
+                LOG.info("миграция: очищено %s сирот (%s)", removed, label)
+        except Exception as exc:
+            LOG.warning("миграция: не удалось очистить %s (%s: %s)",
+                        label, type(exc).__name__, exc)
+            raise
+
+
+def _pg_constraint_exists(con: PgConnection, table: str, name: str) -> bool:
+    row = con.execute(
+        "SELECT 1 FROM pg_constraint c "
+        "JOIN pg_class r ON r.oid = c.conrelid "
+        "JOIN pg_namespace n ON n.oid = r.relnamespace "
+        "WHERE n.nspname = current_schema() AND r.relname = ? "
+        "AND c.conname = ?", (table, name)).fetchone()
+    return row is not None
+
+
+def _pg_migrate_schema_v1(con: PgConnection) -> None:
+    """Нумерованная миграция 1: timestamptz, CHECK и FK вокруг facts.
+
+    Текстовые поля со старым пустым значением как признаком «нет даты»
+    (facts.valid_from/verified_at/archived_at/expires_at/review_after)
+    сознательно остаются TEXT: перевод их в NULL изменил бы публичный
+    контракт и потребовал бы правки всех запросов.  Остальные даты
+    переводятся в timestamptz; ClientCursor передаёт строки как unknown-
+    литералы, поэтому старый код продолжает работать без правок SQL.
+    """
+    for table, column in _PG_TIMESTAMPTZ_COLUMNS:
+        data_type = _pg_column_data_type(con, table, column)
+        if data_type in ("text", "character varying", "character"):
+            con.execute(
+                f"ALTER TABLE {table} ALTER COLUMN {column} TYPE TIMESTAMPTZ "
+                # NULLIF: старые nullable-колонки могли хранить '' вместо
+                # NULL (например platform_token.expires_at).  Для NOT NULL
+                # пустая дата останется ошибкой, и это правильно.
+                f"USING NULLIF({column}, '')::timestamptz")
+            LOG.info("миграция: %s.%s -> timestamptz", table, column)
+
+    # FK добавляем после очистки сирот.  На уже мигрированной базе все
+    # ограничения существуют, поэтому очистка не выполняется.
+    missing_fks = [item for item in _FACTS_FOREIGN_KEYS
+                   if not _pg_constraint_exists(con, item[1], item[0])]
+    if missing_fks:
+        _pg_cleanup_fact_orphans_for_fk(con)
+    for name, table, column, target, action in missing_fks:
+        con.execute(
+            f"ALTER TABLE {table} ADD CONSTRAINT {name} "
+            f"FOREIGN KEY ({column}) REFERENCES {target} {action} NOT VALID")
+    for name, table, _column, _target, _action in _FACTS_FOREIGN_KEYS:
+        con.execute(f"ALTER TABLE {table} VALIDATE CONSTRAINT {name}")
+
+    for name, expression in _FACTS_CHECKS:
+        if not _pg_constraint_exists(con, "facts", name):
+            con.execute(
+                f"ALTER TABLE facts ADD CONSTRAINT {name} "
+                f"CHECK ({expression}) NOT VALID")
+        con.execute(f"ALTER TABLE facts VALIDATE CONSTRAINT {name}")
+
+
+_PG_SCHEMA_MIGRATIONS = (
+    (1, _pg_migrate_schema_v1),
+)
+
+
+def _pg_apply_schema_migrations(con: PgConnection) -> None:
+    row = con.execute(
+        "SELECT value FROM meta WHERE key = 'pg_schema_version'").fetchone()
+    try:
+        current = int(row["value"]) if row and row["value"] is not None else 0
+    except (TypeError, ValueError):
+        current = 0
+    for version, migrate in _PG_SCHEMA_MIGRATIONS:
+        if version <= current:
+            continue
+        migrate(con)
+        con.execute(
+            "INSERT INTO meta(key, value) VALUES('pg_schema_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(version),))
+        LOG.info("миграция схемы PostgreSQL: версия %s применена", version)
+
+
 def _pg_migrate_facts_archive(con: PgConnection, with_indexes: bool = True) -> None:
     """Довести facts до схемы обратимого архива (идемпотентно).
 
@@ -1113,6 +1447,13 @@ def init_pg(con: PgConnection, dim: int = 1024, with_indexes: bool = True,
     # EXTENSION database-wide, поэтому в схемах тенантов создаётся один раз.
     con.execute("CREATE EXTENSION IF NOT EXISTS unaccent")
     tables = _PG_TABLES.replace("{dim}", str(int(dim)))
+    hnsw = _pg_hnsw_settings()
+    indexes_sql = (
+        _PG_INDEXES
+        .replace("{hnsw_ops}", _pg_hnsw_opclass(str(hnsw["metric"])))
+        .replace("{hnsw_m}", str(int(hnsw["m"])))
+        .replace("{hnsw_efc}", str(int(hnsw["ef_construction"])))
+    )
     if schema:
         if not re.fullmatch(r"[a-z][a-z0-9_]{1,62}", schema):
             raise ValueError("invalid PostgreSQL schema name")
@@ -1126,10 +1467,12 @@ def init_pg(con: PgConnection, dim: int = 1024, with_indexes: bool = True,
         )
         con.executescript(tables)
         _pg_migrate_facts_archive(con, with_indexes)
+        _pg_apply_schema_migrations(con)
         if with_indexes:
             # Индексы создаются в схеме таблицы; opclass vector_l2_ops ищется
             # в public, который остаётся в search_path.
-            con.executescript(_PG_INDEXES)
+            con.executescript(indexes_sql)
+            _pg_ensure_hnsw_index(con)
             # Триггерная функция — строго в схеме тенанта.
             con.execute(f"SET search_path TO {quoted}")
             con.executescript(_PG_SEARCH_FN)
@@ -1138,8 +1481,10 @@ def init_pg(con: PgConnection, dim: int = 1024, with_indexes: bool = True,
         con.executescript(_PG_NORMALIZE_FN)
         con.executescript(tables)
         _pg_migrate_facts_archive(con, with_indexes)
+        _pg_apply_schema_migrations(con)
         if with_indexes:
-            con.executescript(_PG_INDEXES)
+            con.executescript(indexes_sql)
+            _pg_ensure_hnsw_index(con)
             con.executescript(_PG_SEARCH_FN)
     if with_indexes:
         # Старые базы уже имеют fact_search без doc_len и с сырым simple-

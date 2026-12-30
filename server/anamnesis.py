@@ -71,7 +71,8 @@ if BACKEND == "postgres":
     import psycopg
     from pg_store import (PgConnection, init_pg, rebuild_pg_search,  # noqa: F401
                           pg_vec_literal, pg_tsquery, pg_query_tokens,
-                          PG_TEXT_CONFIG, close_pg_pools)
+                          PG_TEXT_CONFIG, close_pg_pools,
+                          pg_apply_hnsw_search, pg_vector_operator)
     DB_ERRORS = (sqlite3.Error, psycopg.Error)
 else:
     DB_ERRORS = sqlite3.Error
@@ -1899,7 +1900,7 @@ def _queue_prune(con: sqlite3.Connection, days: int | None = None) -> int:
     keep = QUEUE_KEEP_DAYS if days is None else int(days)
     if keep <= 0:
         return 0
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=keep)).strftime("%Y-%m-%dT%H:%M:%S")
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=keep)).isoformat(timespec="seconds")
     cur = con.execute(
         "DELETE FROM ingest_queue WHERE state IN ('done','error','running') "
         "AND coalesce(finished_at, started_at, created_at) < ?", (cutoff,))
@@ -4148,9 +4149,11 @@ def _vec_neighbors(con: sqlite3.Connection, vec: list[float], kind: str,
         return []
     try:
         if BACKEND == "postgres":
+            pg_apply_hnsw_search(con)
+            vec_op = pg_vector_operator()
             cur = con.execute(
-                "SELECT fact_id, (embedding <-> ?::vector) AS distance FROM fact_vec "
-                "ORDER BY distance LIMIT ?",
+                f"SELECT fact_id, (embedding {vec_op} ?::vector) AS distance "
+                "FROM fact_vec ORDER BY distance LIMIT ?",
                 (pg_vec_literal(vec), max(limit * 4, 12)))
         else:
             cur = con.execute(
@@ -4951,7 +4954,7 @@ def _llm_claim_job() -> dict | None:
         with _lock:
             row = con.execute(
                 "SELECT * FROM llm_job WHERE state='new' AND "
-                "(next_try_at IS NULL OR next_try_at='' OR next_try_at<=?) "
+                "(next_try_at IS NULL OR next_try_at<=?) "
                 "ORDER BY id LIMIT 1", (now,)).fetchone()
             if row is None:
                 return None
@@ -6416,8 +6419,10 @@ async def _recall_run(
                 con = _conn()
                 try:
                     if BACKEND == "postgres":
+                        pg_apply_hnsw_search(con)
+                        vec_op = pg_vector_operator()
                         cur = con.execute(
-                            "SELECT fact_id, (embedding <-> ?::vector) AS distance "
+                            f"SELECT fact_id, (embedding {vec_op} ?::vector) AS distance "
                             "FROM fact_vec ORDER BY distance LIMIT ?",
                             (pg_vec_literal(vec), max(limit * 2, POOL_MIN)),
                         )
@@ -10038,7 +10043,7 @@ async def expire(
     kl = [k.strip() for k in kinds.split(",") if k.strip()]
     if not kl:
         raise HTTPException(status_code=400, detail="give kinds")
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
     marks = ",".join("?" * len(kl))
     con = _conn()
     try:
@@ -11180,7 +11185,7 @@ def _platform_token_dict(row) -> dict:
         "id": int(row["id"]), "tenant": row["tenant_slug"], "name": row["name"],
         "role": role, "scopes": scopes, "prefix": row["token_prefix"],
         "created_at": row["created_at"], "last_used_at": row["last_used_at"],
-        "expires_at": row["expires_at"], "revoked_at": row["revoked_at"],
+        "expires_at": row["expires_at"] or "", "revoked_at": row["revoked_at"],
     }
 
 
@@ -11439,7 +11444,7 @@ def platform_create_token(body: PlatformTokenIn):
             "INSERT INTO platform_token(tenant_slug, name, token_hash, token_prefix, "
             "role, scopes, created_at, expires_at) VALUES(?,?,?,?,?,?,?,?)",
             (target, body.name.strip()[:200], digest, raw[:12], role,
-             ",".join(scopes), now, expires),
+             ",".join(scopes), now, expires or None),
         )
         con.commit()
         row = con.execute(

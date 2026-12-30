@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (branch `p0-hardening`)
+## Unreleased (branch `schema-temporal`)
 
 ### Added
 - Structured stderr logging for the API and background workers: UTC
@@ -35,6 +35,16 @@
   `.anamnesis-worker.lock` file. Followers serve HTTP and take over after the
   leader exits. `ANAMNESIS_WORKER_LEADER_POLL` and
   `ANAMNESIS_WORKER_LEADER_HEARTBEAT` default to 5 seconds.
+- PostgreSQL schema milestones: numbered, idempotent migrations tracked in
+  `meta.pg_schema_version`. Migration 1 converts stored timestamps to
+  `timestamptz` (except legacy `facts` fields where an empty string is part
+  of the contract), adds CHECK constraints on facts and foreign keys from
+  facts to `superseded_by` and five dependent tables. Orphan rows in those
+  tables and dangling `superseded_by` are cleaned before validation.
+- PostgreSQL HNSW tuning: `ANAMNESIS_PG_VEC_METRIC` (`l2` default or
+  `cosine`), `ANAMNESIS_PG_HNSW_M`, `ANAMNESIS_PG_HNSW_EF_CONSTRUCTION` and
+  `ANAMNESIS_PG_HNSW_EF_SEARCH`. The index is rebuilt once when the metric
+  or build parameters change; L2 remains the default for ranking parity.
 
 ### Changed
 - Empty `ANAMNESIS_TOKEN` now requires an explicit
@@ -45,6 +55,11 @@
   substitution to a small SQL tokenizer: `?` placeholders, literal `%`,
   comments, quoted strings/identifiers, E-strings and dollar-quoted bodies
   are handled without rewriting quoted text.
+- PostgreSQL statements now use `psycopg.ClientCursor`: string parameters
+  are bound as unknown literals and get their type from SQL context, so
+  existing queries continue to pass ISO date strings to `timestamptz`
+  columns. Rows return timestamps as UTC ISO strings with `+00:00`, matching
+  the SQLite API contract.
 - `requirements.txt` now includes `psycopg-pool>=3.2`. README, API, ingestion,
   storage, PostgreSQL, architecture and operations docs plus
   `deploy/anamnesis.env.example` describe the new settings and limits.
