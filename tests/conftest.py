@@ -48,6 +48,7 @@ def _wipe() -> None:
         con.execute("DELETE FROM memfs_commit")
         con.execute("DELETE FROM memfs_doc")
         con.execute("DELETE FROM facts")
+        con.execute("DELETE FROM fact_meta")
         con.execute("DELETE FROM fact_keys")
         con.execute("DELETE FROM fact_entity")
         con.execute("DELETE FROM fact_hash")

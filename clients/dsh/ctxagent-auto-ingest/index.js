@@ -37,10 +37,19 @@ export function readConfig(raw) {
   const c = raw && typeof raw === 'object' ? raw : {}
   let runCmd = String(c.runCmd || DEFAULTS.runCmd).trim()
   if (!path.isAbsolute(runCmd)) runCmd = path.resolve(HERE, runCmd)
-  return {
+  const cfg = {
     enabled: asBool(c.enabled, DEFAULTS.enabled),
     runCmd,
   }
+  // Memory scope for ingested facts: agentId -> ANAMNESIS_DSH_AGENT_ID,
+  // metadata (object or JSON string) -> ANAMNESIS_DSH_METADATA.
+  const agentId = String(c.agentId ?? c.agent_id ?? '').trim()
+  if (agentId) cfg.agentId = agentId
+  const metadata = c.metadata && typeof c.metadata === 'object'
+    ? JSON.stringify(c.metadata)
+    : String(c.metadata ?? '').trim()
+  if (metadata) cfg.metadata = metadata
+  return cfg
 }
 
 /** The assistant has finished a normal turn; only these durable events are ingested. */
@@ -54,6 +63,9 @@ export function shouldIngest(session, event) {
 }
 
 function launch(cfg, spawnFn) {
+  const env = { ...process.env }
+  if (cfg.agentId) env.ANAMNESIS_DSH_AGENT_ID = String(cfg.agentId)
+  if (cfg.metadata) env.ANAMNESIS_DSH_METADATA = String(cfg.metadata)
   if (process.platform === 'win32') {
     const command = process.env.ComSpec || 'cmd.exe'
     // `call` is required for a quoted .cmd path with spaces: cmd /c does not
@@ -62,9 +74,10 @@ function launch(cfg, spawnFn) {
     return spawnFn(command, ['/d', '/s', '/c', 'call', cfg.runCmd], {
       windowsHide: true,
       stdio: 'ignore',
+      env,
     })
   }
-  return spawnFn(cfg.runCmd, [], { stdio: 'ignore' })
+  return spawnFn(cfg.runCmd, [], { stdio: 'ignore', env })
 }
 
 /**

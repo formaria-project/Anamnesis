@@ -39,6 +39,19 @@ TOOLS = [
                 "query": {"type": "string", "description": "What to look for"},
                 "limit": {"type": "integer", "description": "Max facts, default 6"},
                 "budget": {"type": "integer", "description": "Token budget, default 800"},
+                "agent_id": {"type": "string", "description": "Only facts of this agent (memory scope)"},
+                "episode_id": {"type": "string", "description": "Only facts of this session/episode"},
+                "kind": {"type": "string", "description": "Only facts of this kind (fact|decision|chat|...)"},
+                "tags": {"type": ["string", "array"], "items": {"type": "string"},
+                         "description": "Comma-separated or list; every tag must match"},
+                "source": {"type": "string", "description": "Only facts with this source"},
+                "created_from": {"type": "string", "description": "Created at/after (ISO date or timestamp)"},
+                "created_to": {"type": "string", "description": "Created at/before (ISO date covers whole day)"},
+                "occurred_from": {"type": "string", "description": "Event occurred at/after (ISO date or timestamp)"},
+                "occurred_to": {"type": "string", "description": "Event occurred at/before (ISO date covers whole day)"},
+                "metadata": {"type": "object",
+                             "description": "Equality filters on flat metadata, e.g. {\"env\": \"prod\", \"n\": 5}; string \"true\" differs from boolean true",
+                             "additionalProperties": {"type": ["string", "number", "boolean", "null"]}},
             },
             "required": ["query"],
         },
@@ -57,6 +70,11 @@ TOOLS = [
                 "kind": {"type": "string", "description": "fact|decision|constraint|settings|path"},
                 "tags": {"type": "string", "description": "Space separated tags"},
                 "pinned": {"type": "boolean", "description": "Always include in context"},
+                "agent_id": {"type": "string", "description": "Memory scope: short lowercase slug (a-z0-9_.-)"},
+                "episode_id": {"type": "string", "description": "Session or run id this fact belongs to"},
+                "metadata": {"type": "object",
+                             "description": "Flat JSON object with scalar values only (no secrets); max 32 keys, 4 KiB",
+                             "additionalProperties": {"type": ["string", "number", "boolean", "null"]}},
             },
             "required": ["text"],
         },
@@ -73,12 +91,19 @@ TOOLS = [
     },
     {
         "name": "memory_forget",
-        "description": "Delete a fact by id, or every fact of a topic.",
+        "description": (
+            "Delete a fact by id, or facts by topic/agent_id/episode_id. "
+            "Scope parameters limit deletion to that agent or episode; "
+            "at least one selector is required."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {"type": "integer"},
                 "topic": {"type": "string"},
+                "agent_id": {"type": "string", "description": "Limit deletion to this agent scope"},
+                "episode_id": {"type": "string", "description": "Limit deletion to this session/episode"},
+                "dry_run": {"type": "boolean", "description": "Count matches without deleting"},
             },
         },
     },
@@ -288,7 +313,7 @@ TOOLS = [
 def _call(method: str, path: str, body=None, params=None):
     url = URL + path
     if params:
-        url += "?" + urllib.parse.urlencode(params)
+        url += "?" + urllib.parse.urlencode(params, doseq=True)
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     if TOKEN:
@@ -305,7 +330,7 @@ def _call_raw(method: str, path: str, body=None, params=None,
               raw_body: bytes | None = None, content_type: str | None = None):
     url = URL + path
     if params:
-        url += "?" + urllib.parse.urlencode(params)
+        url += "?" + urllib.parse.urlencode(params, doseq=True)
     if raw_body is not None:
         data = raw_body
     else:
@@ -323,15 +348,32 @@ def _call_raw(method: str, path: str, body=None, params=None,
 
 def _dispatch(name: str, args: dict) -> str:
     if name == "memory_search":
-        res = _call(
-            "GET",
-            "/recall",
-            params={
-                "q": args["query"],
-                "limit": int(args.get("limit", 6)),
-                "budget": int(args.get("budget", 800)),
-            },
-        )
+        params = {
+            "q": args["query"],
+            "limit": int(args.get("limit", 6)),
+            "budget": int(args.get("budget", 800)),
+        }
+        for key in ("agent_id", "episode_id", "kind", "source",
+                    "created_from", "created_to", "occurred_from", "occurred_to"):
+            value = args.get(key)
+            if value not in (None, ""):
+                params[key] = value
+        tags = args.get("tags")
+        if tags not in (None, "", []):
+            params["tags"] = tags
+        metadata = args.get("metadata")
+        if metadata is not None:
+            if not isinstance(metadata, dict):
+                raise ValueError("metadata must be an object of scalar values")
+            for key, value in metadata.items():
+                if not isinstance(key, str) or not key:
+                    raise ValueError("metadata keys must be non-empty strings")
+                if isinstance(value, (dict, list, tuple)):
+                    raise ValueError("metadata values must be scalars")
+                # Сервер разбирает значение как JSON: строка "true" должна
+                # остаться строкой, а не стать boolean; числа/boolean/null — как есть.
+                params["metadata." + key] = json.dumps(value, ensure_ascii=False)
+        res = _call("GET", "/recall", params=params)
         block = res.get("context") or "(nothing found)"
         return f"{block}\n\n[used ~{res.get('tokens_est', 0)} tokens, vectors={res.get('vectors')}]"
     if name == "memory_write":
@@ -343,6 +385,11 @@ def _dispatch(name: str, args: dict) -> str:
             "source": "agent",
             "pinned": bool(args.get("pinned", False)),
         }
+        for key in ("agent_id", "episode_id"):
+            if args.get(key) not in (None, ""):
+                body[key] = args[key]
+        if args.get("metadata") is not None:
+            body["metadata"] = args["metadata"]
         res = _call("POST", "/remember", body=body)
         return f"stored id={res['id']} ({res['action']})"
     if name == "memory_context":
@@ -350,14 +397,20 @@ def _dispatch(name: str, args: dict) -> str:
         return res.get("context") or "(memory is empty)"
     if name == "memory_forget":
         params = {}
-        if "id" in args:
+        if args.get("id") is not None:
             params["id"] = int(args["id"])
-        if "topic" in args:
+        if args.get("topic"):
             params["topic"] = args["topic"]
+        for key in ("agent_id", "episode_id"):
+            if args.get(key) not in (None, ""):
+                params[key] = args[key]
         if not params:
-            raise ValueError("give id or topic")
+            raise ValueError("give id, topic, agent_id or episode_id")
+        if args.get("dry_run"):
+            params["dry_run"] = "true"
         res = _call("DELETE", "/forget", params=params)
-        return f"deleted {res.get('deleted', 0)} fact(s)"
+        verb = "would delete" if args.get("dry_run") else "deleted"
+        return f"{verb} {res.get('count', res.get('deleted', 0))} fact(s)"
     if name == "memory_graph":
         action = str(args.get("action") or "").strip().lower()
         if action == "search":

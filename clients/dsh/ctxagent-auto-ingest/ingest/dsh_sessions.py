@@ -13,6 +13,8 @@ JSON-события), берёт user/message и текстовые блоки a
                                Anamnesis/dsh-ingest в LOCALAPPDATA или XDG_STATE_HOME)
   ANAMNESIS_DSH_PRIORITY       priority записей (по умолчанию 31)
   ANAMNESIS_DSH_EMBED=0        не просить эмбеддинги
+  ANAMNESIS_DSH_AGENT_ID       область памяти agent_id для записей (пусто — общая)
+  ANAMNESIS_DSH_METADATA       плоский JSON-объект metadata для записей
 
 Запуск:
   python dsh_sessions.py [--dry] [--limit N] [--since YYYY-MM-DD]
@@ -100,6 +102,32 @@ CTXD = (os.environ.get("ANAMNESIS_URL") or _ENV.get("ANAMNESIS_URL")
         or "http://127.0.0.1:8090").rstrip("/")
 TOKEN = (os.environ.get("ANAMNESIS_TOKEN") or _ENV.get("ANAMNESIS_TOKEN")
          or os.environ.get("CTXD_TOKEN") or _ENV.get("CTXD_TOKEN") or "")
+AGENT_ID = (os.environ.get("ANAMNESIS_DSH_AGENT_ID")
+            or _ENV.get("ANAMNESIS_DSH_AGENT_ID") or "").strip()
+METADATA_RAW = (os.environ.get("ANAMNESIS_DSH_METADATA")
+                or _ENV.get("ANAMNESIS_DSH_METADATA") or "").strip()
+
+
+def parse_metadata(value) -> dict | None:
+    """metadata из env/CLI: только плоский JSON-объект (пусто -> None)."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, dict):
+        return value
+    try:
+        data = json.loads(str(value))
+    except Exception as exc:
+        raise ValueError(f"metadata должен быть JSON-объектом: {exc}") from None
+    if not isinstance(data, dict):
+        raise ValueError("metadata должен быть JSON-объектом")
+    return data
+
+
+try:
+    METADATA = parse_metadata(METADATA_RAW)
+except ValueError as _meta_exc:
+    print(f"dsh_sessions: {_meta_exc}", file=sys.stderr)
+    METADATA = None
 
 
 def redact(text: str) -> str:
@@ -233,7 +261,8 @@ def is_tool_transcript(text: str) -> bool:
     return any(marker in (text or "") for marker in TOOL_MARKERS)
 
 
-def session_items(events: list[dict], start: int) -> tuple[list[dict], int]:
+def session_items(events: list[dict], start: int, agent_id: str = "",
+                  metadata: dict | None = None) -> tuple[list[dict], int]:
     items: list[dict] = []
     header = events[0] if events else {}
     sid = str(header.get("id") or "")
@@ -275,6 +304,12 @@ def session_items(events: list[dict], start: int) -> tuple[list[dict], int]:
             }
             if occurred_at:
                 item["occurred_at"] = occurred_at
+            # episode_id выше — id сессии DSH; agent_id/metadata — только
+            # заданные явно (env/CLI/конфиг плагина), без догадок.
+            if agent_id:
+                item["agent_id"] = agent_id
+            if metadata:
+                item["metadata"] = dict(metadata)
             items.append(item)
     unique: list[dict] = []
     seen: set[str] = set()
@@ -341,7 +376,20 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=None, help="max sessions this run")
     parser.add_argument("--since", default=None, help="YYYY-MM-DD: only sessions whose next event is not earlier")
     parser.add_argument("--include-subagents", action="store_true")
+    parser.add_argument("--agent-id", default=None,
+                        help="memory scope agent_id (default: ANAMNESIS_DSH_AGENT_ID)")
+    parser.add_argument("--metadata", default=None,
+                        help="flat JSON object with scalar metadata (default: ANAMNESIS_DSH_METADATA)")
     args = parser.parse_args()
+
+    agent_id = AGENT_ID if args.agent_id is None else str(args.agent_id).strip()
+    if args.metadata is not None:
+        try:
+            metadata = parse_metadata(args.metadata)
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        metadata = METADATA
 
     if not args.dry and not TOKEN:
         print("ANAMNESIS_TOKEN не задан (окружение или ~/.anamnesis.env)", file=sys.stderr)
@@ -383,7 +431,8 @@ def main() -> int:
     if args.dry:
         total = 0
         for path, events, done, _size in todo[:10]:
-            items, _ = session_items(events, done)
+            items, _ = session_items(events, done, agent_id=agent_id,
+                                     metadata=metadata)
             total += len(items)
             print(f"  {path.parent.name[:30]} событий +{len(events) - done} → записей {len(items)}")
         if len(todo) > 10:
@@ -392,7 +441,8 @@ def main() -> int:
 
     sent = failed = 0
     for path, events, done, size in todo:
-        items, mark = session_items(events, done)
+        items, mark = session_items(events, done, agent_id=agent_id,
+                                    metadata=metadata)
         if items:
             ok = True
             for start in range(0, len(items), BATCH):

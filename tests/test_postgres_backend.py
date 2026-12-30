@@ -30,7 +30,7 @@ TABLES = (
     "fact_vec", "fact_search", "fact_link", "consolidation_log",
     "maintenance_log", "ingest_queue", "version_chunk", "source_version",
     "llm_job", "fact_conflict", "graph_edge", "graph_node",
-    "fact_entity", "fact_hash", "fact_keys", "facts",
+    "fact_entity", "fact_hash", "fact_keys", "fact_meta", "facts",
 )
 
 
@@ -880,7 +880,7 @@ def test_pg_schema_v2_occurred_at_migration(api):
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
         ).fetchone()["value"] == str(pg_store.PG_SCHEMA_VERSION)
-        assert str(pg_store.PG_SCHEMA_VERSION) == "2"
+        assert str(pg_store.PG_SCHEMA_VERSION) == "3"
         assert con.execute(
             "SELECT 1 FROM pg_indexes WHERE schemaname=? "
             "AND indexname='ix_facts_occurred'", (schema,)).fetchone()
@@ -920,6 +920,155 @@ def test_pg_schema_v2_occurred_at_migration(api):
         assert con.execute(
             f"SELECT COUNT(*) c FROM {schema}.facts "
             "WHERE text='v2-event-ledger'").fetchone()["c"] == 1
+    finally:
+        try:
+            con.execute("SET search_path TO public")
+            con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            con.commit()
+        finally:
+            con.close()
+
+def test_pg_schema_v3_scopes_fact_meta_indexes_and_migration(api):
+    """Схема v3: agent_id, metadata jsonb, fact_meta, индексы и миграция v2→v3."""
+    import pg_store
+
+    schema = "schema_v3_scopes"
+    con = anamnesis._control_conn()
+    try:
+        con.execute("SET search_path TO public")
+        con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        con.execute(f"CREATE SCHEMA {schema}")
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+
+        cols = {
+            r["column_name"]: (r["data_type"], r["is_nullable"])
+            for r in con.execute(
+                "SELECT column_name, data_type, is_nullable "
+                "FROM information_schema.columns "
+                "WHERE table_schema=? AND table_name='facts'", (schema,))
+        }
+        assert cols["agent_id"] == ("text", "YES")
+        assert cols["metadata"] == ("jsonb", "YES")
+        assert str(con.execute(
+            f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
+        ).fetchone()["value"]) == "3" == str(pg_store.PG_SCHEMA_VERSION)
+
+        idx = {r["indexname"] for r in con.execute(
+            "SELECT indexname FROM pg_indexes WHERE schemaname=?", (schema,))}
+        assert {"ix_facts_agent", "ix_facts_episode", "ix_facts_created",
+                "ix_fact_meta_lookup"} <= idx
+        checks = {
+            r["conname"]: r["convalidated"] for r in con.execute(
+                "SELECT c.conname, c.convalidated FROM pg_constraint c "
+                "JOIN pg_class r ON r.oid = c.conrelid "
+                "JOIN pg_namespace n ON n.oid = r.relnamespace "
+                "WHERE n.nspname = ? AND r.relname = 'facts' "
+                "AND c.contype = 'c'", (schema,))
+        }
+        assert checks.get("facts_agent_chk") is True, checks
+        assert checks.get("facts_metadata_obj_chk") is True, checks
+
+        ts = "2026-12-01T10:00:00+00:00"
+        fid = int(con.execute(
+            f"INSERT INTO {schema}.facts(topic,kind,text,created_at,updated_at,"
+            "agent_id,metadata) VALUES('s','fact','v3-valid',?,?,'alpha',"
+            "?::jsonb) RETURNING id", (ts, ts, '{"env":"prod","n":5}')).fetchone()["id"])
+        con.execute(
+            f"INSERT INTO {schema}.fact_meta(fact_id,key,value_type,value_text) "
+            "VALUES(?,?,?,?)", (fid, "env", "s", "prod"))
+        # metadata не-объект и agent_id вне формы отклоняются CHECK.
+        for bad in ("[1,2]", '"str"', "5"):
+            with pytest.raises(anamnesis.DB_ERRORS):
+                con.execute(
+                    f"INSERT INTO {schema}.facts(topic,kind,text,created_at,"
+                    "updated_at,metadata) VALUES('s','fact','bad-meta',?,?,"
+                    "?::jsonb)", (ts, ts, bad))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.facts(topic,kind,text,created_at,"
+                "updated_at,agent_id) VALUES('s','fact','bad-agent',?,?,'')",
+                (ts, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.facts(topic,kind,text,created_at,"
+                "updated_at,agent_id) VALUES('s','fact','long-agent',?,?,?)",
+                (ts, ts, "x" * 65))
+        # FK fact_meta → facts ON DELETE CASCADE.
+        con.execute(f"DELETE FROM {schema}.facts WHERE id=?", (fid,))
+        con.commit()
+        assert con.execute(
+            f"SELECT count(*) c FROM {schema}.fact_meta WHERE fact_id=?",
+            (fid,)).fetchone()["c"] == 0
+
+        # Планы: фильтр metadata идёт по ix_fact_meta_lookup, а не seq scan.
+        def _plan(sql: str) -> str:
+            rows = con.execute("EXPLAIN " + sql).fetchall()
+            return " ".join(str(v) for r in rows for v in dict(r).values())
+
+        con.execute("SET enable_seqscan = off")
+        try:
+            p_meta = _plan(
+                f"SELECT f.id FROM {schema}.facts f WHERE EXISTS ("
+                f"SELECT 1 FROM {schema}.fact_meta fm WHERE fm.fact_id=f.id "
+                "AND fm.key='env' AND fm.value_type='s' "
+                "AND fm.value_text='prod')")
+            assert "Seq Scan on fact_meta" not in p_meta, p_meta
+            assert ("ix_fact_meta_lookup" in p_meta
+                    or "Index Only Scan" in p_meta), p_meta
+            p_agent = _plan(
+                f"SELECT id FROM {schema}.facts WHERE agent_id='alpha'")
+            assert "ix_facts_agent" in p_agent, p_agent
+            # episode_id уже покрыт частичным ix_facts_episode из v1; PG
+            # использует его для равенства, отдельный дубль не нужен.
+            p_ep = _plan(
+                f"SELECT id FROM {schema}.facts WHERE episode_id='ep-a'")
+            assert "ix_facts_episode" in p_ep, p_ep
+            # Сгенерированный фильтр содержит тот же EXISTS по fact_meta.
+            flt = anamnesis._parse_fact_filters(
+                agent_id="alpha",
+                metadata_pairs=[("env", "s", "prod")])
+            sql, _params = anamnesis._filter_sql(flt, "")
+            assert "EXISTS (SELECT 1 FROM fact_meta fm" in sql
+            assert "fm.value_type = ?" in sql
+        finally:
+            con.execute("SET enable_seqscan = on")
+
+        # Симулируем v2: колонок и fact_meta нет, версия в meta — 2.
+        con.execute(f"INSERT INTO {schema}.facts(topic,kind,text,created_at,"
+                    "updated_at) VALUES('m','fact','v3-legacy',?,?)", (ts, ts))
+        con.execute(f"ALTER TABLE {schema}.facts DROP COLUMN agent_id")
+        con.execute(f"ALTER TABLE {schema}.facts DROP COLUMN metadata")
+        con.execute(f"DROP TABLE {schema}.fact_meta")
+        con.execute(f"UPDATE {schema}.meta SET value='2' "
+                    "WHERE key='pg_schema_version'")
+        con.commit()
+
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+        row = con.execute(
+            f"SELECT agent_id, metadata FROM {schema}.facts "
+            "WHERE text='v3-legacy'").fetchone()
+        assert row["agent_id"] is None and row["metadata"] is None
+        assert con.execute(
+            f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
+        ).fetchone()["value"] == "3"
+        assert con.execute(
+            "SELECT count(*) c FROM information_schema.tables "
+            "WHERE table_schema=? AND table_name='fact_meta'",
+            (schema,)).fetchone()["c"] == 1
+        assert con.execute(
+            "SELECT 1 FROM pg_indexes WHERE schemaname=? "
+            "AND indexname='ix_fact_meta_lookup'", (schema,)).fetchone()
+        checks = {
+            r["conname"]: r["convalidated"] for r in con.execute(
+                "SELECT c.conname, c.convalidated FROM pg_constraint c "
+                "JOIN pg_class r ON r.oid = c.conrelid "
+                "JOIN pg_namespace n ON n.oid = r.relnamespace "
+                "WHERE n.nspname = ? AND r.relname = 'facts' "
+                "AND c.contype = 'c'", (schema,))
+        }
+        assert checks.get("facts_agent_chk") is True, checks
+        assert checks.get("facts_metadata_obj_chk") is True, checks
     finally:
         try:
             con.execute("SET search_path TO public")

@@ -98,25 +98,50 @@ def _quote_segment(value: Any) -> str:
 
 
 def _encode_params(params: Optional[Mapping[str, Any]]) -> str:
-    """Собрать query string: ``None`` пропускается, bool -> ``true``/``false``."""
+    """Собрать query string.
+
+    ``None`` пропускается, bool -> ``true``/``false``, список -> повтор ключа.
+    Вложенный mapping раскладывается в ``key.subkey=...`` со скалярным
+    значением в JSON-записи: так ``metadata={"env": "prod", "n": 5}``
+    превращается в ``metadata.env=%22prod%22&metadata.n=5``, и сервер сохраняет
+    тип значения (строка ``"true"`` не путается с boolean ``true``).
+    """
     if not params:
         return ""
     pairs: list[tuple[str, str]] = []
+
+    def scalar(value: Any) -> str:
+        if value is True:
+            return "true"
+        if value is False:
+            return "false"
+        if isinstance(value, str):
+            return value
+        return str(value)
+
     for key, value in params.items():
         if value is None:
             continue
-        if isinstance(value, (list, tuple)):
+        if isinstance(value, Mapping):
+            for subkey, subvalue in value.items():
+                if isinstance(subvalue, (Mapping, list, tuple, set)):
+                    raise TypeError(
+                        f"query parameter {key}.{subkey} must be a scalar")
+                try:
+                    encoded = json.dumps(subvalue, ensure_ascii=False,
+                                         allow_nan=False)
+                except (TypeError, ValueError) as exc:
+                    raise TypeError(
+                        f"query parameter {key}.{subkey} is not JSON-scalar: {exc}"
+                    ) from None
+                pairs.append((f"{key}.{subkey}", encoded))
+        elif isinstance(value, (list, tuple)):
             for item in value:
                 if item is None:
                     continue
-                pairs.append((str(key), "true" if item is True else
-                              "false" if item is False else str(item)))
-        elif value is True:
-            pairs.append((str(key), "true"))
-        elif value is False:
-            pairs.append((str(key), "false"))
+                pairs.append((str(key), scalar(item)))
         else:
-            pairs.append((str(key), str(value)))
+            pairs.append((str(key), scalar(value)))
     return urllib.parse.urlencode(pairs)
 
 
@@ -363,9 +388,13 @@ class AnamnesisClient:
 
     def remember(self, text: str, topic: str = "general", kind: str = "fact",
                  tags: str = "", source: str = "sdk", pinned: bool = False,
+                 agent_id: Optional[str] = None,
+                 metadata: Optional[Mapping[str, Any]] = None,
                  **extra: Any) -> Any:
         """POST /remember. Дополнительные поля API передаются через ``**extra``
-        (``priority``, ``ttl_days``, ``expires_at``, ``source_path``, ...).
+        (``priority``, ``ttl_days``, ``expires_at``, ``source_path``,
+        ``episode_id``, ...). ``agent_id`` и плоский ``metadata`` добавляются,
+        только если заданы: тело по умолчанию остаётся прежним.
         """
         body: dict[str, Any] = {
             "text": text,
@@ -375,6 +404,12 @@ class AnamnesisClient:
             "source": source,
             "pinned": pinned,
         }
+        if agent_id is not None:
+            body["agent_id"] = agent_id
+        if metadata is not None:
+            if not isinstance(metadata, Mapping):
+                raise TypeError("metadata must be a mapping of scalar values")
+            body["metadata"] = dict(metadata)
         for key, value in extra.items():
             if value is not None:
                 body[key] = value
@@ -394,11 +429,28 @@ class AnamnesisClient:
 
     def recall(self, query: str = "", **params: Any) -> Any:
         """GET /recall: ``query`` -> ``q``; остальные параметры (``limit``,
-        ``budget``, ``as_of``, ...) передаются как есть; ``None`` пропускается.
+        ``budget``, ``as_of``, ``agent_id``, ``episode_id``, ``kind``, ``tags``,
+        ``source``, ``created_from/to``, ``occurred_from/to``, ...) передаются
+        как есть; ``None`` пропускается. ``metadata={"env": "prod", "n": 5}``
+        раскладывается в ``metadata.env=...&metadata.n=...`` с JSON-типами.
         """
         query_params: dict[str, Any] = {"q": query}
         query_params.update(params)
         return self._request("GET", "/recall", params=query_params)
+
+    def memories(self, limit: int = 20, cursor: Optional[str] = None,
+                 **filters: Any) -> Any:
+        """GET /memories: страница фактов и те же фильтры, что у ``recall``.
+
+        Возвращает ``{"ok", "count", "items", "next_cursor"}``; чтобы получить
+        следующую страницу, передайте ``cursor=page["next_cursor"]``. Пустой
+        ``next_cursor`` означает конец списка. ``metadata`` принимает mapping.
+        """
+        query_params: dict[str, Any] = {"limit": limit}
+        if cursor:
+            query_params["cursor"] = cursor
+        query_params.update(filters)
+        return self._request("GET", "/memories", params=query_params)
 
     def fact_history(self, fact_id: int, context_lines: int = 2) -> Any:
         """GET /fact/{fact_id}/history: версии факта, замены и unified diff."""
@@ -418,9 +470,29 @@ class AnamnesisClient:
             return ""
         return value if isinstance(value, str) else str(value)
 
-    def forget(self, id: Optional[int] = None, topic: Optional[str] = None) -> Any:
-        """DELETE /forget?id=... | ?topic=...; что именно удалять, решает сервер."""
-        return self._request("DELETE", "/forget", params={"id": id, "topic": topic})
+    def forget(self, id: Optional[int] = None, topic: Optional[str] = None,
+               agent_id: Optional[str] = None, episode_id: Optional[str] = None,
+               dry_run: Optional[bool] = None) -> Any:
+        """DELETE /forget: ``id``/``topic`` плюс необязательные ``agent_id`` и
+        ``episode_id`` как ограничители области. Нужен хотя бы один селектор;
+        ``dry_run=True`` только посчитает совпадения. Права проверяет сервер.
+        """
+        return self._request("DELETE", "/forget", params={
+            "id": id, "topic": topic, "agent_id": agent_id,
+            "episode_id": episode_id, "dry_run": dry_run})
+
+    def expire(self, kinds: str = "reasoning,tool,code", days: int = 7,
+               limit: int = 50000, dry_run: bool = True,
+               agent_id: Optional[str] = None,
+               episode_id: Optional[str] = None) -> Any:
+        """POST /expire: проставить срок следам; ``dry_run=True`` по умолчанию.
+
+        ``agent_id``/``episode_id`` сужают выборку до области; без них — весь
+        store токена. Требуется право записи."""
+        return self._request("POST", "/expire", params={
+            "kinds": kinds, "days": days, "limit": limit,
+            "dry_run": dry_run, "agent_id": agent_id,
+            "episode_id": episode_id})
 
     def stats(self) -> Any:
         """GET /stats — сводка по фактам и темам."""

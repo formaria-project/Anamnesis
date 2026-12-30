@@ -261,6 +261,77 @@ def test_recall_variants():
     assert all(call["method"] == "GET" for call in transport.calls)
 
 
+def test_memory_scopes_metadata_memories_forget_and_expire():
+    client, transport = make_client(
+        json_response({"ok": True, "id": 1, "action": "inserted"}),
+        json_response({"context": "", "items": []}),
+        json_response({"ok": True, "count": 0, "items": [], "next_cursor": ""}),
+        json_response({"ok": True, "count": 0, "items": [], "next_cursor": "c2"}),
+        json_response({"ok": True, "deleted": 0}),
+        json_response({"ok": True, "dry_run": True}),
+    )
+    client.remember("факт", agent_id="alpha",
+                    metadata={"env": "prod", "n": 5}, episode_id="ep")
+    body = transport.calls[0]["body"]
+    assert body["agent_id"] == "alpha"
+    assert body["metadata"] == {"env": "prod", "n": 5}
+    assert body["episode_id"] == "ep"
+
+    client.recall(
+        "q", agent_id="alpha", episode_id="ep", kind="fact",
+        tags=["red", "blue"], source="agent", created_from="2026-01-01",
+        metadata={"env": "prod", "n": 5, "flag": True, "s": "true",
+                  "none": None})
+    url = transport.calls[1]["url"]
+    assert path_of(url) == "/recall"
+    parsed = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    assert parsed["agent_id"] == ["alpha"] and parsed["episode_id"] == ["ep"]
+    assert parsed["kind"] == ["fact"] and parsed["source"] == ["agent"]
+    assert parsed["tags"] == ["red", "blue"]
+    assert parsed["created_from"] == ["2026-01-01"]
+    # JSON-типы: строка "true" и "5" остаются строками, bool/число/null — как есть.
+    assert parsed["metadata.env"] == ['"prod"']
+    assert parsed["metadata.n"] == ["5"]
+    assert parsed["metadata.flag"] == ["true"]
+    assert parsed["metadata.s"] == ['"true"']
+    assert parsed["metadata.none"] == ["null"]
+
+    page = client.memories(limit=2, agent_id="alpha", tags=["a", "b"],
+                           metadata={"env": "prod"})
+    assert page["next_cursor"] == ""
+    url = transport.calls[2]["url"]
+    assert path_of(url) == "/memories"
+    parsed = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    assert parsed["limit"] == ["2"] and parsed["agent_id"] == ["alpha"]
+    assert parsed["tags"] == ["a", "b"]
+    assert parsed["metadata.env"] == ['"prod"']
+    assert "cursor" not in parsed
+    client.memories(limit=3, cursor="c1", include_superseded=True)
+    parsed = urllib.parse.parse_qs(
+        urllib.parse.urlsplit(transport.calls[3]["url"]).query)
+    assert parsed == {"limit": ["3"], "cursor": ["c1"],
+                      "include_superseded": ["true"]}
+
+    client.forget(agent_id="alpha", episode_id="ep", dry_run=True)
+    call = transport.calls[4]
+    assert call["method"] == "DELETE" and path_of(call["url"]) == "/forget"
+    assert query_of(call["url"]) == {"agent_id": "alpha", "episode_id": "ep",
+                                     "dry_run": "true"}
+
+    client.expire(kinds="tool", days=3, limit=10, dry_run=False,
+                  agent_id="alpha", episode_id="ep")
+    call = transport.calls[5]
+    assert call["method"] == "POST" and path_of(call["url"]) == "/expire"
+    assert query_of(call["url"]) == {
+        "kinds": "tool", "days": "3", "limit": "10", "dry_run": "false",
+        "agent_id": "alpha", "episode_id": "ep"}
+
+    with pytest.raises(TypeError):
+        client.recall("q", metadata={"nested": {"x": 1}})
+    with pytest.raises(TypeError):
+        client.remember("x", metadata=["not", "a", "mapping"])
+
+
 def test_fact_history_builds_path_and_context_lines():
     client, transport = make_client(
         json_response({"ok": True, "versions": []}),

@@ -18,6 +18,14 @@ Environment:
   INGEST_LLM_MODEL  default qwen3.5-4b
   INGEST_INBOX      default /srv/anamnesis/inbox
   INGEST_DONE       default /srv/anamnesis/processed
+  INGEST_AGENT_ID   default memory scope agent for stored facts (empty = none)
+  INGEST_EPISODE_ID default session/episode id (empty = none)
+  INGEST_METADATA   default flat JSON object with scalar metadata
+
+Scope precedence for a transcript: explicit CLI flag, then environment, then
+top-level fields of a JSON transcript (``agent_id``, ``episode_id`` or
+``session_id``, and ``metadata``). Facts keep ``episode_id`` so a session can
+be filtered and scoped-deleted as one run.
 """
 from __future__ import annotations
 
@@ -49,6 +57,9 @@ LLM_MODEL = os.environ.get("INGEST_LLM_MODEL", "qwen3.5-4b")
 INBOX = os.environ.get("INGEST_INBOX", "/srv/anamnesis/inbox")
 DONE = os.environ.get("INGEST_DONE", "/srv/anamnesis/processed")
 MAX_CHARS = int(os.environ.get("INGEST_MAX_CHARS", "12000"))
+DEFAULT_AGENT_ID = os.environ.get("INGEST_AGENT_ID", "").strip()
+DEFAULT_EPISODE_ID = os.environ.get("INGEST_EPISODE_ID", "").strip()
+DEFAULT_METADATA_RAW = os.environ.get("INGEST_METADATA", "").strip()
 
 PROMPT = """Ты — экстрактор фактов. Ниже транскрипт работы над проектом.
 Выдели только то, что стоит помнить между сессиями.
@@ -147,6 +158,49 @@ def transcript_occurred_at(raw: str) -> str | None:
     return None
 
 
+def parse_metadata_arg(value) -> dict | None:
+    """Разобрать metadata из CLI/окружения: только плоский JSON-объект."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, dict):
+        return value
+    try:
+        data = json.loads(str(value))
+    except Exception as exc:
+        raise ValueError(f"metadata должен быть JSON-объектом: {exc}") from None
+    if not isinstance(data, dict):
+        raise ValueError("metadata должен быть JSON-объектом")
+    return data
+
+
+def transcript_scope(raw: str) -> dict:
+    """Явные agent_id/episode_id/metadata из верхнего уровня JSON-транскрипта.
+
+    Ничего не придумывается: отсутствующих полей в результате нет. Для сессии
+    принимаются оба написания — ``episode_id`` и ``session_id`` (синоним).
+    """
+    out: dict = {}
+    stripped = (raw or "").lstrip()
+    if not (stripped.startswith("{") or stripped.startswith("[")):
+        return out
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return out
+    if not isinstance(data, dict):
+        return out
+    agent = data.get("agent_id")
+    if isinstance(agent, str) and agent.strip():
+        out["agent_id"] = agent.strip()
+    episode = data.get("episode_id") or data.get("session_id")
+    if isinstance(episode, str) and episode.strip():
+        out["episode_id"] = episode.strip()
+    meta = data.get("metadata")
+    if isinstance(meta, dict):
+        out["metadata"] = meta
+    return out
+
+
 def _transcript_text(raw: str) -> str:
     raw = raw.strip()
     if not raw:
@@ -222,7 +276,9 @@ def extract_heuristic(text: str) -> list[dict]:
     return out
 
 
-def store(items: list[dict], dry: bool, occurred_at: str | None = None) -> int:
+def store(items: list[dict], dry: bool, occurred_at: str | None = None,
+          agent_id: str = "", episode_id: str = "",
+          metadata: dict | None = None) -> int:
     if not items:
         return 0
     payload_items = []
@@ -237,6 +293,14 @@ def store(items: list[dict], dry: bool, occurred_at: str | None = None) -> int:
         # Время транскрипта передаём, только если оно было в метаданных.
         if occurred_at:
             item["occurred_at"] = occurred_at
+        # Область и metadata: только заданные; ручной прогон без них
+        # оставляет прежний payload (общая память, без области).
+        if agent_id:
+            item["agent_id"] = agent_id
+        if episode_id:
+            item["episode_id"] = episode_id
+        if metadata:
+            item["metadata"] = metadata
         payload_items.append(item)
     payload = {"items": payload_items}
     if dry:
@@ -248,7 +312,8 @@ def store(items: list[dict], dry: bool, occurred_at: str | None = None) -> int:
 
 
 def process(text: str, dry: bool, allow_heuristic: bool,
-            occurred_at: str | None = None) -> int:
+            occurred_at: str | None = None, agent_id: str = "",
+            episode_id: str = "", metadata: dict | None = None) -> int:
     try:
         items = extract_with_llm(text)
         mode = "llm"
@@ -259,7 +324,14 @@ def process(text: str, dry: bool, allow_heuristic: bool,
         print(f"ingest: llm unavailable ({exc}); using heuristic", file=sys.stderr)
         items = extract_heuristic(text)
         mode = "heuristic"
-    n = store(items, dry, occurred_at=occurred_at)
+    scope: dict = {}
+    if agent_id:
+        scope["agent_id"] = agent_id
+    if episode_id:
+        scope["episode_id"] = episode_id
+    if metadata:
+        scope["metadata"] = metadata
+    n = store(items, dry, occurred_at=occurred_at, **scope)
     print(f"ingest: {n} fact(s) via {mode}", file=sys.stderr)
     return n
 
@@ -271,24 +343,58 @@ def main() -> int:
     ap.add_argument("--stdin", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--require-llm", action="store_true")
+    ap.add_argument("--agent-id", default=None,
+                    help="memory scope agent_id (default: INGEST_AGENT_ID)")
+    ap.add_argument("--episode-id", default=None,
+                    help="session/episode id (default: INGEST_EPISODE_ID)")
+    ap.add_argument("--metadata", default=None,
+                    help="flat JSON object with scalar metadata (default: INGEST_METADATA)")
     args = ap.parse_args()
 
     if not (args.once or args.file or args.stdin):
         ap.print_help()
         return 1
 
+    try:
+        base_metadata = parse_metadata_arg(
+            args.metadata if args.metadata is not None else DEFAULT_METADATA_RAW)
+    except ValueError as exc:
+        ap.error(str(exc))
+    base_scope = {
+        "agent_id": (args.agent_id if args.agent_id is not None
+                     else DEFAULT_AGENT_ID),
+        "episode_id": (args.episode_id if args.episode_id is not None
+                       else DEFAULT_EPISODE_ID),
+        "metadata": base_metadata,
+    }
+
+    def scope_for(raw: str) -> dict:
+        # CLI/окружение сильнее полей транскрипта: оператор может перекрыть
+        # область явно. Пустые значения не заполняются догадками.
+        scope = dict(base_scope)
+        explicit = transcript_scope(raw)
+        for key in ("agent_id", "episode_id"):
+            if not scope.get(key) and explicit.get(key):
+                scope[key] = explicit[key]
+        if not scope.get("metadata") and explicit.get("metadata"):
+            scope["metadata"] = explicit["metadata"]
+        return {k: v for k, v in scope.items() if v}
+
+    def run_process(raw: str, text: str) -> int:
+        return process(text, args.dry_run, allow_heuristic,
+                       occurred_at=transcript_occurred_at(raw),
+                       **scope_for(raw))
+
     allow_heuristic = not args.require_llm
     total = 0
 
     if args.stdin:
         raw = read_raw(None)
-        return 0 if process(_transcript_text(raw), args.dry_run, allow_heuristic,
-                            transcript_occurred_at(raw)) >= 0 else 1
+        return 0 if run_process(raw, _transcript_text(raw)) >= 0 else 1
 
     if args.file:
         raw = read_raw(args.file)
-        total += process(_transcript_text(raw), args.dry_run, allow_heuristic,
-                         transcript_occurred_at(raw))
+        total += run_process(raw, _transcript_text(raw))
         return 0
 
     os.makedirs(DONE, exist_ok=True)
@@ -301,8 +407,7 @@ def main() -> int:
         text = _transcript_text(raw)
         ok = 0
         if text.strip():
-            ok = process(text, args.dry_run, allow_heuristic,
-                         transcript_occurred_at(raw))
+            ok = run_process(raw, text)
             total += max(ok, 0)
         if not args.dry_run and ok >= 0:
             stamp = time.strftime("%Y%m%d-%H%M%S")

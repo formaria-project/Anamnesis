@@ -349,6 +349,81 @@ test("forget supports id, topic, object forms and surfaces server 400", async ()
   assert.deepEqual(queryOf(calls[4].url), {});
 });
 
+test("memory scopes: remember extras, recall filters/metadata, memories, forget, expire", async () => {
+  const { client, calls } = makeClient(
+    ok({ ok: true, id: 1 }),
+    ok({ context: "", items: [] }),
+    ok({ ok: true, count: 0, items: [], next_cursor: "" }),
+    ok({ ok: true, count: 0, items: [], next_cursor: "c2" }),
+    ok({ ok: true, dry_run: true }),
+    ok({ ok: true, deleted: 0 }),
+  );
+  await client.remember("факт", {
+    agent_id: "alpha", episode_id: "ep", metadata: { env: "prod", n: 5 },
+  });
+  assert.equal(calls[0].method, "POST");
+  assert.equal(calls[0].body.agent_id, "alpha");
+  assert.equal(calls[0].body.episode_id, "ep");
+  assert.deepEqual(calls[0].body.metadata, { env: "prod", n: 5 });
+
+  await client.recall("q", {
+    agent_id: "alpha", episode_id: "ep", kind: "fact",
+    tags: ["red", "blue"], source: "agent", created_from: "2026-01-01",
+    metadata: { env: "prod", n: 5, flag: true, s: "true", none: null },
+  });
+  assert.equal(pathOf(calls[1].url), "/recall");
+  let search = new URL(calls[1].url).searchParams;
+  assert.equal(search.get("agent_id"), "alpha");
+  assert.equal(search.get("episode_id"), "ep");
+  assert.equal(search.get("kind"), "fact");
+  assert.deepEqual(search.getAll("tags"), ["red", "blue"]);
+  // JSON-типы: строка "true" остаётся строкой, null передаётся явно.
+  assert.equal(search.get("metadata.env"), '"prod"');
+  assert.equal(search.get("metadata.n"), "5");
+  assert.equal(search.get("metadata.flag"), "true");
+  assert.equal(search.get("metadata.s"), '"true"');
+  assert.equal(search.get("metadata.none"), "null");
+
+  const page = await client.memories({
+    limit: 2, agent_id: "alpha", tags: ["a", "b"],
+    metadata: { env: "prod" },
+  });
+  assert.equal(page.next_cursor, "");
+  assert.equal(pathOf(calls[2].url), "/memories");
+  search = new URL(calls[2].url).searchParams;
+  assert.equal(search.get("limit"), "2");
+  assert.equal(search.get("agent_id"), "alpha");
+  assert.deepEqual(search.getAll("tags"), ["a", "b"]);
+  assert.equal(search.get("metadata.env"), '"prod"');
+  assert.equal(search.has("cursor"), false);
+  await client.memories({ limit: 3, cursor: "c1", include_superseded: true });
+  assert.deepEqual(queryOf(calls[3].url), {
+    limit: "3", cursor: "c1", include_superseded: "true",
+  });
+
+  await client.expire({
+    kinds: "tool", days: 3, limit: 10, dry_run: true,
+    agent_id: "alpha", episode_id: "ep",
+  });
+  assert.equal(calls[4].method, "POST");
+  assert.equal(pathOf(calls[4].url), "/expire");
+  assert.deepEqual(queryOf(calls[4].url), {
+    kinds: "tool", days: "3", limit: "10", dry_run: "true",
+    agent_id: "alpha", episode_id: "ep",
+  });
+
+  await client.forget({ agent_id: "alpha", episode_id: "ep", dry_run: true });
+  assert.equal(calls[5].method, "DELETE");
+  assert.equal(pathOf(calls[5].url), "/forget");
+  assert.deepEqual(queryOf(calls[5].url), {
+    agent_id: "alpha", episode_id: "ep", dry_run: "true",
+  });
+  await assert.rejects(
+    client.recall("q", { metadata: { nested: { x: 1 } } }), TypeError);
+  await assert.rejects(
+    client.recall("q", { metadata: { bad: Number.NaN } }), TypeError);
+});
+
 test("stats is GET /stats", async () => {
   const payload = { ok: true, facts: 5, pinned: 1, topics: [["docs", 3]] };
   const { client, calls } = makeClient(ok(payload));

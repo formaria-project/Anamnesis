@@ -41,6 +41,7 @@
 | POST | `/ingest` | событие в очередь; эмбеддинги считает воркер |
 | GET | `/ingest/stats` | глубина и состав очереди, последние ошибки |
 | GET | `/recall` | гибридный поиск в бюджете |
+| GET | `/memories` | read-only список фактов с фильтрами и keyset-пагинацией; инспектор/отладка, не замена `/recall` |
 | GET | `/fact/{fact_id}/history` | история версий факта: цепочка замен и unified diff |
 | POST | `/recall_hook` | блок памяти, готовый к вставке в промпт |
 | GET | `/context` | постоянный блок «что известно»: только живое и содержательное (`pinned_only`, `include_superseded`, `include_expired`, `include_archived`, `traces` — флаги) |
@@ -51,8 +52,8 @@
 | POST | `/pin` | закрепить/открепить запись |
 | POST | `/reindex` | пересчитать векторы (`force=true` — после смены модели) |
 | POST | `/entity_backfill` | посчитать сущности у старых фактов |
-| POST | `/expire` | проставить срок задним числом (`dry_run` по умолчанию) |
-| DELETE | `/forget` | жёстко удалить запись или тему (`dry_run=true` — только посчитать; архивные удаляются физически) |
+| POST | `/expire` | проставить срок задним числом (`dry_run` по умолчанию; `agent_id`/`episode_id` сужают выборку) |
+| DELETE | `/forget` | жёстко удалить запись, тему или область (`dry_run=true` — только посчитать; архивные удаляются физически) |
 | POST | `/archive` | обратимо убрать записи в архив (`ids`, `id`, `topic`; `dry_run`) |
 | POST | `/restore` | вернуть записи из архива (конфликты с активными дублями — в `conflicts`) |
 | POST | `/dedupe` | дедупликация накопленных записей; `garbage=true` также удаляет отброшенные; архив не трогает |
@@ -122,6 +123,8 @@ curl -s -X POST localhost:8090/remember \
 | `source_path` | str, ≤512 | `""` | откуда буквально: файл, из которого вырезан чанк |
 | `source_line` | int, ≥0 | `0` | строка начала чанка в файле, 1-based; 0 — неизвестна |
 | `episode_id` | str, ≤128 | `""` | эпизод-владелец: `skill/<имя>`, id сессии, имя документа |
+| `agent_id` | str, slug | `""` | логическая область агента: `^[a-z0-9][a-z0-9_.-]{0,63}$`; пусто — область не задана |
+| `metadata` | плоский JSON-объект | `null` | до 32 ключей `^[a-z][a-z0-9_-]{0,63}$`; значения — `str`/`int`/`float`/`bool`/`null`; строка ≤1024 символов, канонический JSON ≤4096 байт; см. ниже |
 | `pinned` | bool | `false` | попадает в `/context` всегда, priority 100 |
 | `priority` | int 1–100 | по `kind` | явно перебивает автоматический |
 | `ttl_days` | int | по `kind` | через сколько дней запись перестанет выдаваться |
@@ -143,6 +146,45 @@ TTL по умолчанию ставится только для «состоя�
 `sha-duplicate` и объединение дозаполняют только пустую дату события и не
 затирают уже известную. У записей, созданных до появления поля, оно остаётся
 `NULL` (backfill не делается).
+
+### Область и metadata
+
+`agent_id` и `metadata` — необязательная логическая разметка записи. Они не
+создают отдельный store: запись по-прежнему принадлежит выбранному тенанту,
+профилю/команде, а область лишь помогает группировать и фильтровать факты
+внутри него. Формат полей одинаков у `RememberIn` (`/remember`,
+`/remember_bulk`, `/source/version`) и `IngestItem` (`/ingest`).
+
+* `agent_id` — короткий slug `^[a-z0-9][a-z0-9_.-]{0,63}$`. Пустая строка,
+  `null` или отсутствие поля значат «область не задана» (`NULL` в базе).
+  Невалидный slug — `422`.
+* `metadata` — плоский JSON-объект (вложенные объекты и массивы запрещены).
+  Ключ — `^[a-z][a-z0-9_-]{0,63}$`; не больше 32 ключей; значение — только
+  скаляр `str`, `int`, `float`, `bool` или `null`. Строка не длиннее 1024
+  символов, весь канонический JSON — не больше 4096 байт; числа должны быть
+  конечными. NUL-символ запрещён, а строка, похожая на секрет (её меняет
+  редактор секретов), отклоняется. Нарушение любого ограничения — `422`.
+  `null` в значении — допустимое значение ключа, а `metadata: null` — отсутствие
+  метаданных.
+* Числа сравниваются без различия `int`/`float`: `5` и `5.0` — одно значение.
+  Строки не приводятся к другим типам: `"true"` — строка, `true` — boolean;
+  `"5"` — строка, `5` — число. Секреты в `metadata` не маскируются, а
+  отклоняются.
+* `episode_id` — отдельный провенанс-идентификатор эпизода (сессия, документ),
+  не область доступа. Вопросы «тот же агент/эпизод» решаются фильтрами
+  `/recall` и `/memories`, а не отдельным хранилищем.
+* Старые записи получают `agent_id = NULL` и `metadata = NULL`: backfill не
+  выполняется. В нефильтрованных запросах они видны; фильтр по конкретному
+  `agent_id` или `metadata.<key>` их не находит.
+* Область **не меняет дедупликацию**. Тот же текст в том же `topic`/`kind`
+  по-прежнему даёт `duplicate`/`merged`/`updated`, даже если пришёл с другим
+  `agent_id`. Повторная запись только дозаполняет пустые `agent_id`/`metadata`
+  и не затирает уже известные значения; `metadata` дозаполняется как единое
+  поле целиком, а не по отдельным ключам. Новая версия при `merged` (более длинный текст)
+  наследует `agent_id`/`metadata` исходной записи, если у новой они не заданы.
+
+В выдаче `/recall` и `/memories` запись содержит `agent_id` (slug или `null`),
+`metadata` (объект или `null`) и `episode_id` (пустая строка, если не задан).
 
 Ответ всегда `ok: true` плюс исход:
 
@@ -232,6 +274,8 @@ near-dup-поиск, семантическая консолидация и `ON 
 | `embed` | `true` | `false` оставляет запись только в лексическом поиске |
 | `source_path`, `source_line` | `""` / `0` | Провенанс: файл/сессия и строка или номер события |
 | `episode_id`, `source_hash` | `""` | Эпизод (id сессии) и версия источника |
+| `agent_id` | `""` | Логическая область агента (slug); пусто — не задана |
+| `metadata` | `null` | Плоский JSON-объект скаляров; те же ограничения и `422`, что у `/remember` |
 | `occurred_at` | `null` | Время события, как в `/remember`: дата или timestamp с зоной; пусто — неизвестно, не «сейчас» |
 
 Ответ:
@@ -253,6 +297,11 @@ near-dup-поиск, семантическая консолидация и `ON 
 секреты в `text` и пересчитывает `sha`, если текст изменился; элемент,
 превысивший лимит уже после постановки (старым клиентом или прямой вставкой),
 будет отклонён воркером.
+
+`agent_id` и `metadata` необязательны; без них payload и поведение очереди
+прежние. Формат и ограничения те же, что в [«Область и metadata»](#область-и-metadata)
+у `/remember`: область не меняет правила дублирования, а при повторной записи
+дозаполняет только пустые поля.
 
 ## GET /recall
 
@@ -286,6 +335,15 @@ near-dup-поиск, семантическая консолидация и `ON 
 | `time_basis` | `created` | `created` \| `occurred` | основа возраста/`temporal`: `created` — `valid_from`/`created_at` (прежнее ранжирование), `occurred` — `occurred_at` с fallback на `created_at` |
 | `occurred_from` | — | ISO-8601 | нижняя граница по явной дате события, включительно; пусто — без границы |
 | `occurred_to` | — | ISO-8601 | верхняя граница по явной дате события, включительно; дата `YYYY-MM-DD` покрывает весь день UTC, timestamp — точное значение |
+| `agent_id` | — | slug | только записи этой области; пусто — без фильтра; невалидный slug → `422` |
+| `episode_id` | — | ≤128 | точное совпадение `episode_id`; пусто — без фильтра |
+| `kind` | — | ≤128 | точное совпадение `kind`; явный `kind` включает следовые kind (`reasoning`, `tool`, `trace`) даже без `traces=true` |
+| `tags` | — | | теги через запятую и/или повторяемые параметры; должны совпасть **все** теги; тег ≤64 символов без пробелов, до 32 тегов |
+| `source` | — | ≤200 | точное совпадение `source` |
+| `created_from` | — | ISO-8601 | нижняя граница по `created_at`, включительно; дата — полночь UTC |
+| `created_to` | — | ISO-8601 | верхняя граница по `created_at`; дата `YYYY-MM-DD` покрывает весь день UTC, timestamp включителен |
+| `metadata.<key>` | — | | равенство скалярному значению metadata; ключ и значение проверяются, см. [«Области памяти и фильтры»](#области-памяти-и-фильтры) |
+| `traces` | false | | включить следовые kind (`reasoning`, `tool`, `trace`); также включаются `ANAMNESIS_TRACES_IN_RECALL=1` или явным `kind` |
 | `include_superseded` | false | | вернуть и погашенные, с полями `invalid_at` / `superseded_by` |
 | `include_expired` | false | | вернуть и записи с истёкшим TTL (по умолчанию скрыты) |
 | `include_archived` | false | | вернуть и архивные записи (`archived_at<>''`); с ними приходит поле `archived_at` |
@@ -328,6 +386,7 @@ near-dup-поиск, семантическая консолидация и `ON 
      "expires_at": "2027-02-02T09:12:00", "review_after": "2026-12-04T09:12:00",
      "source": "skills-index", "source_path": "C:/skills/fdm-design-engineer/SKILL.md",
      "source_line": 42, "episode_id": "skill:fdm-design-engineer",
+     "agent_id": "planner", "metadata": {"env": "prod", "n": 5},
      "stale": false, "verified_at": "2026-11-28T10:00:00+00:00",
      "archived_at": "", "occurred_at": "2026-11-04T09:12:00+00:00",
      "duplicate_count": 2, "revision_count": 1,
@@ -350,6 +409,8 @@ near-dup-поиск, семантическая консолидация и `ON 
 `source_path`/`source_line`/`episode_id` в выдаче — тот же провенанс, что пришёл
 при записи: из него строится «открыть место в файле». Пустая строка и `0` значат
 «источник не записан» (ручная заметка, старая запись), а не «файл с первой строки».
+`agent_id` — slug области или `null`, если область не задана; `metadata` —
+объект или `null`. У старых записей оба поля равны `null`.
 
 `channels` — сколько кандидатов дал каждый канал до дедупа: по нему видно, что
 сработало. `entity` больше нуля при запросе с кодом (`PSU450`), адресом или путём;
@@ -397,8 +458,9 @@ near-dup-поиск, семантическая консолидация и `ON 
 свежести. `time_basis` и `reference_date` не добавляют `occurred_at` в поиск и
 не меняют кандидатов до ограничителей.
 
-`occurred_from` / `occurred_to` — явный фильтр по дате события; он применяется
-сразу после слияния каналов и до `max_rrf` и ограничителей выдачи. В него
+`occurred_from` / `occurred_to` — явный фильтр по дате события. Он применяется
+в SQL-каналах (лексика, редкие термы, сущности, вектор) и финальной
+пост-проверкой после слияния, до `max_rrf` и ограничителей выдачи. В него
 попадают только записи с `occurred_at`: записи без даты события не
 подставляют `created_at` и в диапазон не попадают. Границы включительны:
 `occurred_from` ≤ `occurred_at` ≤ `occurred_to`. Дата `YYYY-MM-DD` в
@@ -407,8 +469,9 @@ near-dup-поиск, семантическая консолидация и `ON 
 (`occurred_from > occurred_to`) и мусор в параметрах дают `422`. Без обеих
 границ фильтр выключен, и старые записи не исчезают.
 
-`channels` и `matched`/`reason` по-прежнему описывают кандидатов каналов до
-этого явного фильтра: если все совпадения оказались вне диапазона, `items`
+`channels` и `matched`/`reason` описывают кандидатов каналов до финальной
+пост-проверки: SQL-каналы уже сужены фильтрами, но если все кандидаты отсеяны
+только на финальном шаге (например, векторным или графовым каналом), `items`
 будет пуст, а `matched` может остаться `true`.
 
 В ответе `/recall` есть `reference_date` (нормализованный ISO с зоной),
@@ -417,6 +480,73 @@ near-dup-поиск, семантическая консолидация и `ON 
 исходная дата), а у элемента — `occurred_at` (`""`, если дата неизвестна).
 `time_basis=occurred` и `occurred_from`/`occurred_to` независимы: основа
 меняет только возраст/`temporal`, явный диапазон — только состав выдачи.
+
+### Области памяти и фильтры
+
+Фильтры `agent_id`, `episode_id`, `kind`, `tags`, `source`, `created_from`,
+`created_to`, `occurred_from`, `occurred_to` и `metadata.<key>` сужают выдачу
+`/recall`; они необязательны и комбинируются как AND. Точные поля (`agent_id`,
+`episode_id`, `kind`, `source`) сравниваются на равенство. `tags` принимает
+повторяемые параметры и/или строку через запятую; должны совпасть **все**
+указанные теги; тег — до 64 символов без пробелов, тегов не больше 32.
+Невалидный slug, дата, тег или metadata дают `422`.
+
+`created_from`/`created_to` фильтруют по `created_at`, а
+`occurred_from`/`occurred_to` — только по явному `occurred_at` (старые записи
+без даты события в диапазон не попадают). Дата `YYYY-MM-DD` в `*_to` покрывает
+весь день UTC, timestamp включителен; в `*_from` дата означает полночь UTC.
+Обратный порядок границ — `422`. `time_basis=occurred` на фильтры не влияет.
+
+`metadata.<key>=<value>` — равенство значению metadata. Значение сначала
+разбирается как JSON-скаляр; если это не JSON, оно считается строкой:
+`metadata.env=prod` ищет строку `"prod"`, `metadata.flag=true` — boolean
+`true`, `metadata.n=5` — число `5`. Чтобы найти строку `"true"` или `"5"`,
+значение передают в JSON-кавычках (`metadata.s="true"`, `metadata.m="5"`; в
+URL — `metadata.s=%22true%22`). JSON-объект или массив в значении, повтор
+ключа, недопустимый ключ/значение, NUL и строка, похожая на секрет, — `422`.
+Параметры с префиксом `metadata.` не игнорируются: ключ обязан подходить под
+`^[a-z][a-z0-9_-]{0,63}$`.
+
+```bash
+# область, эпизод, все теги и типизированные metadata
+curl -s -G "$ANAMNESIS_URL/recall" \
+  -H "X-Context-Token: $ANAMNESIS_TOKEN" \
+  --data-urlencode 'q=порт' \
+  --data-urlencode 'agent_id=planner' \
+  --data-urlencode 'episode_id=session-42' \
+  --data-urlencode 'tags=prod' --data-urlencode 'tags=eu' \
+  --data-urlencode 'metadata.env=prod' \
+  --data-urlencode 'metadata.n=5' \
+  --data-urlencode 'metadata.flag=true'
+
+# строки "true" и "5" не равны boolean true и числу 5
+curl -s -G "$ANAMNESIS_URL/recall" \
+  -H "X-Context-Token: $ANAMNESIS_TOKEN" \
+  --data-urlencode 'q=флаг' \
+  --data-urlencode 'metadata.s="true"' \
+  --data-urlencode 'metadata.m="5"'
+```
+
+Следовые kind (`reasoning`, `tool`, `trace`) в `/recall` по умолчанию
+скрываются. Их открывает `traces=true`, переменная
+`ANAMNESIS_TRACES_IN_RECALL=1` (глобально) или **любой явный `kind`**: иначе
+`kind=reasoning` без `traces=true` всегда возвращал бы пустоту. Явный `kind`
+при этом оставляет только записи этого типа.
+
+Фильтры применяются не только к готовой выдаче: whitelisted-условия
+подставляются в SQL лексического канала, редких термов, канала сущностей и
+векторного поиска. На PostgreSQL векторный запрос при активных фильтрах
+соединяет `facts` с `fact_vec` и фильтрует до `LIMIT`; на SQLite используется
+`fact_id IN (SELECT id FROM facts WHERE …)`; пул векторных соседей при
+фильтрах удваивается. Графовый канал и страховочные выборки дополнительно
+проходят финальную проверку после слияния, до `max_rrf` и ограничителей
+выдачи. Поэтому запись мимо фильтра не попадает в ранжирование ни из одного
+канала; нефильтрованные запросы идут прежним путём.
+
+Записи без области (`agent_id IS NULL`) и без metadata видны в нефильтрованном
+запросе, но не проходят фильтр по конкретному `agent_id` или
+`metadata.<key>`. `episode_id` без значения (`""`) аналогично не совпадает с
+заданным `episode_id`.
 
 ### Слои выдачи
 
@@ -508,6 +638,90 @@ L1, при `budget < 240` остаются только L0/L1. Внутри L0 `
 (признак важности и кандидат на будущее затухание). `revision_count` — какая это
 версия: 0 — исходная, 1 — первая правка, 2 — вторая.
 
+## GET /memories
+
+Read-only инспектор содержимого выбранного store: список фактов без скоринга,
+сборки `context`, бюджета и дедупликации. Это инструмент обзора и отладки, а не
+замена `/recall`; для ответа агенту используйте `/recall` или `/recall_hook`.
+Нужен токен и право чтения: роли `reader` достаточно, `editor`/`admin` тоже
+подходят. Метод ничего не меняет и не увеличивает `hits`.
+
+| Параметр | По умолчанию | Смысл |
+|---|---|---|
+| `limit` | 20 | размер страницы, 1…200 |
+| `cursor` | `""` | непрозрачная строка из `next_cursor` предыдущей страницы; невалидный или неположительный курсор → `400` `"invalid cursor"` |
+| `agent_id`, `episode_id`, `kind`, `tags`, `source` | — | те же whitelisted-фильтры, что у `/recall`: точные `agent_id`/`episode_id`/`kind`/`source`, все теги в `tags` (повторяемые или через запятую) |
+| `created_from`, `created_to`, `occurred_from`, `occurred_to` | — | те же диапазоны дат, что у `/recall`; `occurred_*` только по явному `occurred_at`, дата в `*_to` покрывает весь день UTC |
+| `metadata.<key>=<value>` | — | равенство скалярному значению metadata; разбор и ошибки `422` — как у `/recall` |
+| `include_superseded` | false | вернуть и погашенные записи (`invalid_at`, `superseded_by`) |
+| `include_expired` | false | вернуть и записи с истёкшим TTL |
+| `include_archived` | false | вернуть и архивные записи (`archived_at<>''`) |
+| `as_of` | — | срез видимости: `valid_from ≤ as_of`, `invalid_at` пуст или позже `as_of`, TTL не истёк на `as_of` |
+
+Видимость та же, что у `/recall`: по умолчанию скрыты погашенные, протухшие и
+архивные записи; `as_of` сам по себе архив не открывает, а
+`include_archived` не отменяет проверки `invalid_at` и `expires_at`. Следовые
+kind (`reasoning`, `tool`, `trace`) в списке **не скрываются** — это обзор
+памяти, а не выдача для промпта. Явный `kind` оставляет только выбранный тип.
+
+Порядок — `id` по убыванию (сначала новые), одинаковый на SQLite и PostgreSQL.
+Курсор — keyset по `id`: продолжение всегда идёт после последней записи
+предыдущей страницы. `next_cursor` пуст (`""`) на последней странице; в
+остальных случаях передайте его в `cursor`, чтобы получить следующую.
+`count` — размер **этой** страницы (`len(items)`), а не общее число совпадений.
+Невалидные фильтры (slug, дата, тег, `metadata.*`) дают `422`.
+
+```bash
+# первая страница
+curl -s -G "$ANAMNESIS_URL/memories" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
+  --data-urlencode 'limit=50' --data-urlencode 'agent_id=planner' \
+  --data-urlencode 'metadata.env=prod'
+
+# следующая страница: подставьте next_cursor из предыдущего ответа
+curl -s -G "$ANAMNESIS_URL/memories" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
+  --data-urlencode 'limit=50' --data-urlencode 'agent_id=planner' \
+  --data-urlencode 'cursor=eyJ2IjoxLCJpZCI6OTEzN30'
+```
+
+Ответ:
+
+```json
+{
+  "ok": true,
+  "count": 2,
+  "items": [
+    {"id": 9138, "topic": "infra/power", "kind": "constraint",
+     "text": "PSU450 тянет одну карту ~180 Вт", "tags": "power gpu",
+     "source": "manual", "pinned": false, "priority": 75,
+     "created_at": "2026-12-30T10:00:00+00:00", "updated_at": "2026-12-30T10:00:00+00:00",
+     "occurred_at": "", "hits": 3, "valid_from": "2026-12-30T10:00:00+00:00",
+     "invalid_at": "", "superseded_by": null, "expires_at": "", "review_after": "",
+     "verified_at": "2026-12-30T10:00:00+00:00", "duplicate_count": 0,
+     "revision_count": 0, "ent_at": "", "source_path": "", "source_line": 0,
+     "episode_id": "session-42", "agent_id": "planner",
+     "metadata": {"env": "prod", "n": 5}, "source_hash": "", "archived_at": ""},
+    {"id": 9137, "topic": "print/petg", "kind": "settings",
+     "text": "PETG печатать: сопло 240, стол 80", "tags": "", "source": "manual",
+     "pinned": false, "priority": 65, "created_at": "2026-12-29T09:00:00+00:00",
+     "updated_at": "2026-12-29T09:00:00+00:00", "occurred_at": "",
+     "hits": 0, "valid_from": "2026-12-29T09:00:00+00:00", "invalid_at": "",
+     "superseded_by": null, "expires_at": "2027-03-29T09:00:00+00:00",
+     "review_after": "2027-02-25T09:00:00+00:00", "verified_at": "2026-12-29T09:00:00+00:00",
+     "duplicate_count": 0, "revision_count": 0, "ent_at": "",
+     "source_path": "", "source_line": 0, "episode_id": "", "agent_id": null,
+     "metadata": null, "source_hash": "", "archived_at": ""}
+  ],
+  "next_cursor": "eyJ2IjoxLCJpZCI6OTEzN30"
+}
+```
+
+`items` содержат полный сохранённый текст (без `cropped`/`max_chars`) и
+служебные поля записи: `source_path`, `source_line`, `episode_id`, `agent_id`,
+`metadata`, `archived_at`, `occurred_at`, `hits`, `duplicate_count`,
+`revision_count`, `ent_at` и т. д. Полей ранжирования (`score`, `layer`,
+`age_days`, `temporal`, `ent`, `graph_hops`) здесь нет. Старые записи
+возвращаются с `agent_id: null` и `metadata: null`.
+
 ## POST /recall_hook
 
 Вызывается shell-хуком агента. Тело:
@@ -537,6 +751,8 @@ L1, при `budget < 240` остаются только L0/L1. Внутри L0 `
 
 `/recall_hook` вызывает recall без `include_archived`: архивные записи в блок
 памяти не попадают никогда.
+Whitelisted-фильтры `/recall` (`agent_id`, `episode_id`, `metadata.*` и
+остальные) в `/recall_hook` не добавлены: его тело и контракт прежние.
 
 ## Клиентский плагин: запись после завершения ответа
 
@@ -1066,18 +1282,26 @@ Dream создаёт выводы только с ≥2 свидетельств�
 | `days` | 7 | старше какого возраста считать просроченным |
 | `limit` | 50000 | сколько записей за один вызов (1…1 000 000) |
 | `dry_run` | **true** | только посчитать и показать первые 20 id |
+| `agent_id` | — | сузить выборку до записей этой области; невалидный slug → `422` |
+| `episode_id` | — | сузить выборку до записей этого эпизода; строка ≤128, NUL → `422` |
 
 Ответ: `{ok, dry_run, kinds, days, cutoff, would_expire | expired, sample}`.
 `dry_run=true` даёт `would_expire` и `sample`, `dry_run=false` — `expired`.
 Закреплённые (`pinned`) и архивные (`archived_at<>''`) не трогаются ни в каком
-режиме.
+режиме. Нужно право записи: токен с ролью `reader` получит `403`.
+`agent_id`/`episode_id` только сужают выборку внутри выбранного store
+(тенант/профиль/команда по токену); область не заменяет изоляцию.
 
 ```bash
-# сколько уйдёт в архив — ничего не пишется
+# сколько записей станет просроченным — ничего не пишется
 curl -X POST "$ANAMNESIS_URL/expire?days=7" -H "X-Context-Token: $ANAMNESIS_TOKEN"
 
 # применить
 curl -X POST "$ANAMNESIS_URL/expire?days=7&dry_run=false" -H "X-Context-Token: $ANAMNESIS_TOKEN"
+
+# только следы одного агента/эпизода: сначала сухой прогон
+curl -X POST "$ANAMNESIS_URL/expire?days=7&agent_id=planner&episode_id=session-42" \
+  -H "X-Context-Token: $ANAMNESIS_TOKEN"
 ```
 
 `/expire` не запускается автоматически при миграции: установка срока старым
@@ -1248,18 +1472,51 @@ first»); MemFS-факт — `409 memfs_owned`.
 
 ## DELETE /forget
 
-`?id=42` — одна запись, `?topic=cad` — вся тема. Возвращает
-`{"ok": true, "deleted": N}`. Факт, ключ и вектор удаляются вместе.
+Селектор обязателен: нужен хотя бы один из `id`, `topic`, `agent_id`,
+`episode_id`. Без них — `400` (`give id, topic, agent_id or episode_id`).
+Нужно право записи: токен с ролью `reader` получит `403`.
+
+| Селектор | Что удаляется |
+|---|---|
+| `id=42` | одна запись |
+| `topic=cad` | все записи темы (включая погашенные, просроченные и архивные) |
+| `agent_id=planner` | все записи этой области в выбранном store |
+| `episode_id=session-42` | все записи этого эпизода в выбранном store |
+| `agent_id=planner&topic=cad` | пересечение: тема `cad` только внутри области `planner` |
+
+`agent_id` и `episode_id` — ограничители области: они сужают выборку и
+работают вместе с `id`/`topic`, но сами по себе тоже являются селектором.
+`id`, не попавший в заданную область, даёт `deleted: 0`, а не `404`.
+Область действует только внутри store, выбранного токеном, тенантом,
+профилем или `X-Context-Team`; параметры не позволяют выйти за его пределы.
+
+Ответ при реальном удалении:
+
+```json
+{"ok": true, "deleted": N, "count": N}
+```
 
 `dry_run=true` ничего не меняет и возвращает
 `{"ok": true, "dry_run": true, "would_delete": N, "count": N, "ids": [...], "truncated": bool}`
-(`ids` — первые 100 id; при теме — по возрастанию id). `/forget` — **жёсткое**
-удаление: строки `facts` и следы (`fact_vec`, `fact_keys`, `fact_entity`,
-`fact_link`, `fact_hash`, граф) стираются физически, **включая уже архивные
-записи**. Если в выбранной теме/по id есть MemFS-факт — `409 memfs_owned` даже
-в `dry_run`. Несуществующий id даёт `deleted: 0`, не ошибку. Ошибочно
-удалённое вернуть через `/restore` нельзя — только из резервной копии; для
-обратимости используйте `POST /archive`.
+(`ids` — первые 100 id по возрастанию; `truncated` — есть ли ещё). `/forget` —
+**жёсткое** удаление: строки `facts` и следы (`fact_vec`, `fact_keys`,
+`fact_entity`, `fact_link`, `fact_hash`, `fact_meta`, граф) стираются
+физически, **включая уже архивные записи**. Если в выбранной теме/id/области
+есть MemFS-факт — `409 memfs_owned` даже в `dry_run`. Несуществующий id даёт
+`deleted: 0`, не ошибку. Ошибочно удалённое вернуть через `/restore` нельзя —
+только из резервной копии; для обратимости используйте `POST /archive`.
+
+```bash
+# посчитать, что удалит область, ничего не удаляя
+curl -s -X DELETE -G "$ANAMNESIS_URL/forget" \
+  -H "X-Context-Token: $ANAMNESIS_TOKEN" \
+  --data-urlencode 'agent_id=planner' --data-urlencode 'dry_run=true'
+
+# удалить только один эпизод этого агента
+curl -s -X DELETE -G "$ANAMNESIS_URL/forget" \
+  -H "X-Context-Token: $ANAMNESIS_TOKEN" \
+  --data-urlencode 'agent_id=planner' --data-urlencode 'episode_id=session-42'
+```
 
 ## POST /archive
 
@@ -1478,6 +1735,11 @@ sha256; открытый токен возвращается один раз п�
   `/memfs/import`)
   требуют `admin`; `/recall_hook` — `read`; остальные GET — `read`, POST/
   PATCH/DELETE изменяющие — `write`.
+- `GET /memories` требует `read`: роли `reader` достаточно. Изменяющие
+  `DELETE /forget` и `POST /expire` требуют `write`: `reader` получит `403`.
+  `agent_id`/`episode_id` в этих запросах лишь сужают выборку внутри
+  store, выбранного токеном/профилем/командой; tenant/profile/team-изоляцию
+  они не ослабляют.
 - Фоновые воркеры (очередь `/ingest`, LLM, maintenance, graph backfill)
   обходят активных тенантов; действия с токеном тенанта выполняются только в
   его хранилище. На одну базу фоновые воркеры запускает только один процесс-

@@ -50,6 +50,14 @@ Anamnesis — самохостируемый сервис долговремен
   явный диапазон `occurred_from`/`occurred_to`; по умолчанию ранжирование
   прежнее (`time_basis=created`). Формат и семантика — в
   [docs/api.md](docs/api.md).
+- **Области памяти и типизированные фильтры metadata.** У факта могут быть
+  необязательные `agent_id`, `episode_id` и плоский объект `metadata`.
+  `/recall` принимает whitelisted-фильтры по ним, включая типизированное
+  равенство `metadata.<key>` (`"true"` и `true` различаются), а read-only
+  `GET /memories` показывает записи с keyset-пагинацией. `/forget` и
+  `/expire` можно сузить по области. Области — логическая разметка внутри
+  одного store, а не ACL; см. [docs/api.md](docs/api.md),
+  [docs/retrieval.md](docs/retrieval.md) и [docs/storage.md](docs/storage.md).
 - **Память без инвалидации кеша промпта.** Хук `pre_llm_call` добавляет
   найденную память в пользовательское сообщение, а не в system prompt.
 - **Работа без LLM.** `ANAMNESIS_LLM_URL` и `ANAMNESIS_LLM_MODEL` по умолчанию не

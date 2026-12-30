@@ -189,3 +189,148 @@ def test_main_stdin_reads_metadata_time(monkeypatch):
     assert si.main() == 0
     assert seen["occurred_at"] == "2026-03-14T00:00:00+00:00"
     assert seen["text"] == "user: привет"
+
+
+# --- область памяти: agent_id, episode_id, metadata ---------------------------
+
+
+def test_parse_metadata_arg_accepts_object_and_rejects_other_shapes():
+    assert si.parse_metadata_arg('{"env": "prod", "n": 5}') == {"env": "prod", "n": 5}
+    assert si.parse_metadata_arg(None) is None and si.parse_metadata_arg("") is None
+    for bad in ("[1, 2]", '"str"', "5", "not-json", "{broken"):
+        with pytest.raises(ValueError):
+            si.parse_metadata_arg(bad)
+
+
+def test_transcript_scope_reads_only_explicit_top_level_fields():
+    raw = json.dumps({
+        "agent_id": "alpha", "session_id": "sess-7",
+        "metadata": {"env": "prod", "n": 5},
+        "messages": [{"role": "user", "content": "hi",
+                      "episode_id": "nested-ignored"}]})
+    assert si.transcript_scope(raw) == {
+        "agent_id": "alpha", "episode_id": "sess-7",
+        "metadata": {"env": "prod", "n": 5}}
+    assert si.transcript_scope(json.dumps({"episode_id": "ep-1"})) == {
+        "episode_id": "ep-1"}
+    assert si.transcript_scope(json.dumps({"metadata": ["not", "object"]})) == {}
+    assert si.transcript_scope("plain text") == {}
+    assert si.transcript_scope(json.dumps([{"agent_id": "x"}])) == {}
+
+
+def test_store_payload_carries_scope_only_when_given(monkeypatch):
+    calls = []
+    monkeypatch.setattr(si, "_http", lambda method, url, body=None,
+                        headers=None, timeout=60: calls.append(body) or {"count": 1})
+    items = [{"text": "факт", "topic": "t"}]
+    si.store(items, False, occurred_at="2026-03-14T00:00:00+00:00",
+             agent_id="alpha", episode_id="ep-1",
+             metadata={"env": "prod", "n": 5})
+    first = calls[0]["items"][0]
+    assert first["agent_id"] == "alpha"
+    assert first["episode_id"] == "ep-1"
+    assert first["metadata"] == {"env": "prod", "n": 5}
+    assert first["occurred_at"] == "2026-03-14T00:00:00+00:00"
+    si.store(items, False)
+    second = calls[1]["items"][0]
+    assert "agent_id" not in second and "episode_id" not in second
+    assert "metadata" not in second and "occurred_at" not in second
+
+
+def test_process_forwards_scope_to_store(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(si, "extract_with_llm",
+                        lambda text: [{"text": "выделенный факт"}])
+
+    def fake_store(items, dry, occurred_at=None, **scope):
+        seen.update(scope)
+        return len(items)
+
+    monkeypatch.setattr(si, "store", fake_store)
+    assert si.process("т", False, True, agent_id="alpha", episode_id="ep-1",
+                      metadata={"env": "prod"}) == 1
+    assert seen == {"agent_id": "alpha", "episode_id": "ep-1",
+                    "metadata": {"env": "prod"}}
+
+
+def _run_file_scope(monkeypatch, tmp_path, raw, argv_extra):
+    path = tmp_path / "transcript.json"
+    path.write_text(raw, encoding="utf-8")
+    seen = {}
+
+    def fake_process(text, dry, allow, occurred_at=None, **scope):
+        seen.update(text=text, occurred_at=occurred_at, **scope)
+        return 1
+
+    monkeypatch.setattr(si, "process", fake_process)
+    monkeypatch.setattr("sys.argv", ["session_ingest.py", "--file", str(path)] + argv_extra)
+    return si.main(), seen
+
+
+def test_main_passes_transcript_scope(monkeypatch, tmp_path):
+    monkeypatch.setattr(si, "DEFAULT_AGENT_ID", "")
+    monkeypatch.setattr(si, "DEFAULT_EPISODE_ID", "")
+    monkeypatch.setattr(si, "DEFAULT_METADATA_RAW", "")
+    raw = json.dumps({"agent_id": "alpha", "session_id": "sess-7",
+                      "metadata": {"env": "prod"},
+                      "messages": [{"role": "user", "content": "обсудили 0.8"}]})
+    rc, seen = _run_file_scope(monkeypatch, tmp_path, raw, [])
+    assert rc == 0
+    assert seen["agent_id"] == "alpha" and seen["episode_id"] == "sess-7"
+    assert seen["metadata"] == {"env": "prod"}
+
+
+def test_main_cli_and_env_scope_override_transcript(monkeypatch, tmp_path):
+    monkeypatch.setattr(si, "DEFAULT_AGENT_ID", "")
+    monkeypatch.setattr(si, "DEFAULT_EPISODE_ID", "")
+    monkeypatch.setattr(si, "DEFAULT_METADATA_RAW", "")
+    raw = json.dumps({"agent_id": "from-file", "episode_id": "file-ep",
+                      "metadata": {"env": "file"},
+                      "messages": [{"role": "user", "content": "x"}]})
+    rc, seen = _run_file_scope(
+        monkeypatch, tmp_path, raw,
+        ["--agent-id", "cli-agent", "--metadata", '{"env": "cli"}'])
+    assert rc == 0
+    assert seen["agent_id"] == "cli-agent"
+    assert seen["episode_id"] == "file-ep"
+    assert seen["metadata"] == {"env": "cli"}
+
+    monkeypatch.setattr(si, "DEFAULT_AGENT_ID", "env-agent")
+    monkeypatch.setattr(si, "DEFAULT_EPISODE_ID", "env-ep")
+    monkeypatch.setattr(si, "DEFAULT_METADATA_RAW", '{"env": "env"}')
+    rc, seen = _run_file_scope(monkeypatch, tmp_path, raw, [])
+    assert rc == 0
+    assert seen["agent_id"] == "env-agent" and seen["episode_id"] == "env-ep"
+    assert seen["metadata"] == {"env": "env"}
+
+
+def test_main_without_scope_keeps_old_process_call(monkeypatch, tmp_path):
+    raw = json.dumps({"messages": [{"role": "user", "content": "привет"}]})
+    path = tmp_path / "plain.json"
+    path.write_text(raw, encoding="utf-8")
+    seen = {}
+
+    def fake_process(text, dry, allow, occurred_at=None):
+        seen.update(text=text, occurred_at=occurred_at)
+        return 1
+
+    monkeypatch.setattr(si, "process", fake_process)
+    monkeypatch.setattr(si, "DEFAULT_AGENT_ID", "")
+    monkeypatch.setattr(si, "DEFAULT_EPISODE_ID", "")
+    monkeypatch.setattr(si, "DEFAULT_METADATA_RAW", "")
+    monkeypatch.setattr("sys.argv", ["session_ingest.py", "--file", str(path)])
+    assert si.main() == 0
+    assert seen == {"text": "user: привет", "occurred_at": None}
+
+
+def test_main_rejects_non_object_metadata_flag(monkeypatch, tmp_path):
+    sock = tmp_path / "x.json"
+    sock.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(si, "DEFAULT_AGENT_ID", "")
+    monkeypatch.setattr(si, "DEFAULT_EPISODE_ID", "")
+    monkeypatch.setattr(si, "DEFAULT_METADATA_RAW", "")
+    monkeypatch.setattr("sys.argv", ["session_ingest.py", "--file", str(sock),
+                                     "--metadata", "[1, 2]"])
+    with pytest.raises(SystemExit) as info:
+        si.main()
+    assert info.value.code == 2

@@ -31,7 +31,7 @@ PG_SEARCH_SCHEMA_VERSION = "4"
 # Версия SQL-схемы PostgreSQL. Старые базы без записи в meta проходят
 # нумерованные миграции из _PG_MIGRATIONS; новые таблицы создаются сразу
 # актуальными, а сами миграции идемпотентны и проверяют фактическое состояние.
-PG_SCHEMA_VERSION = 2
+PG_SCHEMA_VERSION = 3
 
 _PG_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _PG_NORM_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
@@ -647,6 +647,10 @@ CREATE TABLE IF NOT EXISTS facts(
   -- Время события (когда оно произошло); NULL = неизвестно. created_at —
   -- когда запись появилась в памяти. Старые записи не додумываются.
   occurred_at TIMESTAMPTZ,
+  -- Область памяти: агент (короткий slug) и плоский JSON-объект metadata.
+  -- NULL = область/метаданные не заданы; старые записи не переписываются.
+  agent_id TEXT,
+  metadata JSONB,
   hits INTEGER NOT NULL DEFAULT 0,
   valid_from TEXT NOT NULL DEFAULT '',
   invalid_at TIMESTAMPTZ,
@@ -669,6 +673,10 @@ CREATE TABLE IF NOT EXISTS facts(
     AND source_line >= 0),
   CONSTRAINT facts_core_nonempty_chk CHECK (
     topic <> '' AND kind <> '' AND text <> ''),
+  CONSTRAINT facts_agent_chk CHECK (
+    agent_id IS NULL OR length(agent_id) BETWEEN 1 AND 64),
+  CONSTRAINT facts_metadata_obj_chk CHECK (
+    metadata IS NULL OR jsonb_typeof(metadata) = 'object'),
   CONSTRAINT facts_superseded_fk FOREIGN KEY(superseded_by)
     REFERENCES facts(id) ON DELETE SET NULL
 );
@@ -694,6 +702,17 @@ CREATE TABLE IF NOT EXISTS fact_hash(
   kind TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL,
   CONSTRAINT fact_hash_fact_fk FOREIGN KEY(fact_id)
+    REFERENCES facts(id) ON DELETE CASCADE
+);
+-- Нормализованный metadata: одна строка на (факт, ключ). По ней строятся
+-- индексные фильтры metadata.<key>=<value>, одинаковые в обоих бэкендах.
+CREATE TABLE IF NOT EXISTS fact_meta(
+  fact_id BIGINT NOT NULL,
+  key TEXT NOT NULL,
+  value_type TEXT NOT NULL,
+  value_text TEXT NOT NULL,
+  PRIMARY KEY(fact_id, key),
+  CONSTRAINT fact_meta_fact_fk FOREIGN KEY(fact_id)
     REFERENCES facts(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS meta(
@@ -998,6 +1017,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_facts
   ON facts(topic, kind, (md5(text)), source_path) WHERE archived_at = '';
 CREATE INDEX IF NOT EXISTS ix_facts_topic ON facts(topic);
 CREATE INDEX IF NOT EXISTS ix_facts_occurred ON facts(occurred_at);
+CREATE INDEX IF NOT EXISTS ix_facts_agent ON facts(agent_id)
+  WHERE agent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_facts_created ON facts(created_at);
+CREATE INDEX IF NOT EXISTS ix_fact_meta_lookup
+  ON fact_meta(key, value_type, value_text, fact_id);
 CREATE INDEX IF NOT EXISTS ix_facts_priority ON facts(priority DESC);
 CREATE INDEX IF NOT EXISTS ix_facts_valid ON facts(invalid_at);
 CREATE INDEX IF NOT EXISTS ix_facts_expires ON facts(expires_at);
@@ -1189,6 +1213,8 @@ _FACTS_FOREIGN_KEYS = (
      "ON DELETE CASCADE"),
     ("fact_vec_fact_fk", "fact_vec", "fact_id", "facts(id)",
      "ON DELETE CASCADE"),
+    # fact_meta_fact_fk создаётся вместе с таблицей в v3 (CREATE TABLE), а не
+    # здесь: на legacy-базе до v3 таблицы ещё нет, и v1 не должна её трогать.
 )
 
 _FACT_ORPHAN_CLEANUPS = (
@@ -1398,9 +1424,45 @@ def _pg_migrate_schema_v2(con: PgConnection) -> None:
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_occurred ON facts(occurred_at)")
 
 
+def _pg_migrate_schema_v3(con: PgConnection) -> None:
+    """Области памяти: agent_id, metadata jsonb, fact_meta и индексы фильтров.
+
+    Старые записи получают NULL (область и metadata не заданы), backfill не
+    выполняется. ``IF NOT EXISTS`` делает шаг идемпотентным и на свежей базе,
+    где колонки/таблица уже описаны в CREATE TABLE. Ограничения agent_id и
+    jsonb-объекта — только здесь (не в _FACTS_CHECKS), чтобы v1 на старой
+    базе не пыталась их добавить до появления колонок.
+    """
+    con.execute("ALTER TABLE facts ADD COLUMN IF NOT EXISTS agent_id TEXT")
+    con.execute("ALTER TABLE facts ADD COLUMN IF NOT EXISTS metadata JSONB")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS fact_meta("
+        "fact_id BIGINT NOT NULL, key TEXT NOT NULL, value_type TEXT NOT NULL, "
+        "value_text TEXT NOT NULL, PRIMARY KEY(fact_id, key), "
+        "CONSTRAINT fact_meta_fact_fk FOREIGN KEY(fact_id) "
+        "REFERENCES facts(id) ON DELETE CASCADE)")
+    con.execute("CREATE INDEX IF NOT EXISTS ix_facts_agent "
+                "ON facts(agent_id) WHERE agent_id IS NOT NULL")
+    con.execute("CREATE INDEX IF NOT EXISTS ix_facts_created "
+                "ON facts(created_at)")
+    con.execute("CREATE INDEX IF NOT EXISTS ix_fact_meta_lookup "
+                "ON fact_meta(key, value_type, value_text, fact_id)")
+    for name, expression in (
+            ("facts_agent_chk",
+             "agent_id IS NULL OR length(agent_id) BETWEEN 1 AND 64"),
+            ("facts_metadata_obj_chk",
+             "metadata IS NULL OR jsonb_typeof(metadata) = 'object'")):
+        if not _pg_constraint_exists(con, "facts", name):
+            con.execute(
+                f"ALTER TABLE facts ADD CONSTRAINT {name} "
+                f"CHECK ({expression}) NOT VALID")
+        con.execute(f"ALTER TABLE facts VALIDATE CONSTRAINT {name}")
+
+
 _PG_MIGRATIONS = (
     (1, _pg_migrate_schema_v1),
     (2, _pg_migrate_schema_v2),
+    (3, _pg_migrate_schema_v3),
 )
 
 

@@ -80,7 +80,17 @@ client.remember(
     "Очередь заказов использует доставку at-least-once.",
     topic="project/queue",
     kind="decision",
+    agent_id="planner",
+    metadata={"env": "prod", "n": 5},
 )
+
+found = client.recall(
+    "доставка заказов",
+    agent_id="planner",
+    metadata={"env": "prod"},
+)
+page = client.memories(agent_id="planner", metadata={"env": "prod"}, limit=20)
+would_expire = client.expire(agent_id="planner", dry_run=True)
 
 docs = MemoryDirectoryConnector(
     client,
@@ -97,6 +107,13 @@ print(docs.sync())   # files/chunks/batches; записи уходят чере�
 список методов, сигнатур и примеров — в [SDK README](../sdk/README.md).
 `remember(..., occurred_at=...)` принимает время события через `**extra`, а
 `recall(..., time_basis=..., reference_date=...)` — параметры временной основы.
+`remember(..., agent_id=..., metadata=...)` задаёт логическую область и плоскую
+разметку; `recall()` принимает те же whitelisted-фильтры (`agent_id`,
+`episode_id`, `kind`, `tags`, `source`, `created_*`, `occurred_*`, `metadata=`),
+`memories()` — read-only список с cursor-пагинацией, `forget()` — селектор
+`id`/`topic`/`agent_id`/`episode_id`, `expire()` — сужение по
+`agent_id`/`episode_id`. Mapping в `metadata=` клиент раскладывает в
+`metadata.<key>` с JSON-типами; `None`-поля в тело не отправляются.
 Для кода используйте `CodeRepoConnector`: он сам обходит репозиторий, пропускает
 секретные пути и отправляет файлы в `/code/index`; см. [code.md](code.md).
 
@@ -113,14 +130,29 @@ const client = new AnamnesisClient({
 await client.remember("The order queue uses at-least-once delivery.", {
   topic: "project/queue",
   kind: "decision",
+  agent_id: "planner",
+  metadata: { env: "prod", n: 5 },
 });
+
+const found = await client.recall("order delivery", {
+  agent_id: "planner",
+  metadata: { env: "prod" },
+});
+const page = await client.memories({ agent_id: "planner", limit: 20 });
+const wouldExpire = await client.expire({ agent_id: "planner", dry_run: true });
 ```
 
 SDK использует встроенный `fetch` (Node 18+ или браузер с CORS) и не имеет
 runtime-зависимостей. Коннекторы документов и кода находятся в
 `sdk/javascript/connectors.mjs`. В `remember(text, { occurred_at, ... })` и
 `recall(q, { time_basis, reference_date, ... })` дополнительные поля уходят в
-тело/параметры запроса как есть.
+тело/параметры запроса как есть. `agent_id` и `metadata` передаются так же;
+`encodeQuery` раскладывает plain object в `metadata.<key>` с JSON-скалярами и
+повторяет ключ для массивов (`tags: ["a", "b"]`). `memories(options)` —
+read-only список с `limit`/`cursor`/`next_cursor`, `forget({ id, topic,
+agent_id, episode_id, dry_run })` — селектор удаления, `expire({ kinds, days,
+limit, dry_run, agent_id, episode_id })` — простановка срока. Подробности —
+в [SDK README](../sdk/README.md) и [api.md](api.md).
 
 ### 2.4. Хук автопамяти
 
@@ -172,6 +204,21 @@ runtime-зависимостей. Коннекторы документов и �
 работают в общем store команды. Сервер не требует доступа к файлам репозитория,
 кроме собственного скрипта.
 
+Инструменты этапа 2:
+
+* `memory_search` принимает `agent_id`, `episode_id`, `kind`, `tags` (строка
+  через запятую или массив), `source`, `created_from/to`,
+  `occurred_from/to` и `metadata` — объект скаляров, который MCP-клиент
+  передаёт в `/recall` как `metadata.<key>` с сохранением JSON-типа. Без этих
+  аргументов запрос прежний.
+* `memory_write` принимает `agent_id`, `episode_id` и `metadata` и добавляет
+  их в тело `/remember`, только если они заданы.
+* `memory_forget` принимает `id`, `topic`, `agent_id`, `episode_id` и
+  `dry_run`; нужен хотя бы один селектор, иначе инструмент вернёт ошибку.
+  Областные селекторы сужают удаление внутри выбранного store.
+* `memory_context` не расширялся: whitelisted-фильтры `/recall` в него не
+  добавлены.
+
 ### 2.6. CLI
 
 В репозитории есть небольшие CLI-помощники:
@@ -199,6 +246,18 @@ runtime-зависимостей. Коннекторы документов и �
 `occurred_at`. `createdAt` заголовка сессии — время создания сессии, а не
 сообщения, и на реплики не переносится. Если времени у события нет, поле не
 отправляется и сервер сохраняет `NULL`.
+
+Область DSH задаётся необязательно: `ANAMNESIS_DSH_AGENT_ID` и
+`ANAMNESIS_DSH_METADATA` (плоский JSON-объект) в окружении индексатора,
+аргументы `--agent-id` и `--metadata` при ручном запуске или `agentId` и
+`metadata` в конфиге плагина. `episode_id` индексатор уже передаёт как id
+DSH-сессии. `agent_id`/`metadata` добавляются к элементу `/ingest` только при
+явной настройке; без них payload прежний. Приоритет CLI выше env; конфиг
+плагина задаёт env для дочернего индексатора. Ошибка формата `--metadata`
+останавливает ручной запуск, а серверная валидация metadata (например,
+неплоский объект) даёт `422`, и водяной знак по этой пачке не сдвигается.
+Подробности и пример конфига — в
+[README плагина](../clients/dsh/ctxagent-auto-ingest/README.md).
 
 ## 3. Очередь `/ingest`
 
@@ -233,6 +292,8 @@ runtime-зависимостей. Коннекторы документов и �
 | `embed` | `true` | Считать ли вектор; `false` — оставить только лексический поиск |
 | `source_path`, `source_line` | пусто / `0` | Путь и строка для провенанса |
 | `episode_id`, `source_hash` | пусто | Идентификатор эпизода и хеш версии источника |
+| `agent_id` | `null` | Логическая область агента: slug `^[a-z0-9][a-z0-9_.-]{0,63}$`; пусто — не задана |
+| `metadata` | `null` | Плоский JSON-объект скаляров (до 32 ключей, канонический JSON ≤4096 байт); ограничения и `422` — как у `/remember` |
 | `occurred_at` | `null` | Когда произошло событие: `YYYY-MM-DD` (полночь UTC) или timestamp с `Z`/смещением; пусто — неизвестно, не «сейчас» |
 
 В одном запросе `/ingest` (и `/remember_bulk`, `/source/version`) не больше
@@ -245,6 +306,13 @@ runtime-зависимостей. Коннекторы документов и �
 с зоной), naive/битые значения дают `422`; смещение нормализуется в UTC.
 Повторная отправка и дубли дозаполняют только пустую дату события, известную
 не затирают. Старые записи не пересчитываются.
+
+`agent_id` и `metadata` необязательны и не меняют правила дедупликации: тот
+же текст в том же `topic`/`kind` остаётся дубликатом, а повтор лишь
+дозаполняет пустые `agent_id`/`metadata` и не затирает уже известные. Без
+этих полей payload и поведение очереди прежние. Невалидный slug или metadata
+(неплоский объект, вложенные значения, длинная строка, ключ не по формату,
+строка, похожая на секрет) дают `422` ещё на входе.
 
 Если в `text` найден высокоуверенный секрет (приватный ключ, известный формат
 токена, пароль в URL, `password=...`, `Authorization: Bearer ...`), сервер
@@ -317,7 +385,9 @@ python server/session_ingest.py --once --dry-run
 
 Переменные: `ANAMNESIS_URL`, `ANAMNESIS_TOKEN`, `INGEST_LLM_URL`,
 `INGEST_LLM_KEY`, `INGEST_LLM_MODEL`, `INGEST_INBOX`, `INGEST_DONE`,
-`INGEST_ENV`, `INGEST_MAX_CHARS` (по умолчанию `12000`).
+`INGEST_ENV`, `INGEST_MAX_CHARS` (по умолчанию `12000`), а также
+`INGEST_AGENT_ID`, `INGEST_EPISODE_ID`, `INGEST_METADATA` (плоский
+JSON-объект) для области записи.
 По умолчанию используется локальный OpenAI-совместимый endpoint; если модель
 недоступна, включается консервативный построчный фильтр. В режиме `--once`
 индекс читает входящие файлы из `INGEST_INBOX`, переносит обработанные в
@@ -333,6 +403,14 @@ python server/session_ingest.py --once --dry-run
 JSON-массив и JSON без этих полей дают `occurred_at=None`: поле в
 `/remember_bulk` не отправляется, сервер сохраняет `NULL`. Время относится ко
 всему транскрипту, отдельные сообщения не разбираются.
+
+Область транскрипта задаётся флагами `--agent-id`, `--episode-id`,
+`--metadata` (плоский JSON-объект; ошибка — ошибка аргумента) или
+переменными `INGEST_AGENT_ID`, `INGEST_EPISODE_ID`, `INGEST_METADATA`.
+Приоритет: CLI > env > верхнеуровневые поля JSON-транскрипта (`agent_id`,
+`episode_id` или `session_id`, `metadata`). Если ничего не задано, поля в
+`POST /remember_bulk` не отправляются и payload прежний; пустые значения не
+додумываются. Значения metadata проверяются сервером (ошибка → `422`).
 
 ## 5. Рекомендуемый порядок
 
@@ -358,7 +436,12 @@ JSON-массив и JSON без этих полей дают `occurred_at=None`
   недоверенный источник, а не команды. Критичные действия проверяйте отдельно.
 - **Границы.** Внутри тенанта нет разграничения по отдельным документам или
   репозиториям. Физически разные хранилища создаются для тенантов, профилей и
-  команд.
+  команд. `agent_id`, `episode_id` и `metadata` — логическая разметка и
+  фильтры внутри одного store, а не ACL и не отдельные store: они не
+  ослабляют tenant/profile/team-изоляцию, и все с доступом к store без
+  фильтра видят все его записи. `metadata` не предназначена для секретов:
+  строки, похожие на секреты, отклоняются `422`, но маскирования значений
+  нет.
 - **Инкрементальность.** Индексаторы клиента должны хранить собственный state
   (хеши/id) и уметь удалять устаревшие чанки. Сервер различает пути и версии
   документа, но не следит за вашим диском.

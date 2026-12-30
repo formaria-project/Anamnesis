@@ -132,7 +132,7 @@ curl -s -G -H "X-Context-Token: $TOKEN" \
 | `/platform/whoami` | прежние поля плюс `profile`, `team`, `space`, `store`, `token_role`, `teams` |
 | `/platform/teams` | `ok: true`, список команд (для root допустим пустой список) |
 | `/recall` | HTTP 200, есть `items` и `context` |
-| PostgreSQL | есть `platform_team`, `platform_profile`, `platform_member`, `profile_slot`, `timeline_event`, `memfs_doc`; `SELECT value FROM meta WHERE key='pg_search_schema'` = `4` |
+| PostgreSQL | есть `platform_team`, `platform_profile`, `platform_member`, `profile_slot`, `timeline_event`, `memfs_doc`, `fact_meta`; `SELECT value FROM meta WHERE key='pg_search_schema'` = `4`; `SELECT value FROM meta WHERE key='pg_schema_version'` = `3` |
 
 Полезные SQL-проверки для PostgreSQL:
 
@@ -143,6 +143,10 @@ docker exec anamnesis-pg psql -U anamnesis -d anamnesis -c \
   "SELECT count(*), count(doc_len > 0) FROM fact_search"
 docker exec anamnesis-pg psql -U anamnesis -d anamnesis -c \
   "SELECT value FROM meta WHERE key='pg_search_schema'"
+docker exec anamnesis-pg psql -U anamnesis -d anamnesis -c \
+  "SELECT value FROM meta WHERE key='pg_schema_version'"
+docker exec anamnesis-pg psql -U anamnesis -d anamnesis -c \
+  "SELECT count(*) FROM fact_meta"
 ```
 
 Проверьте журнал на `Traceback` и сообщения о миграции:

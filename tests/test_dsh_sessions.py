@@ -4,6 +4,7 @@
 поэтому модуль загружается по пути. Даты события нет — поле не передаётся.
 """
 import importlib.util
+import json
 import pathlib
 
 import pytest
@@ -89,3 +90,64 @@ def test_session_items_without_any_time_has_no_occurred_at():
     items, _ = ds.session_items([header, msg], 1)
     assert items
     assert all("occurred_at" not in it for it in items)
+
+
+# --- область памяти: agent_id, episode_id, metadata ---------------------------
+
+
+def test_parse_metadata_and_session_items_scope():
+    assert ds.parse_metadata(None) is None and ds.parse_metadata("") is None
+    assert ds.parse_metadata('{"env": "prod", "n": 5}') == {"env": "prod", "n": 5}
+    for bad in ("[1]", '"x"', "5", "не json"):
+        with pytest.raises(ValueError):
+            ds.parse_metadata(bad)
+
+    items, _ = ds.session_items(_events(), 1)
+    # Без явной настройки область не выдумывается; episode_id был и раньше.
+    assert all("agent_id" not in it and "metadata" not in it for it in items)
+    assert all(it["episode_id"] == "session-abc" for it in items)
+
+    scoped, _ = ds.session_items(_events(), 1, agent_id="dsh-agent",
+                                 metadata={"env": "prod", "n": 5})
+    assert scoped
+    assert all(it["agent_id"] == "dsh-agent" for it in scoped)
+    assert all(it["metadata"] == {"env": "prod", "n": 5} for it in scoped)
+    assert all(it["episode_id"] == "session-abc" for it in scoped)
+    # metadata — копия на запись, а не общий изменяемый словарь.
+    scoped[0]["metadata"]["mutated"] = True
+    assert "mutated" not in scoped[1]["metadata"]
+
+
+def test_main_forwards_cli_and_env_scope_to_session_items(monkeypatch, tmp_path):
+    import sys
+
+    events = _events()
+    path = tmp_path / "session.v4.jsonl.zstd"
+    path.write_text("dummy", encoding="utf-8")
+    monkeypatch.setattr(ds, "session_files", lambda: [path])
+    monkeypatch.setattr(ds, "read_events", lambda p: events)
+    monkeypatch.setattr(ds, "STATE", tmp_path / "state.json")
+    monkeypatch.setattr(ds, "DATA", tmp_path)
+    seen = {}
+    real = ds.session_items
+
+    def spy(ev, start, **kw):
+        seen.clear()
+        seen.update(kw)
+        return real(ev, start, **kw)
+
+    monkeypatch.setattr(ds, "session_items", spy)
+
+    monkeypatch.setattr(sys, "argv",
+                        ["dsh_sessions.py", "--dry", "--agent-id", "alpha",
+                         "--metadata", '{"env": "prod", "n": 5}'])
+    assert ds.main() == 0
+    assert seen["agent_id"] == "alpha"
+    assert seen["metadata"] == {"env": "prod", "n": 5}
+
+    monkeypatch.setattr(ds, "AGENT_ID", "env-agent")
+    monkeypatch.setattr(ds, "METADATA", {"env": "env"})
+    monkeypatch.setattr(sys, "argv", ["dsh_sessions.py", "--dry"])
+    assert ds.main() == 0
+    assert seen["agent_id"] == "env-agent"
+    assert seen["metadata"] == {"env": "env"}

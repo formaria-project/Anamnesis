@@ -83,7 +83,13 @@ function encodeScalar(value) {
   return String(value);
 }
 
-/** Собрать query string: null/undefined пропускаются, bool -> true/false. */
+/**
+ * Собрать query string: null/undefined пропускаются, bool -> true/false.
+ * Вложенный plain object раскладывается в `key.subkey=...`, а скалярное
+ * значение кодируется через JSON: metadata={env:"prod", n:5, flag:true}
+ * даёт metadata.env=%22prod%22&metadata.n=5&metadata.flag=true. Так сервер
+ * сохраняет тип значения (строка "true" не путается с boolean true).
+ */
 function encodeQuery(params) {
   if (!params || typeof params !== "object") return "";
   const search = new URLSearchParams();
@@ -93,6 +99,18 @@ function encodeQuery(params) {
       for (const item of value) {
         if (item === null || item === undefined) continue;
         search.append(key, encodeScalar(item));
+      }
+    } else if (typeof value === "object") {
+      for (const [subkey, subvalue] of Object.entries(value)) {
+        if (subvalue === undefined) continue;
+        if (subvalue !== null && typeof subvalue === "object") {
+          throw new TypeError(`query parameter ${key}.${subkey} must be a scalar`);
+        }
+        if (typeof subvalue === "number" && !Number.isFinite(subvalue)) {
+          throw new TypeError(`query parameter ${key}.${subkey} must be a finite number`);
+        }
+        const encoded = subvalue === null ? "null" : JSON.stringify(subvalue);
+        search.append(`${key}.${subkey}`, encoded);
       }
     } else {
       search.append(key, encodeScalar(value));
@@ -529,8 +547,10 @@ export class AnamnesisClient {
   }
 
   /**
-   * GET /recall. recall(query, { limit, budget, ...params })
-   * или recall({ q, limit, ... }).
+   * GET /recall. recall(query, { limit, budget, agent_id, episode_id, kind,
+   * tags, source, created_from, occurred_from, metadata, ...params })
+   * или recall({ q, limit, ... }). `metadata: { env: "prod", n: 5 }`
+   * раскладывается в metadata.env=... с JSON-типами.
    */
   async recall(query = "", params = {}) {
     let q = query;
@@ -542,6 +562,15 @@ export class AnamnesisClient {
     const search = { q, ...extra };
     delete search.query;
     return this.#request("GET", "/recall", { params: search });
+  }
+
+  /**
+   * GET /memories: страница фактов и те же фильтры, что у recall.
+   * Возвращает { ok, count, items, next_cursor }; для следующей страницы
+   * передайте cursor: page.next_cursor. Пустой next_cursor — конец списка.
+   */
+  async memories(options = {}) {
+    return this.#request("GET", "/memories", { params: options });
   }
 
   /**
@@ -570,16 +599,26 @@ export class AnamnesisClient {
 
   /**
    * DELETE /forget. forget(id), forget(null, topic), forget({ id, topic })
-   * или forget({ topic }).
+   * или forget({ topic }). Для scoped-удаления: forget({ agent_id, episode_id })
+   * (можно вместе с id/topic); dry_run: true только посчитает совпадения.
+   * Нужен хотя бы один из id/topic/agent_id/episode_id.
    */
   async forget(idOrOptions = null, topicMaybe = null) {
-    let id = idOrOptions;
-    let topic = topicMaybe;
+    let params;
     if (idOrOptions !== null && typeof idOrOptions === "object") {
-      id = idOrOptions.id ?? null;
-      topic = idOrOptions.topic ?? null;
+      params = { ...idOrOptions };
+    } else {
+      params = { id: idOrOptions, topic: topicMaybe };
     }
-    return this.#request("DELETE", "/forget", { params: { id, topic } });
+    return this.#request("DELETE", "/forget", { params });
+  }
+
+  /**
+   * POST /expire: проставить срок следам (по умолчанию сухой прогон делает
+   * сервер). options: { kinds, days, limit, dry_run, agent_id, episode_id }.
+   */
+  async expire(options = {}) {
+    return this.#request("POST", "/expire", { params: options });
   }
 
   /** GET /stats. */

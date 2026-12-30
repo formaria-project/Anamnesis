@@ -240,6 +240,11 @@ CREATE TABLE IF NOT EXISTS facts(
   -- Когда произошло событие, о котором запись (nullable, UTC ISO-8601).
   -- Пусто = «неизвестно»; created_at — когда запись появилась в памяти.
   occurred_at TEXT,
+  -- Логическая область: агент (короткий slug) и плоский JSON-объект metadata.
+  -- NULL = область/метаданные не заданы; старые записи не переписываются.
+  agent_id TEXT,
+  metadata TEXT CHECK (metadata IS NULL OR
+    (CASE WHEN json_valid(metadata) THEN json_type(metadata) = 'object' ELSE 0 END)),
   hits INTEGER NOT NULL DEFAULT 0,
   valid_from TEXT NOT NULL DEFAULT '',
   invalid_at TEXT,
@@ -275,6 +280,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_facts
   ON facts(topic, kind, text, source_path) WHERE archived_at = '';
 CREATE INDEX IF NOT EXISTS ix_facts_topic ON facts(topic);
 CREATE INDEX IF NOT EXISTS ix_facts_occurred ON facts(occurred_at);
+CREATE INDEX IF NOT EXISTS ix_facts_agent ON facts(agent_id)
+  WHERE agent_id IS NOT NULL;
+-- Области-фильтры этапа 2: равенство по episode_id и диапазон created_at.
+-- episode_id — отдельный непартиальный индекс: частичный ix_facts_episode
+-- (WHERE episode_id <> '') планировщик не обязан применять к равенству.
+CREATE INDEX IF NOT EXISTS ix_facts_episode_scope ON facts(episode_id);
+CREATE INDEX IF NOT EXISTS ix_facts_created ON facts(created_at);
+-- Нормализованный metadata: одна строка на (факт, ключ). Значение хранится
+-- как (тип, канонический текст), чтобы фильтр metadata.<key>=<value> был
+-- обычным индексным доступом, одинаковым в SQLite и PostgreSQL.
+CREATE TABLE IF NOT EXISTS fact_meta(
+  fact_id INTEGER NOT NULL,
+  key TEXT NOT NULL,
+  value_type TEXT NOT NULL,
+  value_text TEXT NOT NULL,
+  PRIMARY KEY (fact_id, key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ix_fact_meta_lookup
+  ON fact_meta(key, value_type, value_text, fact_id);
 CREATE TABLE IF NOT EXISTS fact_keys(
   fact_id INTEGER PRIMARY KEY,
   nkey TEXT NOT NULL,
@@ -307,6 +331,21 @@ END;
 CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE OF text, topic, tags ON facts BEGIN
   INSERT INTO facts_fts(facts_fts, rowid, text, topic, tags) VALUES ('delete', old.id, old.text, old.topic, old.tags);
   INSERT INTO facts_fts(rowid, text, topic, tags) VALUES (new.id, new.text, new.topic, new.tags);
+END;
+-- SQLite не умеет добавить CHECK к существующей таблице, поэтому для
+-- мигрированных баз объектность metadata стерегут триггеры. Приложение
+-- проверяет metadata раньше и строже (ключи, типы, размер, секреты).
+CREATE TRIGGER IF NOT EXISTS facts_meta_obj_ai AFTER INSERT ON facts
+WHEN NEW.metadata IS NOT NULL AND
+  CASE WHEN json_valid(NEW.metadata) THEN json_type(NEW.metadata) <> 'object' ELSE 1 END
+BEGIN
+  SELECT RAISE(ABORT, 'facts.metadata must be a JSON object');
+END;
+CREATE TRIGGER IF NOT EXISTS facts_meta_obj_au AFTER UPDATE OF metadata ON facts
+WHEN NEW.metadata IS NOT NULL AND
+  CASE WHEN json_valid(NEW.metadata) THEN json_type(NEW.metadata) <> 'object' ELSE 1 END
+BEGIN
+  SELECT RAISE(ABORT, 'facts.metadata must be a JSON object');
 END;
 CREATE TABLE IF NOT EXISTS ingest_queue(
   id INTEGER PRIMARY KEY,
@@ -769,6 +808,490 @@ def _event_time_arg(value, field: str, *, end_of_day: bool = False
     if end_of_day and raw and _EVENT_DATE_RE.fullmatch(raw):
         return dt + timedelta(days=1), True
     return dt, False
+
+
+# --- области памяти: agent_id, episode_id и metadata --------------------------
+# agent_id — короткий slug; metadata — плоский JSON-объект со скалярными
+# значениями (string/number/boolean/null). И то и другое необязательно и
+# хранится как NULL, когда не задано. metadata дополнительно раскладывается в
+# таблицу fact_meta: по ней строятся одинаковые индексированные фильтры на
+# SQLite и PostgreSQL без JSON-операторов в горячем SQL.
+
+_AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+_META_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_META_MAX_KEYS = 32
+_META_MAX_BYTES = 4096
+_META_MAX_VALUE_CHARS = 1024
+_META_PREFIX = "metadata."
+
+
+def _agent_id_norm(value) -> str | None:
+    """Нормализовать agent_id; пусто → None. Исключение ValueError."""
+    raw = "" if value is None else str(value).strip()
+    if not raw:
+        return None
+    if not _AGENT_ID_RE.fullmatch(raw):
+        raise ValueError(
+            "agent_id: нужен slug из [a-z0-9_.-], начиная с буквы/цифры, до 64 символов")
+    return raw
+
+
+def _agent_id_arg(value, field: str = "agent_id") -> str | None:
+    try:
+        return _agent_id_norm(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _episode_id_norm(value) -> str | None:
+    raw = "" if value is None else str(value).strip()
+    if not raw:
+        return None
+    if len(raw) > 128 or "\x00" in raw:
+        raise ValueError("episode_id: строка до 128 символов без NUL")
+    return raw
+
+
+def _episode_id_arg(value, field: str = "episode_id") -> str | None:
+    try:
+        return _episode_id_norm(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _meta_scalar(value, field: str = "metadata") -> tuple[str, str]:
+    """Канонизировать скаляр metadata в (тип, текст) для fact_meta/фильтров.
+
+    Типы: s — строка, n — число, b — boolean, z — null. Числа хранятся без
+    различия int/float (5 и 5.0 совпадают), строки сравниваются как есть.
+    """
+    if value is None:
+        return "z", "null"
+    if isinstance(value, bool):
+        return "b", ("true" if value else "false")
+    if isinstance(value, int):
+        return "n", str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{field}: число должно быть конечным")
+        if value.is_integer() and abs(value) < 2 ** 53:
+            return "n", str(int(value))
+        return "n", json.dumps(value, allow_nan=False)
+    if isinstance(value, str):
+        if len(value) > _META_MAX_VALUE_CHARS:
+            raise ValueError(
+                f"{field}: строка длиннее {_META_MAX_VALUE_CHARS} символов")
+        if "\x00" in value:
+            raise ValueError(f"{field}: NUL-символ запрещён")
+        if redact_secrets(value) != value:
+            raise ValueError(
+                f"{field}: значение похоже на секрет; секреты и токены "
+                "в metadata не сохраняются")
+        return "s", value
+    raise ValueError(
+        f"{field}: допустимы только строка, число, boolean или null")
+
+
+def _validate_metadata(value, field: str = "metadata") -> dict | None:
+    """Проверить плоский metadata; None остаётся None, иначе новый dict."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f"{field}: нужен плоский JSON-объект")
+    if len(value) > _META_MAX_KEYS:
+        raise ValueError(f"{field}: не больше {_META_MAX_KEYS} ключей")
+    out: dict = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not _META_KEY_RE.fullmatch(key):
+            raise ValueError(
+                f"{field}: недопустимый ключ {key!r}; нужен [a-z][a-z0-9_-]*, "
+                "до 64 символов")
+        _meta_scalar(item, f"{field}.{key}")
+        out[key] = item
+    try:
+        blob = json.dumps(out, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field}: не сериализуется в JSON: {exc}") from exc
+    if len(blob.encode("utf-8")) > _META_MAX_BYTES:
+        raise ValueError(
+            f"{field}: слишком большой (максимум {_META_MAX_BYTES} байт JSON)")
+    return out
+
+
+def _metadata_json(value) -> str | None:
+    """Канонический JSON для колонки metadata (None → None)."""
+    if value is None:
+        return None
+    try:
+        obj = value if isinstance(value, dict) else _metadata_db_out(value)
+        if obj is None:
+            return None
+        return json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+
+
+def _metadata_db_out(value) -> dict | None:
+    """Достать metadata из строки SQLite / jsonb PostgreSQL / dict."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            obj = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return obj if isinstance(obj, dict) else None
+    return None
+
+
+def _meta_rows(metadata) -> list[tuple[str, str, str]]:
+    meta = metadata if isinstance(metadata, dict) else _metadata_db_out(metadata)
+    if not meta:
+        return []
+    try:
+        obj = _validate_metadata(meta)
+    except ValueError:
+        return []
+    return [(key, *_meta_scalar(obj[key], f"metadata.{key}"))
+            for key in sorted(obj)]
+
+
+def _replace_fact_meta(con, fid: int, metadata) -> None:
+    """Переписать нормализованные пары fact_meta по полю facts.metadata."""
+    con.execute("DELETE FROM fact_meta WHERE fact_id=?", (int(fid),))
+    for key, vtype, vtext in _meta_rows(metadata):
+        con.execute(
+            "INSERT INTO fact_meta(fact_id,key,value_type,value_text) "
+            "VALUES(?,?,?,?)", (int(fid), key, vtype, vtext))
+
+
+def _apply_area_fill(con, fid: int, agent_id: str | None, metadata) -> None:
+    """Дозаполнить agent_id/metadata существующей записи, не перезаписывая.
+
+    Повторная запись из другой области не меняет владельца и уже известный
+    metadata — как occurred_at и провенанс, они только дозаполняются.
+    """
+    sets: list[str] = []
+    params: list = []
+    if agent_id:
+        sets.append("agent_id=COALESCE(NULLIF(agent_id,''), ?)")
+        params.append(agent_id)
+    if metadata is not None:
+        sets.append("metadata=COALESCE(metadata, ?)")
+        params.append(_metadata_json(metadata))
+    if not sets:
+        return
+    con.execute(f"UPDATE facts SET {', '.join(sets)} WHERE id=?",
+                (*params, int(fid)))
+    if metadata is not None:
+        row = con.execute("SELECT metadata FROM facts WHERE id=?",
+                          (int(fid),)).fetchone()
+        _replace_fact_meta(con, fid,
+                           _metadata_db_out(row["metadata"]) if row else None)
+
+
+def _meta_query_scalar(raw, key: str = "") -> tuple[str, str]:
+    """Разобрать значение metadata.<key> из URL: JSON-скаляр или строка."""
+    text = "" if raw is None else str(raw)
+    field = f"metadata.{key}" if key else "metadata"
+    if len(text) > _META_MAX_VALUE_CHARS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field}: значение длиннее {_META_MAX_VALUE_CHARS} символов")
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        parsed = text
+    else:
+        if isinstance(parsed, (dict, list)):
+            raise HTTPException(
+                status_code=422,
+                detail=f"{field}: допустимы только скалярные значения")
+    try:
+        return _meta_scalar(parsed, field)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _metadata_pairs_from_query(items) -> list[tuple[str, str, str]]:
+    """Собрать metadata.<key>=<value> из query-параметров запроса."""
+    pairs: dict[str, tuple[str, str]] = {}
+    for raw_key, raw_val in items:
+        raw_key = str(raw_key)
+        if not raw_key.startswith(_META_PREFIX):
+            continue
+        key = raw_key[len(_META_PREFIX):]
+        if not _META_KEY_RE.fullmatch(key):
+            raise HTTPException(
+                status_code=422,
+                detail=f"metadata.{key}: недопустимый ключ metadata")
+        if key in pairs:
+            raise HTTPException(
+                status_code=422,
+                detail=f"metadata.{key}: параметр указан дважды")
+        pairs[key] = _meta_query_scalar(raw_val, key)
+    return [(key, vtype, vtext) for key, (vtype, vtext) in sorted(pairs.items())]
+
+
+def _metadata_pairs_from_mapping(mapping) -> list[tuple[str, str, str]]:
+    if mapping is None:
+        return []
+    try:
+        meta = _validate_metadata(mapping)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not meta:
+        return []
+    return [(key, *_meta_scalar(meta[key], f"metadata.{key}"))
+            for key in sorted(meta)]
+
+
+def _tags_norm(value) -> list[str]:
+    """Фильтр tags: строка через запятую и/или список; все теги обязательны."""
+    if value is None:
+        return []
+    raw_parts: list[str] = []
+    if isinstance(value, str):
+        raw_parts = [value]
+    elif isinstance(value, (list, tuple, set)):
+        raw_parts = [str(x) for x in value if x is not None]
+    else:
+        raw_parts = [str(value)]
+    tags: list[str] = []
+    saw_text = False
+    for part in raw_parts:
+        for piece in part.split(","):
+            piece = piece.strip()
+            if not piece:
+                continue
+            saw_text = True
+            if (len(piece) > 64 or "\x00" in piece
+                    or any(ch.isspace() for ch in piece)):
+                raise ValueError("tags: тег — до 64 символов без пробелов")
+            if piece not in tags:
+                tags.append(piece)
+    if saw_text is False and any(p.strip() for p in raw_parts):
+        raise ValueError("tags: пустой тег")
+    if len(tags) > 32:
+        raise ValueError("tags: не больше 32 тегов")
+    return tags
+
+
+def _parse_fact_filters(*, agent_id="", episode_id="", kind="", tags=None,
+                        source="", created_from="", created_to="",
+                        occurred_from="", occurred_to="",
+                        metadata_pairs=()) -> dict:
+    """Проверить и нормализовать общий набор фильтров /recall, /memories."""
+    out: dict = {}
+    try:
+        out["agent_id"] = _agent_id_norm(agent_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    out["episode_id"] = _episode_id_arg(episode_id)
+    k = "" if kind is None else str(kind).strip()
+    if len(k) > 128 or "\x00" in k:
+        raise HTTPException(
+            status_code=422, detail="kind: строка до 128 символов без NUL")
+    out["kind"] = k or None
+    try:
+        out["tags"] = _tags_norm(tags)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    src = "" if source is None else str(source).strip()
+    if len(src) > 200 or "\x00" in src:
+        raise HTTPException(
+            status_code=422, detail="source: строка до 200 символов без NUL")
+    out["source"] = src or None
+    cf, _ = _event_time_arg(created_from, "created_from")
+    ct, ct_ex = _event_time_arg(created_to, "created_to", end_of_day=True)
+    if cf is not None and ct is not None and (cf > ct or (ct_ex and cf >= ct)):
+        raise HTTPException(
+            status_code=422,
+            detail="created_from не может быть позже created_to")
+    out["created_from"], out["created_to"] = cf, ct
+    out["created_to_exclusive"] = ct_ex
+    of, _ = _event_time_arg(occurred_from, "occurred_from")
+    ot, ot_ex = _event_time_arg(occurred_to, "occurred_to", end_of_day=True)
+    if of is not None and ot is not None and (of > ot or (ot_ex and of >= ot)):
+        raise HTTPException(
+            status_code=422,
+            detail="occurred_from не может быть позже occurred_to")
+    out["occurred_from"], out["occurred_to"] = of, ot
+    out["occurred_to_exclusive"] = ot_ex
+    out["metadata"] = list(metadata_pairs or ())
+    return out
+
+
+def _filters_active(flt: dict) -> bool:
+    return any((
+        flt.get("agent_id"), flt.get("episode_id"), flt.get("kind"),
+        flt.get("tags"), flt.get("source"),
+        flt.get("created_from"), flt.get("created_to"),
+        flt.get("occurred_from"), flt.get("occurred_to"),
+        flt.get("metadata"),
+    ))
+
+
+def _filter_sql_parts(flt: dict, alias: str = "") -> tuple[list[str], list]:
+    """SQL-условия фильтров (без ведущего AND) и параметры к ним.
+
+    Одинаковые для SQLite и PostgreSQL: даты — ISO-строки, теги — поиск
+    целого слова через instr/strpos, metadata — EXISTS по fact_meta.
+    """
+    p = alias
+    conds: list[str] = []
+    params: list = []
+    if flt.get("agent_id"):
+        conds.append(f"{p}agent_id = ?")
+        params.append(flt["agent_id"])
+    if flt.get("episode_id"):
+        conds.append(f"{p}episode_id = ?")
+        params.append(flt["episode_id"])
+    if flt.get("kind"):
+        conds.append(f"{p}kind = ?")
+        params.append(flt["kind"])
+    if flt.get("source"):
+        conds.append(f"{p}source = ?")
+        params.append(flt["source"])
+    for tag in flt.get("tags") or ():
+        if BACKEND == "postgres":
+            conds.append(f"strpos(' ' || {p}tags || ' ', ?) > 0")
+        else:
+            conds.append(f"instr(' ' || {p}tags || ' ', ?) > 0")
+        params.append(f" {tag} ")
+    if flt.get("created_from") is not None:
+        conds.append(f"{p}created_at >= ?")
+        params.append(flt["created_from"].isoformat())
+    if flt.get("created_to") is not None:
+        op = "<" if flt.get("created_to_exclusive") else "<="
+        conds.append(f"{p}created_at {op} ?")
+        params.append(flt["created_to"].isoformat())
+    if flt.get("occurred_from") is not None:
+        conds.append(f"{p}occurred_at >= ?")
+        params.append(flt["occurred_from"].isoformat())
+    if flt.get("occurred_to") is not None:
+        op = "<" if flt.get("occurred_to_exclusive") else "<="
+        conds.append(f"{p}occurred_at {op} ?")
+        params.append(flt["occurred_to"].isoformat())
+    for key, vtype, vtext in flt.get("metadata") or ():
+        conds.append(
+            "EXISTS (SELECT 1 FROM fact_meta fm WHERE fm.fact_id = "
+            f"{p}id AND fm.key = ? AND fm.value_type = ? AND fm.value_text = ?)")
+        params.extend((key, vtype, vtext))
+    return conds, params
+
+
+def _filter_sql(flt: dict, alias: str = "") -> tuple[str, list]:
+    conds, params = _filter_sql_parts(flt, alias)
+    return "".join(" AND " + c for c in conds), params
+
+
+def _fact_passes_filters(fact, flt: dict) -> bool:
+    """Проверка факта по тем же правилам, что и SQL-условия (пост-фильтр)."""
+    if not _filters_active(flt):
+        return True
+    if not isinstance(fact, dict):
+        try:
+            fact = dict(fact)
+        except Exception:
+            return False
+    if flt.get("agent_id") and (fact.get("agent_id") or None) != flt["agent_id"]:
+        return False
+    if flt.get("episode_id") and (fact.get("episode_id") or "") != flt["episode_id"]:
+        return False
+    if flt.get("kind") and (fact.get("kind") or "") != flt["kind"]:
+        return False
+    if flt.get("source") and (fact.get("source") or "") != flt["source"]:
+        return False
+    if flt.get("tags"):
+        stored = " " + " ".join(str(fact.get("tags") or "").split()) + " "
+        for tag in flt["tags"]:
+            if f" {tag} " not in stored:
+                return False
+    meta = _metadata_db_out(fact.get("metadata"))
+    for key, vtype, vtext in flt.get("metadata") or ():
+        if not isinstance(meta, dict) or key not in meta:
+            return False
+        try:
+            got = _meta_scalar(meta[key], f"metadata.{key}")
+        except ValueError:
+            return False
+        if got != (vtype, vtext):
+            return False
+    for col, lo, hi, hi_ex in (
+            ("created_at", flt.get("created_from"), flt.get("created_to"),
+             bool(flt.get("created_to_exclusive"))),
+            ("occurred_at", flt.get("occurred_from"), flt.get("occurred_to"),
+             bool(flt.get("occurred_to_exclusive")))):
+        if lo is None and hi is None:
+            continue
+        raw = fact.get(col)
+        if not raw:
+            return False
+        try:
+            when = _parse_event_time(raw, col)
+        except EventTimeError:
+            return False
+        if when is None:
+            return False
+        if lo is not None and when < lo:
+            return False
+        if hi is not None:
+            if hi_ex and when >= hi:
+                return False
+            if not hi_ex and when > hi:
+                return False
+    return True
+
+
+def _iso_out(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
+
+
+def _memory_item(row) -> dict:
+    """Полная запись факта для GET /memories (ISO-даты, metadata — объект)."""
+    f = dict(row)
+    return {
+        "id": int(f["id"]),
+        "topic": f.get("topic") or "",
+        "kind": f.get("kind") or "",
+        "text": f.get("text") or "",
+        "tags": f.get("tags") or "",
+        "source": f.get("source") or "",
+        "pinned": bool(f.get("pinned")),
+        "priority": int(f["priority"]) if f.get("priority") is not None else None,
+        "created_at": _iso_out(f.get("created_at")),
+        "updated_at": _iso_out(f.get("updated_at")),
+        "occurred_at": _iso_out(f.get("occurred_at")),
+        "hits": int(f.get("hits") or 0),
+        "valid_from": _iso_out(f.get("valid_from")),
+        "invalid_at": _iso_out(f.get("invalid_at")),
+        "superseded_by": f.get("superseded_by"),
+        "expires_at": _iso_out(f.get("expires_at")),
+        "review_after": _iso_out(f.get("review_after")),
+        "verified_at": _iso_out(f.get("verified_at")),
+        "duplicate_count": int(f.get("duplicate_count") or 0),
+        "revision_count": int(f.get("revision_count") or 0),
+        "ent_at": _iso_out(f.get("ent_at")),
+        "source_path": f.get("source_path") or "",
+        "source_line": int(f.get("source_line") or 0),
+        "episode_id": f.get("episode_id") or "",
+        "agent_id": f.get("agent_id") or None,
+        "metadata": _metadata_db_out(f.get("metadata")),
+        "source_hash": f.get("source_hash") or "",
+        "archived_at": _iso_out(f.get("archived_at")),
+    }
 
 
 # --- профиль и таймлайн: время, курсоры, представление -------------------------
@@ -2036,6 +2559,44 @@ def _migrate(con: sqlite3.Connection) -> None:
         cols.add("occurred_at")
         LOG.info("миграция — facts.occurred_at (время события)")
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_occurred ON facts(occurred_at)")
+    # Области памяти этапа 2: agent_id и metadata. Старые записи получают NULL
+    # (неизвестно / не задано), backfill не делается. metadata на SQLite —
+    # TEXT с JSON-объектом; новый CHECK/триггеры описаны в SCHEMA.
+    if "agent_id" not in cols:
+        con.execute("ALTER TABLE facts ADD COLUMN agent_id TEXT")
+        con.commit()
+        cols.add("agent_id")
+        LOG.info("миграция — facts.agent_id (область агента)")
+    if "metadata" not in cols:
+        con.execute("ALTER TABLE facts ADD COLUMN metadata TEXT")
+        con.commit()
+        cols.add("metadata")
+        LOG.info("миграция — facts.metadata (JSON-область)")
+    con.execute("CREATE INDEX IF NOT EXISTS ix_facts_agent ON facts(agent_id) "
+                "WHERE agent_id IS NOT NULL")
+    con.execute("CREATE INDEX IF NOT EXISTS ix_facts_created ON facts(created_at)")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS fact_meta("
+        "fact_id INTEGER NOT NULL, key TEXT NOT NULL, "
+        "value_type TEXT NOT NULL, value_text TEXT NOT NULL, "
+        "PRIMARY KEY (fact_id, key)) WITHOUT ROWID")
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS ix_fact_meta_lookup "
+        "ON fact_meta(key, value_type, value_text, fact_id)")
+    # CHECK к существующей таблице SQLite не добавит, поэтому объектность
+    # metadata стерегут те же триггеры, что и в SCHEMA (идемпотентно).
+    con.execute(
+        "CREATE TRIGGER IF NOT EXISTS facts_meta_obj_ai AFTER INSERT ON facts "
+        "WHEN NEW.metadata IS NOT NULL AND CASE WHEN json_valid(NEW.metadata) "
+        "THEN json_type(NEW.metadata) <> 'object' ELSE 1 END "
+        "BEGIN SELECT RAISE(ABORT, 'facts.metadata must be a JSON object'); END")
+    con.execute(
+        "CREATE TRIGGER IF NOT EXISTS facts_meta_obj_au "
+        "AFTER UPDATE OF metadata ON facts "
+        "WHEN NEW.metadata IS NOT NULL AND CASE WHEN json_valid(NEW.metadata) "
+        "THEN json_type(NEW.metadata) <> 'object' ELSE 1 END "
+        "BEGIN SELECT RAISE(ABORT, 'facts.metadata must be a JSON object'); END")
+    con.commit()
     # Каждую колонку проверяем отдельно. Проверка «по первой колонке группы»
     # ломается на частично мигрированной базе: valid_from есть, invalid_at нет —
     # ветка пропускается, и приложение падает на «no such column: invalid_at».
@@ -2112,6 +2673,11 @@ def _migrate(con: sqlite3.Connection) -> None:
             LOG.info("миграция — facts.%s (провенанс)", name)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_episode ON facts(episode_id) "
                 "WHERE episode_id <> ''")
+    # Индекс области episode_id создаётся после добавления самой колонки:
+    # на базе, где провенанса ещё не было, ранний CREATE TABLE facts(episode_id)
+    # упал бы с «no such column».
+    con.execute("CREATE INDEX IF NOT EXISTS ix_facts_episode_scope "
+                "ON facts(episode_id)")
     # Обратимый архив (WP-4): индекс по признаку архива.
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_archived ON facts(archived_at)")
     # Индекс уникальности до провенанса не различал файлы: одинаковый текст из
@@ -3317,6 +3883,10 @@ class RememberIn(BaseModel):
     # Время события (когда оно произошло), необязательно. Дата YYYY-MM-DD —
     # полночь UTC; timestamp — только со смещением/Z. Пусто/null = неизвестно.
     occurred_at: str | None = None
+    # Область памяти: агент (короткий slug) и плоский JSON-объект metadata.
+    # Пусто/null = область и метаданные не заданы.
+    agent_id: str = Field("", max_length=64)
+    metadata: dict | None = None
 
     @field_validator("occurred_at", mode="before")
     @classmethod
@@ -3324,6 +3894,22 @@ class RememberIn(BaseModel):
         try:
             return _normalize_event_time(value, "occurred_at")
         except EventTimeError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator("agent_id", mode="before")
+    @classmethod
+    def _check_agent_id(cls, value):
+        try:
+            return _agent_id_norm(value) or ""
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def _check_metadata(cls, value):
+        try:
+            return _validate_metadata(value)
+        except ValueError as exc:
             raise ValueError(str(exc)) from exc
 
 
@@ -3860,6 +4446,10 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
         prio = max(PRIORITY_MIN, min(PRIORITY_MAX, int(item.priority)))
     # Время события: NULL = неизвестно (никогда не подставляем _now()).
     occurred_at = item.occurred_at or None
+    # Область памяти: NULL, если не задана. metadata уже проверен и
+    # нормализован field_validator'ом модели.
+    agent_id = item.agent_id or None
+    metadata = item.metadata
 
     # strict=False — для следов хода: обрывок мысли и короткий вывод тула
     # для них норма, а не брак.
@@ -3895,6 +4485,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
     ins_episode_id = item.episode_id or ""
     ins_source_hash = item.source_hash or ""
     ins_occurred_at = occurred_at
+    ins_agent_id = agent_id
+    ins_metadata = metadata
     try:
         # 0. точный повтор по содержимому (sha256): один и тот же файл, команда,
         # кусок рассуждения может прийти из разных сессий.
@@ -3914,6 +4506,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             ).fetchone()
             if hit:
                 _fill_provenance(con, hit["fact_id"], item)
+                _apply_area_fill(con, hit["fact_id"], agent_id, metadata)
                 # Повторная запись — это и есть подтверждение: индексатор,
                 # переславший неизменённый файл, ручается за его содержимое.
                 # Без этой ветки verified_at не двигался бы никогда: перезаливка
@@ -3979,6 +4572,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "WHERE id=? AND invalid_at IS NOT NULL", (ts, fid))
 
                 _fill_provenance(con, fid, item)
+                _apply_area_fill(con, fid, agent_id, metadata)
                 con.commit()
                 if sha:
                     _bind_hash(con, sha, fid, kind, ts)
@@ -4005,6 +4599,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                          review_after or _review_reset(kind, ts), occurred_at,
                          old_id))
                     _fill_provenance(con, old_id, item)
+                    _apply_area_fill(con, old_id, agent_id, metadata)
                     _log_consolidation(con, "semantic-duplicate", old_id, old_id,
                                        semantic["score"],
                                        "одно утверждение другими словами")
@@ -4052,6 +4647,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                             "UPDATE facts SET invalid_at=NULL, superseded_by=NULL, "
                             "valid_from=?, revision_count=revision_count+1 "
                             "WHERE id=? AND invalid_at IS NOT NULL", (ts, old_id))
+                        _apply_area_fill(con, old_id, agent_id, metadata)
                         _bind_hash(con, sha, old_id, kind, ts)
                         con.commit()
                         return {"id": old_id, "action": "merged", "priority": prio}
@@ -4068,6 +4664,10 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     ins_source_line = ins_source_line or int(old["source_line"] or 0)
                     ins_episode_id = ins_episode_id or (old["episode_id"] or "")
                     ins_source_hash = ins_source_hash or (old["source_hash"] or "")
+                    if not ins_agent_id:
+                        ins_agent_id = old["agent_id"] or None
+                    if ins_metadata is None:
+                        ins_metadata = _metadata_db_out(old["metadata"])
                     # Расширение того же утверждения: если у новой записи нет
                     # своей даты события, сохраняем дату исходной версии.
                     if not ins_occurred_at:
@@ -4095,8 +4695,9 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "INSERT INTO facts(topic,kind,text,tags,source,pinned,priority,"
                     "created_at,updated_at,occurred_at,valid_from,expires_at,"
                     "review_after,verified_at,"
-                    "source_path,source_line,episode_id,source_hash) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "source_path,source_line,episode_id,source_hash,"
+                    "agent_id,metadata) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     f"ON CONFLICT{conflict_target} DO UPDATE SET "
                     "tags=excluded.tags, source=excluded.source, "
                     "pinned=CASE WHEN excluded.pinned > facts.pinned "
@@ -4124,17 +4725,30 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     # Версия источника обновляется вместе с содержимым файла, но
                     # пришедший текст без хеша не должен стирать известную версию.
                     "source_hash=CASE WHEN excluded.source_hash<>'' "
-                    "THEN excluded.source_hash ELSE facts.source_hash END "
+                    "THEN excluded.source_hash ELSE facts.source_hash END, "
+                    # Область и metadata, как и occurred_at, только дозаполняют
+                    # пустое: повтор из чужой области не переписывает владельца.
+                    "agent_id=COALESCE(NULLIF(facts.agent_id,''), "
+                    "excluded.agent_id), "
+                    "metadata=COALESCE(facts.metadata, excluded.metadata) "
                     "RETURNING id, (created_at = ?) AS created",
                     (topic, kind, text, tags, ins_source, 1 if ins_pinned else 0,
                      prio, ts, ts, ins_occurred_at, ts, expires_at or None,
                      review_after or None, ts,
                      ins_source_path, ins_source_line,
-                     ins_episode_id, ins_source_hash, ts),
+                     ins_episode_id, ins_source_hash,
+                     ins_agent_id, _metadata_json(ins_metadata), ts),
                 )
                 row = cur.fetchone()
                 fid = row["id"]
                 action = "inserted" if row["created"] else "updated"
+                # fact_meta всегда отражает фактически сохранённый metadata:
+                # при конфликте могло победить уже существующее значение.
+                stored_meta = con.execute(
+                    "SELECT metadata FROM facts WHERE id=?", (fid,)).fetchone()
+                _replace_fact_meta(
+                    con, fid,
+                    _metadata_db_out(stored_meta["metadata"]) if stored_meta else None)
                 con.execute(
                     "INSERT INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?) "
                     "ON CONFLICT(fact_id) DO UPDATE SET nkey=excluded.nkey, kind=excluded.kind",
@@ -4231,7 +4845,8 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str, topic: str,
             rows = con.execute(
                 "SELECT f.id, f.text, f.tags, f.topic, f.priority, f.pinned, "
                 "f.source, f.source_path, f.source_line, f.episode_id, "
-                "f.source_hash, f.duplicate_count, f.occurred_at "
+                "f.source_hash, f.duplicate_count, f.occurred_at, "
+                "f.agent_id, f.metadata "
                 "FROM fact_search fs "
                 "JOIN facts f ON f.id = fs.fact_id "
                 "WHERE fs.document @@ to_tsquery('simple', ?) AND f.kind = ? "
@@ -4246,7 +4861,8 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str, topic: str,
             rows = con.execute(
                 "SELECT f.id, f.text, f.tags, f.topic, f.priority, f.pinned, "
                 "f.source, f.source_path, f.source_line, f.episode_id, "
-                "f.source_hash, f.duplicate_count, f.occurred_at "
+                "f.source_hash, f.duplicate_count, f.occurred_at, "
+                "f.agent_id, f.metadata "
                 "FROM facts_fts "
                 "JOIN facts f ON f.id = facts_fts.rowid "
                 "WHERE facts_fts MATCH ? AND f.kind = ? AND f.topic = ? "
@@ -5896,7 +6512,7 @@ async def remember_bulk(body: BulkIn):
 
 PAYLOAD_KEYS = ("text", "topic", "kind", "tags", "source", "pinned", "priority",
                 "embed", "source_path", "source_line", "episode_id", "source_hash",
-                "occurred_at")
+                "occurred_at", "agent_id", "metadata")
 
 
 class IngestItem(BaseModel):
@@ -5913,6 +6529,8 @@ class IngestItem(BaseModel):
     episode_id: str = Field("", max_length=128)
     source_hash: str = Field("", max_length=128)
     occurred_at: str | None = None
+    agent_id: str = Field("", max_length=64)
+    metadata: dict | None = None
 
     @field_validator("occurred_at", mode="before")
     @classmethod
@@ -5920,6 +6538,22 @@ class IngestItem(BaseModel):
         try:
             return _normalize_event_time(value, "occurred_at")
         except EventTimeError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator("agent_id", mode="before")
+    @classmethod
+    def _check_agent_id(cls, value):
+        try:
+            return _agent_id_norm(value) or ""
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def _check_metadata(cls, value):
+        try:
+            return _validate_metadata(value)
+        except ValueError as exc:
             raise ValueError(str(exc)) from exc
 
 
@@ -6129,7 +6763,8 @@ async def ingest(body: IngestIn):
              "source": it.source, "sha": item_sha, "priority": prio,
              "embed": bool(it.embed), "source_path": it.source_path,
              "source_line": it.source_line, "episode_id": it.episode_id,
-             "source_hash": it.source_hash, "occurred_at": it.occurred_at},
+             "source_hash": it.source_hash, "occurred_at": it.occurred_at,
+             "agent_id": it.agent_id or None, "metadata": it.metadata},
             ensure_ascii=False), prio, ts))
     con = _conn()
     try:
@@ -6276,7 +6911,8 @@ def _valid_now(fact, as_of: str = "", include_superseded: bool = False,
 def _ent_channel(con: sqlite3.Connection, q: str, limit: int, skip_f: str,
                  valid_f: str, exp_f: str, vpar: tuple, epar: tuple,
                  max_df: int = ENT_MAX_DF,
-                 arch_f: str = "") -> tuple[dict[int, float], int]:
+                 arch_f: str = "", filt_f: str = "",
+                 filt_params: tuple = ()) -> tuple[dict[int, float], int]:
     """Сущности запроса → {fact_id: суммарный вес}; возвращает (хиты, ключей).
 
     Это третий канал рядом с FTS и вектором. Нужен ровно для того, что FTS
@@ -6299,8 +6935,9 @@ def _ent_channel(con: sqlite3.Connection, q: str, limit: int, skip_f: str,
         "SELECT fe.fact_id, SUM(fe.weight) AS w FROM fact_entity fe "
         "JOIN facts f ON f.id=fe.fact_id "
         f"WHERE fe.entity IN ({ph}) AND fe.weight > 0" + skip_f + valid_f + exp_f + arch_f +
+        filt_f +
         " GROUP BY fe.fact_id ORDER BY w DESC, max(f.updated_at) DESC LIMIT ?",
-        (*keys, *vpar, *epar, limit * 3),
+        (*keys, *vpar, *epar, *filt_params, limit * 3),
     )
     return {int(r["fact_id"]): float(r["w"]) for r in cur}, len(keys)
 
@@ -6338,6 +6975,14 @@ async def _recall_run(
     time_basis: str = "created",
     occurred_from: str = "",
     occurred_to: str = "",
+    agent_id: str = "",
+    episode_id: str = "",
+    kind: str = "",
+    tags=None,
+    source: str = "",
+    created_from: str = "",
+    created_to: str = "",
+    metadata_pairs=(),
 ) -> dict:
     """Гибридный поиск: FTS (OR по словам) + вектор, RRF с весом priority.
 
@@ -6371,14 +7016,15 @@ async def _recall_run(
                   or datetime.now(timezone.utc))
     except EventTimeError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-    from_dt, _from_exclusive = _event_time_arg(occurred_from, "occurred_from")
-    to_dt, to_exclusive = _event_time_arg(
-        occurred_to, "occurred_to", end_of_day=True)
-    if from_dt is not None and to_dt is not None:
-        if from_dt > to_dt or (to_exclusive and from_dt >= to_dt):
-            raise HTTPException(
-                status_code=422,
-                detail="occurred_from не может быть позже occurred_to")
+    # Общие whitelisted-фильтры (область, kind, tags, source, даты, metadata).
+    # Разбор и проверка — один раз здесь; SQL-условия одинаковы на SQLite и PG.
+    flt = _parse_fact_filters(
+        agent_id=agent_id, episode_id=episode_id, kind=kind, tags=tags,
+        source=source, created_from=created_from, created_to=created_to,
+        occurred_from=occurred_from, occurred_to=occurred_to,
+        metadata_pairs=metadata_pairs)
+    from_dt, to_dt = flt["occurred_from"], flt["occurred_to"]
+    to_exclusive = bool(flt["occurred_to_exclusive"])
     # Для ответа: нормализованные границы (дата окончания — как её понял фильтр).
     occurred_from_norm = from_dt.isoformat() if from_dt is not None else ""
     if to_dt is None:
@@ -6389,9 +7035,15 @@ async def _recall_run(
         occurred_to_norm = to_dt.isoformat()
 
     merged: dict[int, list] = {}
-    show_traces = bool(traces or TRACES_IN_RECALL)
+    # Явный kind в whitelisted-фильтре сильнее умолчания «скрывать следы»:
+    # иначе kind=reasoning без traces=true всегда давал бы пустоту.
+    show_traces = bool(traces or TRACES_IN_RECALL or flt.get("kind"))
     skip_f = "" if show_traces else " AND f.kind NOT IN ('reasoning','tool','trace')"
     skip_b = "" if show_traces else " AND kind NOT IN ('reasoning','tool','trace')"
+    # SQL-условия фильтров: с алиасом f. для JOIN-запросов и без него для
+    # bare FROM facts. Параметры идут сразу после параметров видимости.
+    filt_f, filt_f_params = _filter_sql(flt, "f.")
+    filt_b, filt_b_params = _filter_sql(flt, "")
     # Окна валидности. По умолчанию видно только действующее: погашенный факт
     # (старый адрес, отменённое решение) в выдачу не идёт, но и не
     # теряется — as_of показывает состояние на дату, include_superseded всю историю.
@@ -6456,26 +7108,30 @@ async def _recall_run(
                         f"SELECT f.*, ({rank_sql}) AS score "
                         "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
                         "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
-                        arch_f +
+                        arch_f + filt_f +
                         " ORDER BY score DESC, f.id LIMIT ?",
-                        (*rank_params, match, *vpar_f, *epar_f, cand_limit),
+                        (*rank_params, match, *vpar_f, *epar_f,
+                         *filt_f_params, cand_limit),
                     )
                 else:
                     cur = con.execute(
                         "SELECT f.*, ts_rank_cd(fs.document, to_tsquery('simple', ?)) AS score "
                         "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
                         "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
-                        arch_f +
+                        arch_f + filt_f +
                         " ORDER BY score DESC, f.id LIMIT ?",
-                        (match, match, *vpar_f, *epar_f, cand_limit),
+                        (match, match, *vpar_f, *epar_f, *filt_f_params,
+                         cand_limit),
                     )
             else:
                 cur = con.execute(
                     "SELECT f.*, bm25(facts_fts) AS score FROM facts_fts "
                     "JOIN facts f ON f.id=facts_fts.rowid "
                     "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f + arch_f +
+                    filt_f +
                     " ORDER BY score LIMIT ?",
-                    (match, *vpar_f, *epar_f, max(limit * 3, POOL_MIN)),
+                    (match, *vpar_f, *epar_f, *filt_f_params,
+                     max(limit * 3, POOL_MIN)),
                 )
             if BACKEND == "postgres" and PG_BM25_RERANK:
                 # Переранжируем только уже отобранный пул: BM25 непрерывен и
@@ -6506,8 +7162,9 @@ async def _recall_run(
             cap = max(1, math.ceil(pool * EMPTY_KIND_CAP))
             cur = con.execute(
                 "SELECT * FROM facts WHERE 1=1" + skip_b + valid_b + exp_b + arch_b +
+                filt_b +
                 " ORDER BY pinned DESC, priority DESC, hits DESC, updated_at DESC LIMIT ?",
-                (*vpar_b, *epar_b, max(pool * 8, 400)),
+                (*vpar_b, *epar_b, *filt_b_params, max(pool * 8, 400)),
             )
             picked: list = []
             rest: list = []
@@ -6552,9 +7209,10 @@ async def _recall_run(
                         "SELECT f.*, ts_rank_cd(fs.document, to_tsquery('simple', ?)) AS score "
                         "FROM fact_search fs JOIN facts f ON f.id=fs.fact_id "
                         "WHERE fs.document @@ to_tsquery('simple', ?)" + skip_f + valid_f + exp_f +
-                        arch_f +
+                        arch_f + filt_f +
                         " ORDER BY score DESC, f.id LIMIT ?",
-                        (rmatch, rmatch, *vpar_f, *epar_f, max(limit * 2, POOL_MIN)),
+                        (rmatch, rmatch, *vpar_f, *epar_f, *filt_f_params,
+                         max(limit * 2, POOL_MIN)),
                     )
                     if PG_BM25_RERANK:
                         # SQLite и здесь сортирует bm25(): у редких термов
@@ -6574,8 +7232,10 @@ async def _recall_run(
                     cur = con.execute(
                         "SELECT f.* FROM facts_fts JOIN facts f ON f.id=facts_fts.rowid "
                         "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f + arch_f +
+                        filt_f +
                         " ORDER BY bm25(facts_fts) LIMIT ?",
-                        (rmatch, *vpar_f, *epar_f, max(limit * 2, POOL_MIN)),
+                        (rmatch, *vpar_f, *epar_f, *filt_f_params,
+                         max(limit * 2, POOL_MIN)),
                     )
                 for rank, r in enumerate(cur):
                     add = rare_w / (RRF_K + rank)
@@ -6597,20 +7257,46 @@ async def _recall_run(
             if not hits and _vec_ready:
                 con = _conn()
                 try:
+                    # При активных фильтрах добираем больше соседей: часть
+                    # отсеется проверкой видимости/фильтром после KNN.
+                    knn_n = max(limit * 2, POOL_MIN) * (
+                        2 if _filters_active(flt) else 1)
                     if BACKEND == "postgres":
                         pg_apply_hnsw_search(con)
                         vec_op = pg_vector_operator()
-                        cur = con.execute(
-                            f"SELECT fact_id, (embedding {vec_op} ?::vector) AS distance "
-                            "FROM fact_vec ORDER BY distance LIMIT ?",
-                            (pg_vec_literal(vec), max(limit * 2, POOL_MIN)),
-                        )
+                        if filt_f:
+                            # Фильтр области/метаданных — до LIMIT: иначе чужие
+                            # ближайшие соседи вытеснили бы всю выборку.
+                            cur = con.execute(
+                                f"SELECT fv.fact_id, (fv.embedding {vec_op} ?::vector) "
+                                "AS distance FROM fact_vec fv "
+                                "JOIN facts f ON f.id=fv.fact_id "
+                                "WHERE 1=1" + filt_f +
+                                " ORDER BY distance LIMIT ?",
+                                (pg_vec_literal(vec), *filt_f_params, knn_n),
+                            )
+                        else:
+                            cur = con.execute(
+                                f"SELECT fact_id, (embedding {vec_op} ?::vector) AS distance "
+                                "FROM fact_vec ORDER BY distance LIMIT ?",
+                                (pg_vec_literal(vec), knn_n),
+                            )
                     else:
-                        cur = con.execute(
-                            "SELECT fact_id, distance FROM fact_vec "
-                            "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-                            (struct.pack(f"{len(vec)}f", *vec), max(limit * 2, POOL_MIN)),
-                        )
+                        vec_blob = struct.pack(f"{len(vec)}f", *vec)
+                        if filt_b:
+                            cur = con.execute(
+                                "SELECT fact_id, distance FROM fact_vec "
+                                "WHERE embedding MATCH ? AND k = ? AND fact_id IN "
+                                "(SELECT id FROM facts WHERE 1=1" + filt_b + ") "
+                                "ORDER BY distance",
+                                (vec_blob, knn_n, *filt_b_params),
+                            )
+                        else:
+                            cur = con.execute(
+                                "SELECT fact_id, distance FROM fact_vec "
+                                "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+                                (vec_blob, knn_n),
+                            )
                     hits = [(int(r["fact_id"]), 1.0 - float(r["distance"])) for r in cur]
                 except Exception as exc:
                     LOG.warning("vector search failed (%s)", exc)
@@ -6627,7 +7313,8 @@ async def _recall_run(
                         if fr and (show_traces or fr["kind"] not in TRACE_KINDS) \
                                 and _valid_now(fr, as_of, include_superseded,
                                                include_expired, effective_now,
-                                               include_archived):
+                                               include_archived) \
+                                and _fact_passes_filters(fr, flt):
                             merged[fid] = [dict(fr), vec_w / (RRF_K + rank)]
                     finally:
                         con.close()
@@ -6639,7 +7326,9 @@ async def _recall_run(
         con = _conn()
         try:
             ent_map, _ent_keys = _ent_channel(con, q, limit, skip_f, valid_f, exp_f,
-                                              vpar_f, epar_f, arch_f=arch_f)
+                                              vpar_f, epar_f, arch_f=arch_f,
+                                              filt_f=filt_f,
+                                              filt_params=tuple(filt_f_params))
             for rank, (fid, _w) in enumerate(ent_map.items()):
                 if fid in merged:
                     merged[fid][1] += ent_w / (RRF_K + rank)
@@ -6671,39 +7360,23 @@ async def _recall_run(
                     if fr and (show_traces or fr["kind"] not in TRACE_KINDS) \
                             and _valid_now(fr, as_of, include_superseded,
                                            include_expired, effective_now,
-                                           include_archived):
+                                           include_archived) \
+                            and _fact_passes_filters(fr, flt):
                         merged[fid] = [dict(fr), graph_w / (RRF_K + rank)]
                         graph_meta[fid] = _hop
                 graph_hits += 1
         finally:
             con.close()
 
-    # Диапазон дат события. Это фильтр по ЯВНОЙ дате события (occurred_at):
-    # записи без неё не подставляют created_at и в диапазон не попадают.
-    # time_basis=occurred меняет только основу свежести/возраста, не смысл
-    # явного фильтра. occurred_from включителен; occurred_to для timestamp
-    # включителен, а для даты YYYY-MM-DD покрывает весь этот день (UTC).
-    if from_dt is not None or to_dt is not None:
-        kept: dict[int, list] = {}
-        for fid, pair in merged.items():
-            raw = pair[0].get("occurred_at")
-            if not raw:
-                continue
-            try:
-                occ = _parse_event_time(raw, "occurred_at")
-            except EventTimeError:
-                continue
-            if occ is None:
-                continue
-            if from_dt is not None and occ < from_dt:
-                continue
-            if to_dt is not None:
-                if to_exclusive and occ >= to_dt:
-                    continue
-                if not to_exclusive and occ > to_dt:
-                    continue
-            kept[fid] = pair
-        merged = kept
+    # Финальный фильтр по всем whitelisted-условиям (область, kind, tags,
+    # source, created/occurred-диапазоны, metadata). Каналы уже сужены в SQL,
+    # но проверка после слияния гарантирует, что ни один канал (особенно граф
+    # и пост-загрузка вектора) не протащит запись мимо фильтра. Диапазон дат
+    # события — по ЯВНОМУ occurred_at: записи без неё в диапазон не попадают.
+    # time_basis=occurred меняет только основу свежести/возраста, не фильтр.
+    if _filters_active(flt):
+        merged = {fid: pair for fid, pair in merged.items()
+                  if _fact_passes_filters(pair[0], flt)}
 
     max_rrf = max((rrf for _, rrf in merged.values()), default=0.0)
 
@@ -6888,6 +7561,10 @@ async def _recall_run(
                 "source_path": fact.get("source_path") or "",
                 "source_line": fact.get("source_line") or 0,
                 "episode_id": fact.get("episode_id") or "",
+                # Область и metadata: отсутствие — None (episode_id исторически
+                # отдаётся пустой строкой).
+                "agent_id": fact.get("agent_id") or None,
+                "metadata": _metadata_db_out(fact.get("metadata")),
                 # ent=1 — факт пришёл (или подтвердился) каналом сущностей:
                 # точное совпадение идентификатора. Хуку это нужно, чтобы
                 # пропустить такой хит мимо порога min_score.
@@ -7007,6 +7684,7 @@ async def _recall_run(
 
 @app.get("/recall", dependencies=[Depends(require_token)])
 async def recall(
+    request: Request,
     q: str = Query(""),
     limit: int = Query(8, ge=1, le=50),
     budget: int = Query(DEFAULT_BUDGET, ge=100, le=8000),
@@ -7037,12 +7715,22 @@ async def recall(
     time_basis: str = Query("created", pattern="^(created|occurred)$"),
     occurred_from: str = Query("", max_length=40),
     occurred_to: str = Query("", max_length=40),
+    # Whitelisted-фильтры областей памяти. metadata.<key>=<value> читаются из
+    # сырых query-параметров (request.query_params) и проверяются отдельно.
+    agent_id: str = Query("", max_length=64),
+    episode_id: str = Query("", max_length=128),
+    kind: str = Query("", max_length=128),
+    tags: list[str] | None = Query(None),
+    source: str = Query("", max_length=200),
+    created_from: str = Query("", max_length=40),
+    created_to: str = Query("", max_length=40),
     include_superseded: bool = Query(False),
     include_expired: bool = Query(False),
     include_archived: bool = Query(False),
     track_hits: bool = Query(True),
     chat_max_chars: int = Query(CHAT_MAX_CHARS, ge=0, le=4000),
 ):
+    metadata_pairs = _metadata_pairs_from_query(request.query_params.multi_items())
     return await _recall_run(q=q, limit=limit, budget=budget, max_chars=max_chars,
                              per_topic=per_topic, dedup=dedup, fts_w=fts_w, vec_w=vec_w,
                              ent_w=ent_w,
@@ -7054,11 +7742,93 @@ async def recall(
                              traces=traces, as_of=as_of,
                              reference_date=reference_date, time_basis=time_basis,
                              occurred_from=occurred_from, occurred_to=occurred_to,
+                             agent_id=agent_id, episode_id=episode_id, kind=kind,
+                             tags=tags, source=source,
+                             created_from=created_from, created_to=created_to,
+                             metadata_pairs=metadata_pairs,
                              include_superseded=include_superseded,
                              include_expired=include_expired,
                              include_archived=include_archived,
                              chat_max_chars=chat_max_chars,
                              track_hits=track_hits)
+
+
+@app.get("/memories", dependencies=[Depends(require_token)])
+async def memories(
+    request: Request,
+    limit: int = Query(20, ge=1, le=200),
+    cursor: str = Query("", max_length=512),
+    agent_id: str = Query("", max_length=64),
+    episode_id: str = Query("", max_length=128),
+    kind: str = Query("", max_length=128),
+    tags: list[str] | None = Query(None),
+    source: str = Query("", max_length=200),
+    created_from: str = Query("", max_length=40),
+    created_to: str = Query("", max_length=40),
+    occurred_from: str = Query("", max_length=40),
+    occurred_to: str = Query("", max_length=40),
+    include_superseded: bool = Query(False),
+    include_expired: bool = Query(False),
+    include_archived: bool = Query(False),
+    as_of: str = Query("", max_length=40),
+):
+    """Read-only список фактов с фильтрами и keyset-пагинацией.
+
+    Порядок — id по убыванию (новые сначала), стабильный на SQLite и
+    PostgreSQL. Курсор — непрозрачная строка из ответа (`next_cursor`);
+    передайте её в `cursor`, чтобы получить следующий лист. Пустой
+    `next_cursor` значит «дальше ничего нет». Те же whitelisted-фильтры, что у
+    /recall: agent_id, episode_id, kind, tags, source, created_from/to,
+    occurred_from/to и metadata.<key>=<value>. По умолчанию скрыты погашенные,
+    протухшие и архивные записи; следовые kind не прячутся (это обзор памяти).
+    Требуется право чтения (reader/editor/admin); область не заменяет
+    изоляцию tenant/profile/team.
+    """
+    flt = _parse_fact_filters(
+        agent_id=agent_id, episode_id=episode_id, kind=kind, tags=tags,
+        source=source, created_from=created_from, created_to=created_to,
+        occurred_from=occurred_from, occurred_to=occurred_to,
+        metadata_pairs=_metadata_pairs_from_query(request.query_params.multi_items()))
+    as_of = (as_of or "").strip()
+    if include_superseded:
+        valid_sql, vpar = "", []
+    elif as_of:
+        valid_sql = " AND valid_from <= ? AND (invalid_at IS NULL OR invalid_at > ?)"
+        vpar = [as_of, as_of]
+    else:
+        valid_sql, vpar = " AND invalid_at IS NULL", []
+    arch_sql = "" if include_archived else " AND archived_at=''"
+    effective_now = as_of or _now()
+    if include_expired:
+        exp_sql, epar = "", []
+    else:
+        exp_sql = " AND (expires_at IS NULL OR expires_at='' OR expires_at > ?)"
+        epar = [effective_now]
+    filt, filt_params = _filter_sql(flt, "")
+    where = "1=1" + valid_sql + exp_sql + arch_sql + filt
+    params: list = [*vpar, *epar, *filt_params]
+    if cursor:
+        obj = _decode_cursor(cursor)
+        cur_id = obj.get("id")
+        if not isinstance(cur_id, int) or isinstance(cur_id, bool) or cur_id <= 0:
+            raise HTTPException(status_code=400, detail="invalid cursor")
+        where += " AND id < ?"
+        params.append(cur_id)
+    con = _conn()
+    try:
+        rows = con.execute(
+            f"SELECT * FROM facts WHERE {where} ORDER BY id DESC LIMIT ?",
+            (*params, limit + 1)).fetchall()
+    finally:
+        con.close()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    items = [_memory_item(r) for r in rows]
+    next_cursor = (
+        _encode_cursor({"v": 1, "id": int(rows[-1]["id"])})
+        if has_more and rows else "")
+    return {"ok": True, "count": len(items), "items": items,
+            "next_cursor": next_cursor}
 
 
 # --- auto-recall для shell-хуков ------------------------------------------------
@@ -7287,7 +8057,8 @@ def _purge_facts(ids: list[int]) -> int:
             deleted = con.execute(f"DELETE FROM facts WHERE id IN ({marks})", ids).rowcount
             con.commit()
             for fid in ids:
-                for tbl in ("fact_vec", "fact_keys", "fact_entity", "fact_hash"):
+                for tbl in ("fact_vec", "fact_keys", "fact_entity", "fact_hash",
+                            "fact_meta"):
                     try:
                         con.execute(f"DELETE FROM {tbl} WHERE fact_id=?", (fid,))
                     except Exception as exc:
@@ -10263,6 +11034,8 @@ async def expire(
     days: int = Query(7, ge=1, le=3650),
     limit: int = Query(50000, ge=1, le=1000000),
     dry_run: bool = Query(True),
+    agent_id: str = "",
+    episode_id: str = "",
 ):
     """Проставить срок задним числом следовым записям — архив, не удаление.
 
@@ -10273,10 +11046,24 @@ async def expire(
     Записи не удаляются: у них появляется `expires_at`, и дальше их не видно в
     выдаче, но `/source`, `sqlite3` и повторный `/expire` с `days` побольше
     вернут их обратно. `pinned` не трогаем — закреплённое переживает срок.
+
+    `agent_id`/`episode_id` сужают выборку до области: без них — весь store
+    (в пределах тенанта/профиля/команды токена), с ними — только записи этой
+    области. Требуется право записи (роль editor/admin), как и раньше.
     """
     kl = [k.strip() for k in kinds.split(",") if k.strip()]
     if not kl:
         raise HTTPException(status_code=400, detail="give kinds")
+    scope_agent = _agent_id_arg(agent_id)
+    scope_episode = _episode_id_arg(episode_id)
+    scope_sql = ""
+    scope_args: list = []
+    if scope_agent:
+        scope_sql += " AND agent_id=?"
+        scope_args.append(scope_agent)
+    if scope_episode:
+        scope_sql += " AND episode_id=?"
+        scope_args.append(scope_episode)
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
     marks = ",".join("?" * len(kl))
     con = _conn()
@@ -10284,8 +11071,9 @@ async def expire(
         where = (f"kind IN ({marks}) AND pinned=0 "
                  f"AND source<>'memfs' "
                  f"AND archived_at='' "
-                 f"AND (expires_at IS NULL OR expires_at='') AND created_at < ?")
-        args = [*kl, cutoff]
+                 f"AND (expires_at IS NULL OR expires_at='') AND created_at < ?"
+                 + scope_sql)
+        args = [*kl, cutoff, *scope_args]
         victims = con.execute(
             f"SELECT id FROM facts WHERE {where} LIMIT ?", (*args, limit)
         ).fetchall()
@@ -10339,6 +11127,7 @@ async def pin(id: int, pinned: bool = True):
 
 @app.delete("/forget", dependencies=[Depends(require_token)])
 async def forget(id: int | None = None, topic: str | None = None,
+                 agent_id: str = "", episode_id: str = "",
                  dry_run: bool = Query(False)):
     """Жёстко стереть запись или тему. `dry_run=true` только показывает, что уйдёт.
 
@@ -10346,41 +11135,55 @@ async def forget(id: int | None = None, topic: str | None = None,
     ключи, сущности, ссылки, sha) — в том числе уже архивные записи. Обратимая
     альтернатива — POST /archive; вернуть ошибочно забытое можно только из
     резервной копии.
+
+    `agent_id` и/или `episode_id` задают область: удаляются только записи
+    этой области внутри текущего стора (тенант/профиль/команда по токену).
+    Селектор обязателен: id, topic или хотя бы одна область. Если id/topic
+    указывает на запись вне области, она не удаляется (deleted=0).
     """
-    if id is None and not topic:
-        raise HTTPException(status_code=400, detail="give id or topic")
+    scope_agent = _agent_id_arg(agent_id)
+    scope_episode = _episode_id_arg(episode_id)
+    if id is None and not topic and not (scope_agent or scope_episode):
+        raise HTTPException(
+            status_code=400, detail="give id, topic, agent_id or episode_id")
+    scope_sql = ""
+    scope_args: list = []
+    if scope_agent:
+        scope_sql += " AND agent_id=?"
+        scope_args.append(scope_agent)
+    if scope_episode:
+        scope_sql += " AND episode_id=?"
+        scope_args.append(scope_episode)
     con = _conn()
     deleted = 0
     ids: list[int] = []
     try:
         with _lock:
             if id is not None:
-                rows = con.execute("SELECT id, source FROM facts WHERE id=?", (id,)).fetchall()
-                ids = [int(r["id"]) for r in rows]
-                if any((r["source"] or "") == "memfs" for r in rows):
-                    raise HTTPException(409, {"code": "memfs_owned",
-                                              "message": "memfs fact is owned by markdown"})
-                if dry_run:
-                    return {"ok": True, "dry_run": True, "would_delete": len(ids),
-                            "count": len(ids), "ids": ids[:100],
-                            "truncated": len(ids) > 100}
-                cur = con.execute("DELETE FROM facts WHERE id=?", (id,))
+                where_sql, where_args = "id=?" + scope_sql, [id, *scope_args]
+            elif topic:
+                where_sql, where_args = "topic=?" + scope_sql, [topic, *scope_args]
             else:
-                rows = con.execute(
-                    "SELECT id, source FROM facts WHERE topic=? ORDER BY id",
-                    (topic,)).fetchall()
-                ids = [int(r["id"]) for r in rows]
-                if any((r["source"] or "") == "memfs" for r in rows):
-                    raise HTTPException(409, {"code": "memfs_owned",
-                                              "message": "memfs fact is owned by markdown"})
-                if dry_run:
-                    return {"ok": True, "dry_run": True, "would_delete": len(ids),
-                            "count": len(ids), "ids": ids[:100],
-                            "truncated": len(ids) > 100}
-                cur = con.execute("DELETE FROM facts WHERE topic=?", (topic,))
+                where_sql, where_args = "1=1" + scope_sql, list(scope_args)
+            rows = con.execute(
+                f"SELECT id, source FROM facts WHERE {where_sql} ORDER BY id",
+                where_args).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            if any((r["source"] or "") == "memfs" for r in rows):
+                raise HTTPException(409, {"code": "memfs_owned",
+                                          "message": "memfs fact is owned by markdown"})
+            if dry_run:
+                return {"ok": True, "dry_run": True, "would_delete": len(ids),
+                        "count": len(ids), "ids": ids[:100],
+                        "truncated": len(ids) > 100}
+            cur = con.execute(f"DELETE FROM facts WHERE {where_sql}", where_args)
             deleted = cur.rowcount
             con.commit()
             for fid in ids:
+                try:
+                    con.execute("DELETE FROM fact_meta WHERE fact_id=?", (fid,))
+                except Exception as exc:
+                    _log_best_effort(f"delete fact_meta fact_id={fid}", exc)
                 try:
                     # В vec0 нет колонки rowid — только объявленный PRIMARY KEY.
                     con.execute("DELETE FROM fact_vec WHERE fact_id=?", (fid,))
@@ -10699,6 +11502,10 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
                 ph = ",".join("?" * len(part))
                 con.execute(f"DELETE FROM facts WHERE id IN ({ph})", part)
                 con.execute(f"DELETE FROM fact_keys WHERE fact_id IN ({ph})", part)
+                try:
+                    con.execute(f"DELETE FROM fact_meta WHERE fact_id IN ({ph})", part)
+                except Exception as exc:
+                    _log_best_effort("prune fact_meta", exc)
                 try:
                     con.execute(f"DELETE FROM fact_hash WHERE fact_id IN ({ph})", part)
                 except Exception as exc:

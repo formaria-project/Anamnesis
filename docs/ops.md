@@ -183,9 +183,23 @@ nullable-даты с `''` становятся `NULL`; для NOT NULL-коло�
 Версия 2 (`_pg_migrate_schema_v2`) добавляет nullable-колонку `facts.occurred_at`
 типа `TIMESTAMPTZ` и индекс `ix_facts_occurred`; старые записи остаются с `NULL`,
 дата события не выводится из `created_at`/`valid_from`. Это additive-шаг без
-переписывания таблицы, но общий порядок обновления (бэкап, окно, проверка
-`meta.pg_schema_version = '2'`) сохраняется. SQLite получает ту же колонку и
-индекс в `_migrate()` без backfill.
+переписывания таблицы, но общий порядок обновления (бэкап, окно) и итоговая
+проверка `meta.pg_schema_version = '3'` сохраняются. SQLite получает ту же
+колонку и индекс в `_migrate()` без backfill.
+
+Версия 3 (`_pg_migrate_schema_v3`) — области памяти. Она добавляет
+nullable-колонки `facts.agent_id TEXT` и `facts.metadata JSONB`, таблицу
+`fact_meta` (PK `(fact_id, key)`, FK на `facts(id)` с `ON DELETE CASCADE`),
+индексы `ix_facts_agent` (частичный, `WHERE agent_id IS NOT NULL`),
+`ix_facts_created`, `ix_fact_meta_lookup` и CHECK-ограничения
+`facts_agent_chk` (длина `agent_id` 1–64) и `facts_metadata_obj_chk`
+(`jsonb_typeof(metadata) = 'object'`). Если ограничения ещё нет, оно
+добавляется как `NOT VALID` и затем валидируется; на существующих строках
+новые колонки `NULL`, поэтому старые данные не мешают. Старые записи не
+бэкфиллятся: `agent_id` и `metadata` остаются `NULL`. `facts.episode_id` уже
+покрыт частичным `ix_facts_episode (WHERE episode_id <> '')`, отдельного
+`ix_facts_episode_scope` на PostgreSQL нет. Шаг идемпотентен (`IF NOT
+EXISTS`), повторный старт и свежая база ничего не переписывают.
 
 **Что это значит для обновления.** ALTER COLUMN TYPE переписывает таблицы и
 их индексы; на большой базе это занимает время и требует блокировок. Сделайте
@@ -590,6 +604,40 @@ avgdl (например, для воспроизведения прежнего 
 факта MemFS вернёт `409 memfs_owned` — это ожидаемое поведение: менять
 производный факт нужно через `/memfs/file`, rollback или import.
 
+**Области памяти (этап 2).** `agent_id`, `metadata`, нормализованная
+`fact_meta` и новые индексы добавляются аддитивно и идемпотентно:
+SQLite — в `_migrate()` (`ALTER TABLE ADD COLUMN`, `CREATE TABLE/INDEX IF NOT
+EXISTS`, триггеры объектности `metadata`), PostgreSQL — миграцией
+`_pg_migrate_schema_v3` (`ADD COLUMN IF NOT EXISTS`, `fact_meta` с FK
+`ON DELETE CASCADE`, индексы, CHECK `NOT VALID` + `VALIDATE`). При старте
+новые индексы строятся по существующей таблице, а старые записи не
+бэкфиллятся — `agent_id` и `metadata` у них остаются `NULL`, поэтому
+фильтр по области/metadata их не возвращает. Для существующей базы
+возьмите `pg_dump`/`.backup` и окно обслуживания: на большом объёме
+построение `ix_facts_created`/`ix_fact_meta_lookup` и валидация CHECK
+занимают время. Повторный старт безопасен, свежая база создаётся сразу в
+актуальном виде.
+
+Эксплуатационные заметки:
+
+* `agent_id`, `episode_id` и `metadata` — логическая разметка и фильтры
+  внутри store, выбранного токеном/профилем/командой; это не ACL и не
+  физическая изоляция. Все, у кого есть доступ к store, без фильтра видят
+  все его записи, включая записи других агентов. Для разных аудиторий
+  заводите разные команды/профили.
+* `metadata` — не секрет-хранилище: строки, похожие на секреты, отклоняются
+  `422` при записи, но маскирования/редакции значений нет. Не кладите туда
+  пароли и токены.
+* Роли: `GET /memories` требует `read` (роли `reader` достаточно),
+  `DELETE /forget` и `POST /expire` требуют `write` (для `reader` — `403`).
+  `agent_id`/`episode_id` в `/forget` и `/expire` только сужают выборку и не
+  обходят изоляцию store.
+* На PostgreSQL `fact_meta` чистится каскадом FK. На SQLite её чистят
+  `/forget`, `/source/forget`, `/dedupe` и `_purge_facts`. Если вы откатили
+  код на версию без этапа 2, старый SQLite-код о новых таблицах не знает и
+  не удаляет `fact_meta`; после возврата на новый код проверьте сироты
+  запросом из [storage.md](storage.md#инварианты).
+
 **Тесты на PostgreSQL.** `tests/conftest.py` теперь отказывается запускать
 PG-прогон, если имя БД из `ANAMNESIS_PG_DSN`/`ANAMNESIS_TEST_PG_DSN` не содержит
 `test` (либо равно `anamnesis`/`postgres`): фикстура делает `TRUNCATE`.
@@ -609,3 +657,9 @@ SQLite job остаётся отдельным. PostgreSQL-тесты рассч
 `SELECT extname FROM pg_extension` (нужен `unaccent`),
 `SELECT count(*), count(doc_len>0) FROM fact_search` и
 `SELECT value FROM meta WHERE key='pg_search_schema'` (`4`).
+Для этапа 2: `SELECT value FROM meta WHERE key='pg_schema_version'` (`3`),
+`SELECT count(*) FROM fact_meta`, проверка столбцов
+`SELECT column_name FROM information_schema.columns WHERE table_schema =
+'public' AND table_name = 'facts' AND column_name IN ('agent_id',
+'metadata')` (две строки) и отсутствие сирот `fact_meta` (SQL — в
+[postgres.md](postgres.md#бэкапы-и-восстановление)).

@@ -93,6 +93,23 @@ def test_migration_adds_columns_to_old_db(tmp_path, mod):
     ).replace(
         "ON facts(topic, kind, text, source_path)", "ON facts(topic, kind, text)"
     )
+    # Этап 2 добавил колонки agent_id/metadata, таблицу fact_meta, индексы по
+    # ним и триггеры объекта metadata — в «старой» схеме их ещё нет. Вырезаем
+    # эти операторы целиком, иначе executescript упадёт на отсутствующих
+    # колонках ещё до вызова _migrate.
+    import re
+    for _name in ("ix_facts_agent", "ix_facts_episode_scope", "ix_facts_created",
+                  "ix_fact_meta_lookup"):
+        old_schema = re.sub(
+            r"CREATE INDEX IF NOT EXISTS " + _name + r".*?;", "",
+            old_schema, flags=re.S)
+    old_schema = re.sub(
+        r"CREATE TABLE IF NOT EXISTS fact_meta\(.*?WITHOUT ROWID;", "",
+        old_schema, flags=re.S)
+    for _name in ("facts_meta_obj_ai", "facts_meta_obj_au"):
+        old_schema = re.sub(
+            r"CREATE TRIGGER IF NOT EXISTS " + _name + r".*?END;", "",
+            old_schema, flags=re.S)
 
     path = tmp_path / "old.db"
     con = sqlite3.connect(path)

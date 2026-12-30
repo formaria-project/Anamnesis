@@ -104,6 +104,26 @@ test('spawn errors and nonzero exits do not leave the runner stuck', () => {
   assert.equal(fs.calls.length, 2)
 })
 
+test('agentId/metadata config flows into the indexer environment', () => {
+  const plain = readConfig({})
+  assert.equal(plain.agentId, undefined)
+  assert.equal(plain.metadata, undefined)
+  const cfg = readConfig({
+    agentId: ' alpha ',
+    metadata: { env: 'prod', n: 5 },
+  })
+  assert.equal(cfg.agentId, 'alpha')
+  assert.equal(cfg.metadata, '{"env":"prod","n":5}')
+  assert.equal(readConfig({ metadata: '{"x":"y"}' }).metadata, '{"x":"y"}')
+  const fs = fakeSpawn()
+  const runner = createRunner(cfg, fs.spawn)
+  runner.trigger()
+  assert.equal(fs.calls[0].options.env.ANAMNESIS_DSH_AGENT_ID, 'alpha')
+  assert.equal(fs.calls[0].options.env.ANAMNESIS_DSH_METADATA,
+               '{"env":"prod","n":5}')
+  fs.children[0].emit('exit', 0, null)
+})
+
 test('a child error event settles the runner and a queued turn still runs', () => {
   const fs = fakeSpawn()
   const runner = createRunner({ runCmd: 'C:\\test\\run.cmd' }, fs.spawn)

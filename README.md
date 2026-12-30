@@ -49,6 +49,14 @@ backend comparison see [postgres.md](docs/postgres.md).
   supports `time_basis=occurred`, a `reference_date` for freshness and an
   explicit `occurred_from`/`occurred_to` range; default ranking is unchanged
   (`time_basis=created`). See [docs/api.md](docs/api.md) for the contract.
+- **Memory scopes and typed metadata filters.** Facts can carry an optional
+  `agent_id`, `episode_id` and flat `metadata` object. `/recall` accepts
+  whitelisted filters for them, including typed `metadata.<key>` equality
+  (`"true"` and `true` differ), and a read-only `GET /memories` inspector lists
+  records with keyset pagination. `/forget` and `/expire` can be narrowed by
+  scope. Scopes are logical labels inside one store, not an ACL; see
+  [docs/api.md](docs/api.md), [docs/retrieval.md](docs/retrieval.md) and
+  [docs/storage.md](docs/storage.md).
 - **Memory without prompt-cache invalidation.** The `pre_llm_call` hook inserts
   retrieved memory into the user message, not into the system prompt.
 - **Works without an LLM.** `ANAMNESIS_LLM_URL` and `ANAMNESIS_LLM_MODEL` are

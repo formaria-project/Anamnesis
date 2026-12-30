@@ -20,6 +20,10 @@ CREATE TABLE facts(
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   occurred_at TEXT,                       -- когда произошло событие (UTC ISO); NULL = неизвестно
+  agent_id TEXT,                          -- логическая область агента (slug); NULL = не задана
+  metadata TEXT CHECK (metadata IS NULL OR  -- плоский JSON-объект; для старых баз объектность
+    (CASE WHEN json_valid(metadata) THEN    -- стерегут триггеры facts_meta_obj_ai/au
+       json_type(metadata) = 'object' ELSE 0 END)),
   hits INTEGER NOT NULL DEFAULT 0,
   valid_from TEXT NOT NULL DEFAULT '',   -- когда запись стала верной
   invalid_at TEXT,                        -- когда погашена (NULL = живая)
@@ -39,8 +43,23 @@ CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path)
   WHERE archived_at = '';
 CREATE INDEX ix_facts_topic ON facts(topic);
 CREATE INDEX ix_facts_occurred ON facts(occurred_at);
+CREATE INDEX ix_facts_agent ON facts(agent_id) WHERE agent_id IS NOT NULL;
+CREATE INDEX ix_facts_episode_scope ON facts(episode_id);
+CREATE INDEX ix_facts_created ON facts(created_at);
 CREATE INDEX ix_facts_priority ON facts(priority DESC);
 CREATE INDEX ix_facts_archived ON facts(archived_at);
+
+-- Нормализованный metadata: одна строка на (факт, ключ). Значение — (тип,
+-- канонический текст): s — строка, n — число, b — boolean, z — null.
+CREATE TABLE fact_meta(
+  fact_id INTEGER NOT NULL,
+  key TEXT NOT NULL,
+  value_type TEXT NOT NULL,
+  value_text TEXT NOT NULL,
+  PRIMARY KEY (fact_id, key)
+) WITHOUT ROWID;
+CREATE INDEX ix_fact_meta_lookup
+  ON fact_meta(key, value_type, value_text, fact_id);
 ```
 
 **`source_path` — часть идентичности.** Один и тот же чанк из двух файлов
@@ -56,6 +75,35 @@ UTC-текст ISO с `+00:00`, в PostgreSQL — `TIMESTAMPTZ`. Пусто/`NUL
 «неизвестно»: при старте миграция только добавляет колонку и индекс
 `ix_facts_occurred`, но не заполняет её из `created_at`/`valid_from`. Дубли и
 повторная запись дозаполняют пустую дату и не затирают известную.
+
+**`agent_id`, `metadata` и `fact_meta` — логическая область и разметка.**
+`agent_id` — необязательный slug `^[a-z0-9][a-z0-9_.-]{0,63}$`; `NULL`, если
+область не задана. `metadata` — необязательный плоский JSON-объект со
+скалярными значениями (`str`/`int`/`float`/`bool`/`null`): не больше 32 ключей
+`^[a-z][a-z0-9_-]{0,63}$`, строка до 1024 символов, канонический JSON до 4096
+байт; NUL и строки, похожие на секреты, отклоняются. Вход проверяет приложение
+и отвечает `422`; `CHECK` и триггеры в SQLite дополнительно не дают записать
+не-объект в `metadata`.
+
+Для каждого ключа metadata при записи поддерживается строка `fact_meta`:
+`value_type` — `s` (строка), `n` (конечное число), `b` (boolean) или `z`
+(`null`), `value_text` — канонический текст значения (`5` и `5.0` дают одно
+`"5"`, boolean — `"true"`/`"false"`, `null` — `"null"`). `fact_meta` —
+`WITHOUT ROWID` с первичным ключом `(fact_id, key)`; индекс
+`ix_fact_meta_lookup(key, value_type, value_text, fact_id)` обслуживает
+фильтр `metadata.<key>=<value>` обычным индексным `EXISTS`, а не JSON-полным
+сканом `facts`. Те же имена индексов и таблица есть в PostgreSQL (см.
+[postgres.md](postgres.md)).
+
+`fact_meta` пересобирается при каждой записи/подтверждении факта, где
+участвует metadata. При удалении факта он чистится вместе с ним: в SQLite
+явно (`/forget`, `/source/forget`, `/dedupe` и `_purge_facts`), в PostgreSQL —
+каскадом `ON DELETE CASCADE`. Старые записи получают `agent_id = NULL`,
+`metadata = NULL` без backfill; в нефильтрованных запросах они видны, а
+фильтр по `agent_id` или `metadata.<key>` их не находит. Область не меняет
+дедупликацию: повтор того же текста в том же `topic`/`kind` остаётся
+дубликатом, а `agent_id`/`metadata` только дозаполняют пустые поля и не
+перезаписывают уже известные.
 
 **`topic` — тоже часть идентичности.** Exact-, `sha`- и near-dup проверки
 идут только внутри текущего store, `topic` и `kind`. Одинаковый или похожий
@@ -200,6 +248,10 @@ URL с query в таблицу не попадают. `meta` также хран
 - **`fact_keys` вместо индекса по выражению.** Ключ считается в Python (регулярки
   на `[ran tool: …]` в SQLite не сделать), поэтому лежит рядом и индексируется
   обычным индексом. Заодно даёт быстрый ответ «этот факт уже есть».
+- **`fact_meta` отдельной таблицей, а не JSON-операторы в фильтре.** Один и тот
+  же индексный `EXISTS` работает в SQLite и PostgreSQL, тип значения не
+  смешивается (`"true"` ≠ `true`), а удаление факта чистит проекцию. Цена —
+  несколько строк на факт с metadata; ключей не больше 32.
 - **`vec0` отдельной виртуальной таблицей.** Векторы не мешают `VACUUM` и не
   раздувают основную таблицу; потерялись — `/reindex` досчитает.
 - **`savepoints` нет, коммит на каждую запись.** Запись в основном ручная и
@@ -331,6 +383,18 @@ archived_at ...`, сносит старый `ux_facts` без `archived_at` в `
 `CREATE UNIQUE INDEX IF NOT EXISTS` его не изменит. `ix_facts_archived` —
 обычный индекс по `archived_at` (для счётчиков и фильтра архива).
 
+Этап 2 областей памяти в SQLite добавляется аддитивно и идемпотентно, на
+каждом старте: `_migrate()` делает `ALTER TABLE facts ADD COLUMN agent_id TEXT`
+и `ADD COLUMN metadata TEXT`, если колонок нет, затем создаёт
+`ix_facts_agent` (частичный, `WHERE agent_id IS NOT NULL`),
+`ix_facts_episode_scope` (непартиальный индекс по `episode_id` — в дополнение
+к старому частичному `ix_facts_episode`), `ix_facts_created`, таблицу `fact_meta` и
+`ix_fact_meta_lookup`. CHECK к уже существующей таблице SQLite не добавляет,
+поэтому объектность `metadata` стерегут триггеры `facts_meta_obj_ai` и
+`facts_meta_obj_au` (оба `CREATE TRIGGER IF NOT EXISTS`); `CHECK` в `SCHEMA`
+работает только для свежей базы. Старые строки остаются с `NULL`, backfill
+`agent_id`/`metadata` и перестройка `fact_meta` для них не выполняются.
+
 `_migrate()` SQLite идемпотентна и гоняется на каждом старте — отдельной
 таблицы версий там нет. PostgreSQL, начиная с P1-схемы, ведёт
 `meta.pg_schema_version`: `init_pg` применяет нумерованные миграции из
@@ -338,10 +402,21 @@ archived_at ...`, сносит старый `ux_facts` без `archived_at` в `
 после успешного применения. Миграция 1 переводит даты в `TIMESTAMPTZ`, кроме
 полей `facts` с пустой строкой как старым sentinel-значением, и добавляет
 CHECK/FK вокруг `facts`; миграция 2 добавляет nullable-колонку `facts.occurred_at`
-типа `TIMESTAMPTZ` и индекс `ix_facts_occurred` без backfill. Подробности — в
-[postgres.md](postgres.md) и [ops.md](ops.md). SQLite добавляет `occurred_at`
-в `_migrate()` (`ALTER TABLE` + `CREATE INDEX IF NOT EXISTS`). Все миграции
-обязаны оставаться идемпотентными: SQLite
+типа `TIMESTAMPTZ` и индекс `ix_facts_occurred` без backfill; миграция 3
+(`_pg_migrate_schema_v3`, текущая `PG_SCHEMA_VERSION = 3`) добавляет
+`facts.agent_id TEXT` с CHECK длины 1…64 или `NULL`, `facts.metadata JSONB` с
+CHECK `jsonb_typeof(metadata) = 'object'` или `NULL`, таблицу `fact_meta` с FK
+`ON DELETE CASCADE` и индексы `ix_facts_agent`, `ix_facts_created`,
+`ix_fact_meta_lookup`. На PostgreSQL `episode_id` покрыт существующим
+частичным `ix_facts_episode` (`WHERE episode_id <> ''`); отдельный дубль
+`ix_facts_episode_scope` там не создаётся. Миграция v3 идемпотентна:
+`ADD COLUMN IF NOT EXISTS`, `CREATE TABLE/INDEX IF NOT EXISTS`, а CHECK
+добавляются `NOT VALID` и затем `VALIDATE`. Старые записи на обеих СУБД
+получают `NULL`; backfill не выполняется. Подробности — в
+[postgres.md](postgres.md) и [ops.md](ops.md). SQLite добавляет
+`occurred_at`, `agent_id` и `metadata` в `_migrate()` (`ALTER TABLE` +
+`CREATE INDEX IF NOT EXISTS`). Все миграции обязаны оставаться
+идемпотентными: SQLite
 проверяет колонки и индексы, PostgreSQL — фактический тип, наличие
 ограничений и запись версии.
 
@@ -364,6 +439,21 @@ select count(*) from facts where priority not between 1 and 100;
 
 select count(*) from facts where archived_at is null;
 -- 0 (колонка NOT NULL DEFAULT '')
+
+select count(*) from fact_meta
+ where fact_id not in (select id from facts);
+-- 0 (сироты fact_meta)
+
+select count(*) from facts
+ where metadata is not null
+   and (case when json_valid(metadata)
+             then json_type(metadata) <> 'object'
+             else 1 end);
+-- 0 (объектность metadata; CHECK для свежей базы и триггеры для мигрированной)
+
+select count(*) from facts
+ where agent_id is not null and length(agent_id) not between 1 and 64;
+-- 0 (приложение проверяет slug на входе)
 ```
 
 `ux_facts` — частичный уникальный индекс по активным строкам: среди
@@ -376,6 +466,14 @@ select count(*) from facts where archived_at is null;
 не мог занять место в `fact_hash` для повторно добавленного текста — sha-дедуп
 для этого текста ломался навсегда, а таблица накапливала лишние строки
 (`tests/test_fact_hash.py`).
+
+`fact_meta` — нормализованная проекция `facts.metadata`: по строке на каждый
+ключ с типом `s`/`n`/`b`/`z` и каноническим текстом. Она переписывается при
+записи/подтверждении факта с metadata и удаляется вместе с фактом (SQLite —
+явно в `/forget`, `/source/forget`, `/dedupe` и `_purge_facts`; PostgreSQL —
+каскадом FK). У записи без metadata строк в `fact_meta` нет. Прямое изменение
+`facts.metadata` в обход API не обновит `fact_meta`; штатные пути записи
+держат проекцию согласованной.
 
 `meta` — служебные key/value: `embed_model` и `embed_dim` (какой моделью считаны
 векторы; расхождение с env поднимает `embed_mismatch` и блокирует инкрементальный
@@ -408,6 +506,9 @@ select count(*) from facts where archived_at is null;
 `float32` — примерно `4 × размерность` байт (для 1024 измерений это около
 4 КБ на запись). Векторы — самая тяжёлая часть; при массовом импорте или
 индексации кода считайте место и следите за числом сирот.
+`metadata` хранится ещё раз как JSON в `facts` и нормализованными строками в
+`fact_meta` (до 32 пар на факт) с индексом `ix_fact_meta_lookup`; это
+дополнительный, но предсказуемый расход на фактах с разметкой.
 
 ## Бэкап и восстановление
 

@@ -55,7 +55,8 @@ python clients/dsh/ctxagent-auto-ingest/ingest/dsh_sessions.py         # отп�
 эвристическую редакцию секретов и отправляет пачки в `POST /ingest`
 (тема `dsh/chat/<YYYY-MM>`, `kind=chat`, `episode_id` = id сессии). Формат
 сессий DSH может меняться между версиями; этот плагин рассчитан на формат
-`session.v4`.
+`session.v4`. Если задана область, к элементам добавляются `agent_id` и
+`metadata`; без явной настройки payload прежний.
 
 ## Настройки
 
@@ -63,6 +64,25 @@ python clients/dsh/ctxagent-auto-ingest/ingest/dsh_sessions.py         # отп�
 |---|---|---|
 | `enabled` | `true` | выключить автозапись, не удаляя бандл |
 | `runCmd` | соседний `ingest/run.cmd` (Windows) или `ingest/run.sh` | переопределить лаунчер; путь относительно каталога плагина или абсолютный |
+| `agentId` | пусто | необязательная область `agent_id` (slug); также принимается `agent_id` |
+| `metadata` | пусто | необязательный плоский JSON-объект или JSON-строка; объект передаётся как JSON |
+
+Плагин передаёт `agentId` в `ANAMNESIS_DSH_AGENT_ID`, а `metadata` — в
+`ANAMNESIS_DSH_METADATA` дочернего индексатора. `episode_id` остаётся id
+DSH-сессии. Пример конфигурации:
+
+```yaml
+- insert:
+    - id: ctxagent-auto-ingest
+      name: '@anamnesis/ctxagent-auto-ingest'
+      config:
+        enabled: true
+        agentId: planner
+        metadata:
+          env: prod
+```
+
+Строковый вариант: `metadata: '{"env":"prod"}'`.
 
 Лаунчер сам выбирает Python: переменная `ANAMNESIS_DSH_PYTHON`, затем
 `python`/`python3` из `PATH`. В Windows-лаунчере используется `py -3` или
@@ -79,7 +99,11 @@ python clients/dsh/ctxagent-auto-ingest/ingest/dsh_sessions.py         # отп�
 Путь можно переопределить переменной `ANAMNESIS_DSH_STATE_DIR`. Другие
 переменные индексатора: `ANAMNESIS_DSH_SESSIONS_DIR` (каталог сессий DSH),
 `ANAMNESIS_DSH_PRIORITY` (по умолчанию 31; свежие записи не ждут длинный
-backfill), `ANAMNESIS_DSH_EMBED` (`0` отключает векторы).
+backfill), `ANAMNESIS_DSH_EMBED` (`0` отключает векторы),
+`ANAMNESIS_DSH_AGENT_ID` и `ANAMNESIS_DSH_METADATA` (плоский JSON-объект).
+При ручном запуске те же значения задают флаги `--agent-id` и `--metadata`;
+CLI имеет приоритет над env. Ошибку формата `--metadata` индексатор
+останавливает до отправки, а `422` сервера не сдвигает водяной знак.
 
 ## Проверка
 

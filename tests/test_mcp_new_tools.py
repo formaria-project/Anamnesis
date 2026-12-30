@@ -2,6 +2,8 @@
 import base64
 import json
 
+import pytest
+
 import anamnesis_mcp as mcp
 
 
@@ -94,3 +96,110 @@ def test_memfs_dispatch_json_and_binary_export(monkeypatch):
                                 "content_type": "application/zip", "force": True})
     assert calls[-1][4] == b"zip-bytes" and calls[-1][5] == "application/zip"
     assert calls[-1][3]["force"] is True
+
+
+def test_memory_scope_tools_advertised():
+    tools = {t["name"]: t["inputSchema"]["properties"] for t in mcp.TOOLS}
+    search = tools["memory_search"]
+    for key in ("agent_id", "episode_id", "kind", "tags", "source",
+                "created_from", "created_to", "occurred_from", "occurred_to",
+                "metadata"):
+        assert key in search, key
+    assert "metadata" in tools["memory_write"]
+    assert "episode_id" in tools["memory_write"]
+    assert "agent_id" in tools["memory_forget"]
+    assert "episode_id" in tools["memory_forget"]
+
+
+def test_memory_scope_dispatch(monkeypatch):
+    calls = []
+
+    def fake(method, path, body=None, params=None):
+        calls.append((method, path, body, params))
+        if path == "/recall":
+            return {"context": "ctx", "tokens_est": 1, "vectors": 0}
+        if path == "/remember":
+            return {"id": 7, "action": "created"}
+        return {"ok": True, "deleted": 2, "count": 2}
+
+    monkeypatch.setattr(mcp, "_call", fake)
+    text = mcp._dispatch("memory_search", {
+        "query": "q", "agent_id": "alpha", "episode_id": "ep-1",
+        "kind": "fact", "tags": ["red", "blue"], "source": "agent",
+        "created_from": "2026-01-01", "created_to": "2026-02-01T00:00:00Z",
+        "occurred_from": "2026-01-02", "occurred_to": "2026-01-03",
+        "metadata": {"env": "prod", "n": 5, "flag": True, "s": "true",
+                     "none": None}})
+    assert text.startswith("ctx")
+    assert calls[-1][0:2] == ("GET", "/recall")
+    params = calls[-1][3]
+    assert params["agent_id"] == "alpha" and params["episode_id"] == "ep-1"
+    assert params["kind"] == "fact" and params["source"] == "agent"
+    assert params["tags"] == ["red", "blue"]
+    assert params["created_from"] == "2026-01-01"
+    assert params["created_to"] == "2026-02-01T00:00:00Z"
+    # Строка "true" остаётся строкой: сервер разбирает значение как JSON.
+    assert params["metadata.env"] == '"prod"'
+    assert params["metadata.n"] == "5"
+    assert params["metadata.flag"] == "true"
+    assert params["metadata.s"] == '"true"'
+    assert params["metadata.none"] == "null"
+    # Без фильтров тело запроса прежнее — старые клиенты не ломаются.
+    mcp._dispatch("memory_search", {"query": "q"})
+    assert calls[-1][3] == {"q": "q", "limit": 6, "budget": 800}
+    with pytest.raises(ValueError):
+        mcp._dispatch("memory_search", {"query": "q", "metadata": {"x": [1]}})
+    with pytest.raises(ValueError):
+        mcp._dispatch("memory_search", {"query": "q", "metadata": "x"})
+
+    assert mcp._dispatch("memory_write", {
+        "text": "T", "agent_id": "alpha", "episode_id": "ep",
+        "metadata": {"env": "prod"}}).startswith("stored id=7")
+    body = calls[-1][2]
+    assert calls[-1][0:2] == ("POST", "/remember")
+    assert body["agent_id"] == "alpha" and body["episode_id"] == "ep"
+    assert body["metadata"] == {"env": "prod"}
+    mcp._dispatch("memory_write", {"text": "T"})
+    body = calls[-1][2]
+    assert "agent_id" not in body and "episode_id" not in body
+    assert "metadata" not in body
+
+    assert "deleted 2" in mcp._dispatch("memory_forget", {"agent_id": "alpha"})
+    assert calls[-1][0:2] == ("DELETE", "/forget")
+    assert calls[-1][3] == {"agent_id": "alpha"}
+    assert "would delete 2" in mcp._dispatch(
+        "memory_forget", {"episode_id": "ep", "dry_run": True})
+    assert calls[-1][3] == {"episode_id": "ep", "dry_run": "true"}
+    with pytest.raises(ValueError):
+        mcp._dispatch("memory_forget", {})
+
+
+def test_call_url_encodes_repeated_tags_and_metadata(monkeypatch):
+    seen = []
+
+    class _Resp:
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def fake_urlopen(req, timeout=0):
+        seen.append(req.full_url)
+        return _Resp()
+
+    monkeypatch.setattr(mcp.urllib.request, "urlopen", fake_urlopen)
+    mcp._call("GET", "/recall", params={
+        "q": "x y", "tags": ["a", "b"], "metadata.env": '"prod"',
+        "metadata.n": "5"})
+    url = seen[-1]
+    assert "/recall?" in url
+    assert "tags=a&tags=b" in url, url
+    assert "metadata.env=%22prod%22" in url, url
+    assert "metadata.n=5" in url, url
+    assert "q=x+y" in url or "q=x%20y" in url, url

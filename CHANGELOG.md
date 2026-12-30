@@ -64,6 +64,59 @@
 - PostgreSQL schema migration 2 (`meta.pg_schema_version = 2`): adds nullable
   `facts.occurred_at TIMESTAMPTZ` and `ix_facts_occurred`, idempotently and
   without backfill.
+- Memory scopes: optional `agent_id` (lowercase slug, 1–64 chars), `episode_id`
+  and flat `metadata` (up to 32 keys, canonical JSON up to 4096 bytes, scalar
+  string/number/boolean/null values) on `/remember`, `/remember_bulk`,
+  `/source/version` and `/ingest`. Invalid values return `422`. Old rows keep
+  `NULL` (no backfill); repeats fill only empty scope fields and never overwrite
+  known ones, and deduplication rules are unchanged. Existing rows remain
+  visible in unfiltered queries.
+- Whitelisted `/recall` filters: exact `agent_id`, `episode_id`, `kind`,
+  `source`, all-required `tags`, `created_from/to`, `occurred_from/to` and
+  typed `metadata.<key>` equality (`"true"` differs from boolean `true`,
+  `5` and `5.0` share one number value). Trace kinds (`reasoning`, `tool`,
+  `trace`) stay hidden unless `traces=true`,
+  `ANAMNESIS_TRACES_IN_RECALL=1` or an explicit `kind` is given. SQL channels
+  filter in SQL (the PostgreSQL vector query joins `facts` before `LIMIT` and
+  doubles its candidate pool when filters are active); graph and fallback hits
+  pass a final post-filter before `max_rrf` and the result caps. `/recall_hook`
+  keeps its contract and accepts no scope filters.
+- Read-only `GET /memories` inspector with the same whitelisted filters,
+  `limit` 1–200, `as_of`, `include_superseded`/`include_expired`/
+  `include_archived`, `id DESC` ordering and an opaque keyset `cursor`/
+  `next_cursor` (`400 invalid cursor`, `422` on bad filters). It returns
+  `{ok, count, items, next_cursor}` with full stored text, leaves `hits`
+  untouched and does not hide trace kinds. It requires read scope (`reader` is
+  enough) and is an inspector, not a replacement for `/recall`.
+- Scoped deletion and expiry: `DELETE /forget` now requires at least one of
+  `id`, `topic`, `agent_id`, `episode_id` (`400` without a selector); the
+  selectors intersect, and dry-run returns `would_delete`, `count`, up to 100
+  sorted `ids` and `truncated`; apply returns `deleted` and `count`. A missing
+  id or an id outside the selected scope deletes 0 rather than returning
+  `404`; MemFS-owned records still return `409 memfs_owned`, even in dry-run.
+  `POST /expire` accepts optional `agent_id`/`episode_id` to narrow the
+  selection. Both require write scope (`reader` gets `403`), and scopes only
+  narrow selection inside the store chosen by the token/profile/team.
+- Storage for scopes: SQLite adds `agent_id`, `metadata`, `fact_meta`
+  (`value_type`/`value_text`, `WITHOUT ROWID`), lookup indexes and triggers
+  enforcing a JSON-object `metadata`; PostgreSQL adds migration 3
+  (`meta.pg_schema_version = 3`, current `PG_SCHEMA_VERSION = 3`) with
+  `agent_id TEXT`, `metadata JSONB`, CHECK constraints, `fact_meta` with
+  `ON DELETE CASCADE`, `ix_facts_agent`, `ix_facts_created` and
+  `ix_fact_meta_lookup`. Migrations are additive and idempotent; SQLite
+  `_migrate()` creates the pieces on start and PostgreSQL applies
+  `ADD COLUMN IF NOT EXISTS`, `CREATE ... IF NOT EXISTS` and
+  `NOT VALID` + `VALIDATE CONSTRAINT` checks. No backfill; `episode_id` on
+  PostgreSQL is covered by the existing partial `ix_facts_episode`.
+- Client surfaces for scopes: Python SDK `remember(..., agent_id, metadata)`,
+  filter pass-through in `recall`, `memories`, `forget` and `expire`; JavaScript
+  SDK `remember`/`recall` options, `encodeQuery` object encoding, `memories`,
+  `forget` and `expire`; MCP `memory_search`/`memory_write`/`memory_forget`
+  scope parameters (`memory_context` unchanged); `session_ingest` flags
+  `--agent-id`, `--episode-id`, `--metadata` and env `INGEST_AGENT_ID`,
+  `INGEST_EPISODE_ID`, `INGEST_METADATA` (CLI over env over transcript);
+  DSH auto-ingest `ANAMNESIS_DSH_AGENT_ID`/`ANAMNESIS_DSH_METADATA`, CLI flags
+  and plugin config `agentId`/`metadata`.
 
 ### Changed
 - Empty `ANAMNESIS_TOKEN` now requires an explicit
@@ -82,6 +135,14 @@
 - `requirements.txt` now includes `psycopg-pool>=3.2`. README, API, ingestion,
   storage, PostgreSQL, architecture and operations docs plus
   `deploy/anamnesis.env.example` describe the new settings and limits.
+- `/recall` temporal filters and the new scope/metadata filters share one
+  SQL-plus-post-filter path, while unfiltered queries keep their previous
+  behavior; `channels`/`matched` still describe channel candidates before the
+  final post-filter. `DELETE /forget` responses now include `count` alongside
+  `deleted`/`would_delete`.
+- README, API, retrieval, storage, PostgreSQL, operations, update, ingestion,
+  teamwork and SDK docs describe memory scopes, typed metadata filters, the
+  `/memories` inspector, scoped deletion/expiry and schema migration 3.
 
 ## 0.2.0 — 2026-12-29
 

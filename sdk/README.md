@@ -160,13 +160,15 @@ try {
 | Python | JavaScript | HTTP |
 |---|---|---|
 | `health()` | `health()` | `GET /health` |
-| `remember(text, topic="general", kind="fact", tags="", source="sdk", pinned=False, **extra)` | `remember(text, { topic, kind, tags, source, pinned, ...extra })` | `POST /remember` |
+| `remember(text, topic="general", kind="fact", tags="", source="sdk", pinned=False, agent_id=None, metadata=None, **extra)` | `remember(text, { topic, kind, tags, source, pinned, agent_id, metadata, ...extra })` | `POST /remember` |
 | `remember_bulk(items)` | `rememberBulk(items)` / `remember_bulk(items)` | `POST /remember_bulk` |
 | `recall(query="", **params)` | `recall(query = "", params = {})` | `GET /recall` |
+| `memories(limit=20, cursor=None, **filters)` | `memories(options = {})` | `GET /memories` |
 | `fact_history(fact_id, context_lines=2)` | `factHistory(factId, contextLines = 2)` / `fact_history(...)` | `GET /fact/{id}/history` |
 | `context(budget=800)` → `str` | `context(budget = 800)` → `string` | `GET /context` |
 | `context_response(budget=800)` | `contextResponse(budget = 800)` | `GET /context` (весь JSON) |
-| `forget(id=None, topic=None)` | `forget(id, topic)` / `forget({ id, topic })` | `DELETE /forget` |
+| `forget(id=None, topic=None, agent_id=None, episode_id=None, dry_run=None)` | `forget(id, topic)` / `forget({ id, topic, agent_id, episode_id, dry_run })` | `DELETE /forget` |
+| `expire(kinds="reasoning,tool,code", days=7, limit=50000, dry_run=True, agent_id=None, episode_id=None)` | `expire(options = {})` (`kinds`, `days`, `limit`, `dry_run`, `agent_id`, `episode_id`) | `POST /expire` |
 | `stats()` | `stats()` | `GET /stats` |
 | `graph_search(query, limit=20, kind=None)` | `graphSearch(query, limit = 20, kind = null)` | `GET /graph/search` |
 | `graph_node(node_id)` | `graphNode(nodeId)` | `GET /graph/node/{id}` |
@@ -234,7 +236,72 @@ try {
 `recall(..., **params)` / `recall(query, { ...params })` передают параметры
 `/recall` как есть, включая временную основу `time_basis`, опорную дату
 `reference_date` и фильтр `occurred_from`/`occurred_to` (см.
-[docs/api.md](../docs/api.md)).
+[docs/api.md](../docs/api.md)). Туда же входят `agent_id`, `episode_id`,
+`kind`, `tags`, `source`, `created_from/to` и `metadata`.
+`remember(..., agent_id=..., metadata=...)` в Python и `agent_id`/`metadata` в
+объекте JS задают область и плоскую разметку записи; `agent_id` и `metadata`
+не переопределяют уже известные значения при повторе и не меняют
+дедупликацию.
+
+`metadata` в Python-`remember` должен быть `Mapping` (иначе `TypeError`), а
+`recall`/`memories` раскладывают mapping в `metadata.<key>=...` с JSON-типами:
+`metadata={"env": "prod", "n": 5, "flag": True}` даёт
+`metadata.env=%22prod%22&metadata.n=5&metadata.flag=true`. В JS
+`encodeQuery` делает то же для plain object в `recall`/`memories`; массивы
+передаются повторением ключа (`tags: ["a", "b"]`), вложенные object внутри
+object и неконечные `number` (`NaN`/`Infinity`) дают `TypeError`, `null`
+кодируется как `null`.
+Сервер сравнивает metadata по типу: строка `"true"` не равна boolean `true`,
+а `5` и `5.0` — одно число.
+
+`memories` — read-only инспектор (`GET /memories`): возвращает
+`{ok, count, items, next_cursor}` с полным сохранённым текстом. Передайте
+`cursor=page["next_cursor"]` (JS: `cursor: page.next_cursor`) для следующей
+страницы; пустой `next_cursor` — конец списка, невалидный курсор — `400`, а
+роль `reader` достаточна. Это не замена `recall`: здесь нет скоринга, бюджета,
+слоёв и `context`.
+
+`forget()` без аргументов не валидируется на клиенте — сервер вернёт `400`.
+Хотя бы один из `id`/`topic`/`agent_id`/`episode_id` обязателен; `dry_run=true`
+возвращает `would_delete`, `count`, первые 100 `ids` и `truncated`. Нужно
+право `write`. `expire()` по умолчанию делает сухой прогон (`dry_run=True`) и
+тоже требует `write`; `agent_id`/`episode_id` в обоих методах только сужают
+выборку внутри store.
+
+```python
+client.remember(
+    "Доставка заказов работает at-least-once.",
+    agent_id="planner",
+    metadata={"env": "prod", "n": 5},
+)
+hits = client.recall("доставка заказов", agent_id="planner",
+                     metadata={"env": "prod"})
+page = client.memories(limit=50, agent_id="planner")
+if page["next_cursor"]:
+    page = client.memories(limit=50, cursor=page["next_cursor"],
+                           agent_id="planner")
+preview = client.forget(agent_id="planner", dry_run=True)
+plan = client.expire(agent_id="planner", dry_run=True)
+```
+
+```js
+await client.remember("Order delivery is at-least-once.", {
+  agent_id: "planner",
+  metadata: { env: "prod", n: 5 },
+});
+const hits = await client.recall("order delivery", {
+  agent_id: "planner",
+  metadata: { env: "prod" },
+});
+let page = await client.memories({ limit: 50, agent_id: "planner" });
+if (page.next_cursor) {
+  page = await client.memories({
+    limit: 50, cursor: page.next_cursor, agent_id: "planner",
+  });
+}
+const preview = await client.forget({ agent_id: "planner", dry_run: true });
+const plan = await client.expire({ agent_id: "planner", dry_run: true });
+```
 
 ### Профиль, таймлайн, MemFS
 
@@ -515,9 +582,14 @@ console.log(await docs.sync());
 
 ## Ограничения
 
-* Нет автоматических ретраев, экспоненциального backoff, пагинации,
-  streaming и параллельных запросов; один вызов метода — один HTTP-запрос.
-  Повторы и очередь — на стороне вызывающего кода.
+* Нет автоматических ретраев, экспоненциального backoff, streaming и
+  параллельных запросов; один вызов метода — один HTTP-запрос. Повторы и
+  очередь — на стороне вызывающего кода.
+* Постраничные методы (`memories(limit=20, cursor=None, **filters)` / `memories(options)`,
+  `profile_list` / `profileList`, `timeline_list` / `timelineList` и т. п.)
+  возвращают `next_cursor`, но не листают автоматически: следующую страницу
+  запрашивает вызывающий код, передавая курсор. Единого авто-итератора по
+  всем страницам нет.
 * Python-транспорт по умолчанию — синхронный `urllib.request` (без
   connection pooling и HTTP/2); JS — `fetch` (Node 18+ / браузер).
 * Обычные вызовы — только JSON; загрузка multipart не поддерживается.

@@ -104,13 +104,30 @@ heartbeat — `ANAMNESIS_WORKER_LEADER_POLL` и
   произошло; `NULL` значит «неизвестно». Индекс — `ix_facts_occurred`. Старые
   записи не додумываются: миграция не заполняет поле из `created_at` или
   `valid_from`.
+- `facts.agent_id TEXT` (nullable) — логическая область агента (slug);
+  `facts.metadata JSONB` (nullable) — плоский объект скалярной разметки.
+  CHECK-ограничения `facts_agent_chk` (длина 1–64, если не `NULL`) и
+  `facts_metadata_obj_chk` (`jsonb_typeof(metadata) = 'object'`, если не
+  `NULL`). Индексы: частичный `ix_facts_agent (agent_id) WHERE agent_id IS
+  NOT NULL` и `ix_facts_created (created_at)`. Старые записи получают `NULL`,
+  backfill не выполняется; в нефильтрованной выдаче они видны, а фильтр по
+  области/metadata их не находит.
+- `fact_meta(fact_id, key, value_type, value_text)` — нормализованная
+  проекция metadata: одна строка на (факт, ключ), `PRIMARY KEY (fact_id,
+  key)`, `value_type` — `s`/`n`/`b`/`z` (строка/число/boolean/null),
+  `value_text` — канонический текст (`"5"` и `5.0` дают одну пару `n`/`5`,
+  строка `"true"` отличается от boolean `true`). FK `fact_meta_fact_fk` на
+  `facts(id)` с `ON DELETE CASCADE`, индекс `ix_fact_meta_lookup (key,
+  value_type, value_text, fact_id)`. Проекция переписывается при записи
+  факта с metadata; у записи без metadata строк нет.
 - `facts` защищена CHECK-ограничениями (`priority` 1–100, `pinned` 0/1,
   неотрицательные счётчики и `source_line`, непустые `topic`/`kind`/`text`).
   Внешние ключи связывают `facts.superseded_by` с `facts(id)` (`ON DELETE SET
-  NULL`), а `fact_keys`, `fact_hash`, `fact_entity`, `fact_search` и
-  `fact_vec` — с `facts(id)` (`ON DELETE CASCADE`). Перед добавлением FK
-  миграция удаляет осиротевшие строки этих пяти таблиц и обнуляет битые
-  `superseded_by`; на чистой базе это no-op.
+  NULL`), а `fact_keys`, `fact_hash`, `fact_entity`, `fact_search`, `fact_vec`
+  и `fact_meta` — с `facts(id)` (`ON DELETE CASCADE`). Перед добавлением FK
+  миграция v1 удаляет осиротевшие строки пяти таблиц, существовавших на тот
+  момент (`fact_meta` создаётся в v3 с FK сразу и сирот иметь не может), и
+  обнуляет битые `superseded_by`; на чистой базе это no-op.
 - `fact_search(fact_id, document tsvector, doc_len)` — отдельная таблица поиска.
   Заполняется триггерами на `INSERT/UPDATE/DELETE facts`, GIN-индекс по
   `document`. Документ собирается из нормализованных `text`, `topic`, `tags`
@@ -163,12 +180,32 @@ heartbeat — `ANAMNESIS_WORKER_LEADER_POLL` и
 `pg_search_schema`: первая отвечает за типы и ограничения, вторая — за
 пересборку поискового документа.
 
-Миграция 2 (`_pg_migrate_schema_v2`, текущая `PG_SCHEMA_VERSION = 2`) добавляет
-`facts.occurred_at TIMESTAMPTZ` (`ADD COLUMN IF NOT EXISTS`) и индекс
-`ix_facts_occurred`; старые записи получают `NULL`, backfill не выполняется.
-Свежая база создаётся сразу с колонкой, повторный шаг v2 на ней идемпотентен.
-На существующей базе это additive-изменение без переписывания таблицы, но
-бэкап и окно обслуживания перед обновлением всё равно нужны.
+Миграция 2 (`_pg_migrate_schema_v2`) добавляет `facts.occurred_at TIMESTAMPTZ`
+(`ADD COLUMN IF NOT EXISTS`) и индекс `ix_facts_occurred`; старые записи
+получают `NULL`, backfill не выполняется. Свежая база создаётся сразу с
+колонкой, повторный шаг v2 на ней идемпотентен.
+
+Миграция 3 (`_pg_migrate_schema_v3`, текущая `PG_SCHEMA_VERSION = 3`) — этап
+областей памяти. Она аддитивна и идемпотентна:
+
+* `ALTER TABLE facts ADD COLUMN IF NOT EXISTS agent_id TEXT` и
+  `ADD COLUMN IF NOT EXISTS metadata JSONB`;
+* `CREATE TABLE IF NOT EXISTS fact_meta` с `PRIMARY KEY (fact_id, key)` и
+  `FOREIGN KEY(fact_id) REFERENCES facts(id) ON DELETE CASCADE`;
+* `CREATE INDEX IF NOT EXISTS ix_facts_agent` (частичный, `WHERE agent_id IS
+  NOT NULL`), `ix_facts_created` и `ix_fact_meta_lookup`;
+* CHECK-ограничения `facts_agent_chk` и `facts_metadata_obj_chk`: если
+  ограничения ещё нет, оно добавляется как `NOT VALID`, после чего
+  выполняется `VALIDATE CONSTRAINT`. На существующей базе новые колонки у
+  всех строк `NULL`, поэтому валидация проходит без переписывания данных.
+
+Старые записи получают `agent_id = NULL` и `metadata = NULL`, backfill не
+выполняется. Отдельный индекс по `facts.episode_id` в v3 не создаётся: этот
+столбец уже покрыт частичным `ix_facts_episode (WHERE episode_id <> '')` из
+предыдущей схемы. Свежая база создаётся сразу с колонками, CHECK, `fact_meta`
+и индексами; повторный запуск v3 ничего не меняет. Как и для v1/v2, перед
+обновлением нужны `pg_dump` и окно обслуживания; `meta.pg_schema_version`
+поднимается до `3` после успешного применения.
 
 ## Поиск и настройки
 
@@ -186,6 +223,26 @@ heartbeat — `ANAMNESIS_WORKER_LEADER_POLL` и
 - **Границы полей и фразы.** Нормализация и `anamnesisfieldboundary` не дают
   фразе из `text` совпасть с `topic` или `tags`. `pg_tsquery` строит фразы
   `<->` и ставит `:*` только на последний токен.
+- **Областные фильтры и metadata.** `agent_id`, `episode_id`, `kind`,
+  `source`, теги, диапазоны `created_at`/`occurred_at` и `metadata.<key>`
+  добавляются в `WHERE` SQL-каналов (FTS, редкие термы, сущности, вектор) до
+  отбора кандидатов. Равенство по `agent_id`/`created_at` рассчитано на
+  частичный `ix_facts_agent` и `ix_facts_created`, `episode_id` — на
+  `ix_facts_episode (WHERE episode_id <> '')`; отдельного
+  `ix_facts_episode_scope` в PostgreSQL нет. Фильтр по metadata — `EXISTS
+  (SELECT 1 FROM fact_meta fm WHERE fm.fact_id = … AND fm.key = … AND
+  fm.value_type = … AND fm.value_text = …)`; для него предназначен индекс
+  `ix_fact_meta_lookup`. Конкретный план зависит от селективности и размера
+  таблиц (на маленькой базе возможен последовательный скан) — готовых
+  замеров `EXPLAIN` в репозитории нет.
+- **Вектор с фильтрами.** Без активных фильтров PostgreSQL ищет соседей по
+  `fact_vec` с HNSW-индексом и применяет `LIMIT` к пулу кандидатов. Если
+  фильтры заданы, запрос соединяет `fact_vec` с `facts`, применяет условия
+  до `ORDER BY distance LIMIT`, а пул кандидатов удваивается — иначе
+  отфильтрованные ближайшие соседи могли бы не попасть в исходный top-N.
+  Оставшиеся после слияния кандидаты (включая графовый канал и страховочные
+  выборки) дополнительно проверяются `_fact_passes_filters` до `max_rrf` и
+  ограничителей выдачи.
 - **`RRF_K`.** Общий дефолт для SQLite и PostgreSQL — `18`
   (`ANAMNESIS_RRF_K`). Раньше было 60. Абсолютные скоры при 18 примерно втрое
   выше, поэтому стандартный порог `/recall_hook` увеличен с 0.015 до
@@ -287,12 +344,28 @@ top-N и ранги на граничных запросах могут отли
 SELECT extname FROM pg_extension;
 SELECT count(*), count(doc_len > 0) FROM fact_search;
 SELECT value FROM meta WHERE key = 'pg_search_schema';
+SELECT value FROM meta WHERE key = 'pg_schema_version';   -- 3
+SELECT count(*) AS facts,
+       count(agent_id) AS with_agent,
+       count(metadata) AS with_metadata
+  FROM facts;
+SELECT count(*) FROM fact_meta;
+SELECT count(*) FROM fact_meta fm
+  LEFT JOIN facts f ON f.id = fm.fact_id
+ WHERE f.id IS NULL;                                      -- 0 сирот
+SELECT count(*) FROM facts
+ WHERE metadata IS NOT NULL AND jsonb_typeof(metadata) <> 'object'; -- 0
 SELECT table_name FROM information_schema.tables
  WHERE table_schema = 'public'
    AND table_name IN ('code_repo','code_file','code_symbol','code_edge',
-                      'platform_tenant','platform_token')
+                      'platform_tenant','platform_token','fact_meta')
  ORDER BY table_name;
 ```
+
+В схемах `tenant_*` проверки те же: `meta.pg_schema_version = '3'`,
+`fact_meta` существует и не содержит сирот, а FK/CHECK созданы и
+валидированы (`convalidated = true` в `pg_constraint` для
+`facts_agent_chk`/`facts_metadata_obj_chk`).
 
 ## Тенанты и понимание кода
 

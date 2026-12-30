@@ -63,6 +63,12 @@ python clients/dsh/ctxagent-auto-ingest/ingest/dsh_sessions.py
   после водяного знака `dsh_sessions.state.json`, режет текст на чанки,
   редактирует секреты и отправляет пачки в `/ingest` с
   `episode_id = id сессии`, `topic = dsh/chat/<YYYY-MM>`, `kind = chat`.
+- `agent_id` и `metadata` добавляются к элементам `/ingest` только при явной
+  настройке (`agentId`/`metadata` в конфиге плагина, `--agent-id`/`--metadata`
+  или `ANAMNESIS_DSH_AGENT_ID`/`ANAMNESIS_DSH_METADATA`). Без них payload
+  прежний. `agent_id` — slug, `metadata` — плоский JSON-объект; ошибка
+  серверной валидации значения (`422`) не сдвигает водяной знак, а битый
+  JSON в `--metadata` останавливает ручной запуск до отправки.
 - Водяной знак сдвигается только после HTTP 2xx и `ok: true`. Ошибка сети
   оставляет курсор на месте; следующий завершённый ход повторит отправку.
 - В `/ingest` свежие записи идут с `priority=31` (обычный `chat` — 30), чтобы
@@ -74,13 +80,36 @@ python clients/dsh/ctxagent-auto-ingest/ingest/dsh_sessions.py
 |---|---|---|
 | `enabled` | `true` | выключить автозапись без удаления бандла |
 | `runCmd` | `ingest/run.cmd` (Windows) или `ingest/run.sh` | свой лаунчер; относительный путь считается от каталога плагина |
+| `agentId` | пусто | логическая область `agent_id` для записей; необязательно; алиас `agent_id` |
+| `metadata` | пусто | плоский JSON-объект (или JSON-строка) со scalar-значениями; необязательно |
 
-Пример строки конфигурации — в [`cordis.patch.yml`](cordis.patch.yml).
+Пример строки конфигурации — в [`cordis.patch.yml`](cordis.patch.yml); поля
+области можно добавить так:
+
+```yaml
+- insert:
+    - id: ctxagent-auto-ingest
+      name: '@anamnesis/ctxagent-auto-ingest'
+      config:
+        enabled: true
+        agentId: planner
+        metadata:
+          env: prod
+```
+
+`metadata` можно задать и строкой: `metadata: '{"env":"prod"}'`. Объект
+передаётся индексатору как JSON в `ANAMNESIS_DSH_METADATA`; строка — как есть.
+`agentId` уходит в `ANAMNESIS_DSH_AGENT_ID`. Пустое значение не задаёт область.
 
 Переменные индексатора: `ANAMNESIS_URL`, `ANAMNESIS_TOKEN` (также понимаются
 `CTXD_URL`/`CTXD_TOKEN`), `ANAMNESIS_DSH_SESSIONS_DIR`,
 `ANAMNESIS_DSH_STATE_DIR`, `ANAMNESIS_DSH_PYTHON`, `ANAMNESIS_DSH_PRIORITY`,
-`ANAMNESIS_DSH_EMBED=0`. Все они описаны в [`docs/DETAIL.md`](docs/DETAIL.md).
+`ANAMNESIS_DSH_EMBED=0`, `ANAMNESIS_DSH_AGENT_ID` и
+`ANAMNESIS_DSH_METADATA` (плоский JSON-объект). Все они описаны в
+[`docs/DETAIL.md`](docs/DETAIL.md).
+
+При ручном запуске область задают флаги `--agent-id` и `--metadata`; приоритет
+CLI выше env. `episode_id` индексатор уже передаёт как id DSH-сессии.
 
 ## Куда пишет служебные файлы
 
