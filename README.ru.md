@@ -208,6 +208,36 @@ curl -s "$ANAMNESIS_URL/platform/whoami" \
 заведите отдельную команду. Таблицы API, роли и ограничения — в
 [docs/teamwork.md](docs/teamwork.md) и [docs/platform.md](docs/platform.md).
 
+## Аккаунты и вход (этап 3)
+
+Публичный API по-прежнему работает только по токенам: браузерная сессия не
+принимается `/remember`, `/recall` и другими эндпоинтами данных, а
+админ-эндпоинты аккаунтов и входа (`/platform/accounts*`,
+`/platform/auth/events`, `/platform/group-map*`) требуют root-токен, а не сессию.
+Вход для будущей веб-консоли опционален и по умолчанию выключен: установите
+`ANAMNESIS_UI=1`, чтобы включить API входа `/ui/auth/*` и серверные сессии. В этап
+3 входит только этот API; сами страницы `/ui` запланированы на этап 5.
+
+Локальные аккаунты хранят пароли как Argon2id-хеши (`argon2-cffi` в
+`requirements.txt`; `requirements-auth.txt` фиксирует проверенные версии),
+256-битные токены сессий — только в виде SHA-256, проверяют CSRF и ограничивают
+попытки входа по username и IP. [`scripts/auth_admin.py`](scripts/auth_admin.py)
+создаёт первый локальный root и управляет аккаунтами, identity и сессиями;
+например:
+
+```bash
+export ANAMNESIS_ENV_FILE=/etc/anamnesis/anamnesis.env
+python3 scripts/auth_admin.py bootstrap --username admin
+```
+
+OIDC (Authorization Code + PKCE) для Authentik настраивается переменными
+`ANAMNESIS_OIDC_*` (issuer, client id/secret, redirect URI, необязательные
+автосоздание аккаунтов и сопоставление групп с командами/root). Старт с
+`ANAMNESIS_UI=1` требует хотя бы одного способа входа: локального аккаунта,
+корректного OIDC или `ANAMNESIS_TOKEN` как break-glass. Модель входа — в
+[docs/auth.md](docs/auth.md), эксплуатация — в [docs/ops.md](docs/ops.md),
+порядок обновления схемы v4 — в [docs/update.md](docs/update.md).
+
 ## Точки входа
 
 | Точка входа | Как использовать |
@@ -252,6 +282,10 @@ print(client.recall("доставка очереди заказов", budget=500
 | `ANAMNESIS_PG_DSN` | — | Строка подключения PostgreSQL |
 | `ANAMNESIS_TOKEN` | — | Корневой/legacy-токен для `X-Context-Token` или `Authorization: Bearer`; пустое значение требует `ANAMNESIS_ALLOW_INSECURE=1` |
 | `ANAMNESIS_ALLOW_INSECURE` | — | `1` явно разрешает пустой `ANAMNESIS_TOKEN` и отключает аутентификацию (только локальные тесты/отладка). Без флага сервис не стартует с пустым токеном |
+| `ANAMNESIS_UI` | `0` | `1` включает API входа `/ui/auth/*`, сессии и CSRF; страницы `/ui` запланированы на этап 5. Публичный API по-прежнему только по токенам |
+| `ANAMNESIS_AUTH_COOKIE_SECURE`, `ANAMNESIS_AUTH_SESSION_TTL`, `ANAMNESIS_AUTH_SESSION_IDLE`, `ANAMNESIS_AUTH_MAX_FAILS`, `ANAMNESIS_AUTH_FAIL_WINDOW`, `ANAMNESIS_AUTH_ARGON2_*` | Secure-cookie; `43200`/`7200` с; `10`/`900` с; Argon2id `3`/`65536`/`2` | Настройки входа: безопасность cookie, абсолютный/idle-срок сессии, лимит и окно неудачных попыток, стоимость Argon2id; см. [docs/auth.md](docs/auth.md) и [docs/ops.md](docs/ops.md) |
+| `ANAMNESIS_OIDC_*` | OIDC выключен | Authentik/OIDC: issuer, client id/secret, redirect URI, провайдер, scopes, таймаут, allow-lists автосоздания, привязка по email и TTL потока; см. [docs/auth.md](docs/auth.md) и [docs/ops.md](docs/ops.md) |
+| `ANAMNESIS_TRUSTED_PROXY` | `0` | `1` — доверять левому `X-Forwarded-For` для хэша IP в сессиях/аудите; включайте только за доверенным reverse proxy, который перезаписывает заголовок |
 | `ANAMNESIS_LOG_LEVEL` | `INFO` | Уровень журнала в stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` или `10`–`50`) |
 | `ANAMNESIS_MAX_TEXT_CHARS` | `20000` | Максимальная длина одного `text` в `/remember`, bulk/version-входе и элементах `/ingest` |
 | `ANAMNESIS_MAX_BATCH_ITEMS` | `1000` | Максимум элементов в одном запросе `/remember_bulk`, `/source/version` или `/ingest` |
@@ -330,7 +364,8 @@ LLM-консолидация и dream выключены, пока не зада
 Остальные руководства: [граф и LLM-консолидация](docs/graph-llm.md),
 [понимание кода](docs/code.md), [профиль и таймлайн](docs/profile-timeline.md),
 [MemFS](docs/memfs.md), [команды](docs/teamwork.md) и
-[платформа](docs/platform.md). В повседневной работе пригодятся
+[платформа](docs/platform.md), а также [аккаунты и вход](docs/auth.md) —
+локальные аккаунты, сессии и OIDC/Authentik. В повседневной работе пригодятся
 [как писать в память](docs/writing.md),
 [наполнение и интеграция клиента](docs/ingestion.md),
 [эксплуатация](docs/ops.md) и [обновление](docs/update.md).

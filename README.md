@@ -207,6 +207,36 @@ header the request stays personal. A team store is shared by all its members;
 to separate audiences, create another team. API tables, roles and limits are in
 [docs/teamwork.md](docs/teamwork.md) and [docs/platform.md](docs/platform.md).
 
+## Accounts and sign-in (stage 3)
+
+The public API stays token-only: a browser session cookie is never accepted by
+`/remember`, `/recall` and the other data endpoints, and the account/auth admin
+endpoints (`/platform/accounts*`, `/platform/auth/events`, `/platform/group-map*`)
+require a root token, not a session. Sign-in for the
+future web console is optional and off by default: set `ANAMNESIS_UI=1` to
+enable the `/ui/auth/*` login API and server-side sessions. Only this API is
+included in stage 3; the `/ui` pages themselves are planned for stage 5.
+
+Local accounts use Argon2id password hashes (`argon2-cffi` in
+`requirements.txt`; `requirements-auth.txt` pins the checked versions),
+256-bit session tokens stored only as SHA-256 hashes, CSRF checks and
+per-account/IP login throttling. [`scripts/auth_admin.py`](scripts/auth_admin.py)
+bootstraps the first local root and manages accounts, identities and sessions;
+for example:
+
+```bash
+export ANAMNESIS_ENV_FILE=/etc/anamnesis/anamnesis.env
+python3 scripts/auth_admin.py bootstrap --username admin
+```
+
+OIDC Authorization Code + PKCE for Authentik is configured with
+`ANAMNESIS_OIDC_*` (issuer, client credentials, redirect URI, optional
+auto-provisioning and group-to-team/root mapping). Startup with
+`ANAMNESIS_UI=1` requires at least one sign-in method: a local account, valid
+OIDC, or `ANAMNESIS_TOKEN` as break-glass. See [docs/auth.md](docs/auth.md) for
+the sign-in model, [docs/ops.md](docs/ops.md) for operating it, and
+[docs/update.md](docs/update.md) for the schema v4 upgrade steps.
+
 ## Entry points
 
 | Entry point | How to use it |
@@ -251,6 +281,10 @@ The main environment variables:
 | `ANAMNESIS_PG_DSN` | — | PostgreSQL connection string |
 | `ANAMNESIS_TOKEN` | — | Root/legacy token for `X-Context-Token` or `Authorization: Bearer`; an empty value requires `ANAMNESIS_ALLOW_INSECURE=1` |
 | `ANAMNESIS_ALLOW_INSECURE` | — | `1` explicitly allows an empty `ANAMNESIS_TOKEN` and disables authentication (local tests/debugging only). Without it the service refuses to start with an empty token |
+| `ANAMNESIS_UI` | `0` | `1` enables the `/ui/auth/*` sign-in API, sessions and CSRF; `/ui` pages are planned for stage 5. The public API remains token-only |
+| `ANAMNESIS_AUTH_COOKIE_SECURE`, `ANAMNESIS_AUTH_SESSION_TTL`, `ANAMNESIS_AUTH_SESSION_IDLE`, `ANAMNESIS_AUTH_MAX_FAILS`, `ANAMNESIS_AUTH_FAIL_WINDOW`, `ANAMNESIS_AUTH_ARGON2_*` | secure cookies; `43200`/`7200` s; `10`/`900` s; Argon2id `3`/`65536`/`2` | Browser sign-in settings: cookie security, absolute/idle session lifetime, failed-login limit and window, Argon2id cost; see [docs/auth.md](docs/auth.md) and [docs/ops.md](docs/ops.md) |
+| `ANAMNESIS_OIDC_*` | OIDC off | Authentik/OIDC issuer, client id/secret, redirect URI, provider, scopes, timeout, auto-provisioning allow-lists, email linking and flow TTL; see [docs/auth.md](docs/auth.md) and [docs/ops.md](docs/ops.md) |
+| `ANAMNESIS_TRUSTED_PROXY` | `0` | `1` trusts the leftmost `X-Forwarded-For` for the audit/session IP hash; enable only behind a trusted reverse proxy that overwrites the header |
 | `ANAMNESIS_LOG_LEVEL` | `INFO` | stderr log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`, or `10`–`50`) |
 | `ANAMNESIS_MAX_TEXT_CHARS` | `20000` | Maximum length of one `text` value in `/remember`, bulk/version input and `/ingest` items |
 | `ANAMNESIS_MAX_BATCH_ITEMS` | `1000` | Maximum number of items per `/remember_bulk`, `/source/version` or `/ingest` request |
@@ -327,7 +361,8 @@ and tenants.
 The rest of the guides cover [graph and LLM consolidation](docs/graph-llm.md),
 [code understanding](docs/code.md), [profiles and timeline](docs/profile-timeline.md),
 [MemFS](docs/memfs.md), [teams](docs/teamwork.md) and
-[platform](docs/platform.md). For day-to-day work, see
+[platform](docs/platform.md), plus [accounts and sign-in](docs/auth.md) for
+local accounts, sessions and OIDC/Authentik. For day-to-day work, see
 [writing memory](docs/writing.md), [ingestion and client integration](docs/ingestion.md),
 [operations](docs/ops.md) and [updating](docs/update.md).
 

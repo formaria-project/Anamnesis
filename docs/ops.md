@@ -7,6 +7,8 @@ sudo install -d /opt/anamnesis /srv/anamnesis /etc/anamnesis
 python3 -m venv /opt/anamnesis/.venv
 /opt/anamnesis/.venv/bin/pip install fastapi uvicorn httpx pydantic sqlite-vec
 # для PostgreSQL также: pip install 'psycopg[binary]>=3.2' 'psycopg-pool>=3.2'
+# для локального веб-входа этапа 3: argon2-cffi>=25.1.0
+# (или зафиксированные версии: pip install -r requirements-auth.txt)
 sudo install -m 644 server/*.py /opt/anamnesis/
 sudo chmod 755 /opt/anamnesis/session_ingest.py
 ```
@@ -89,6 +91,14 @@ journalctl -u anamnesis | grep recall_hook | tail -5   # n, длина запр�
 | `vectors` | `true` | `false` — нет `ANAMNESIS_EMBED_URL` или ни один бэкенд не поднялся |
 | `sqlite_vec` | `true` | `false` — `sqlite-vec` не установлен: поиск только лексикой |
 | `facts` | растёт | падает — кто-то зовёт `/forget` (индексаторы делают это штатно) |
+
+`/health` также сообщает `ui_enabled` и объект `auth`:
+`{"ui_enabled": bool, "local": bool, "oidc": bool, "oidc_provider": str,
+"break_glass": bool}`
+(плюс `oidc_error: "invalid_configuration"`, если OIDC-переменные заданы
+некорректно). `local` — есть аккаунт с паролем и доступен `argon2-cffi`,
+`oidc` — OIDC настроен, `break_glass` — задан `ANAMNESIS_TOKEN`. Имён аккаунтов,
+паролей и секретов в `/health` нет.
 
 Журнал `recall_hook` пишет `n`, длину запроса и темы, без текста — этого хватает,
 чтобы понять, сработал хук или нет.
@@ -472,6 +482,11 @@ HTTP-процессов на PostgreSQL не дублируют очередь �
 5. Если юнит в `Start request repeated too quickly`: `systemctl reset-failed
    anamnesis` и только потом `start` — без сброса счётчика он не поднимется даже
    после исправления.
+6. Сервис не стартует с `ANAMNESIS_UI=1`: в журнале сообщение
+   `ANAMNESIS_UI=1: ...` от `validate_ui_config` — нет ни одного способа входа
+   (создайте локального администратора, настройте OIDC или задайте
+   `ANAMNESIS_TOKEN` как break-glass), неполная/небезопасная настройка OIDC или
+   не установлен `argon2-cffi` при наличии парольных аккаунтов.
 
 ## Тенанты и понимание кода: эксплуатация
 
@@ -519,11 +534,15 @@ team-admin (нужны `admin`-скоуп токена и роль `admin` в к
 `disabled`, данные сохраняются.
 
 **Границы командного режима.** Права задаются на уровне команды и токена, а не
-отдельного факта: для разных аудиторий создавайте разные команды. Паролей,
-SSO/OAuth, самостоятельной регистрации и UI нет — аккаунты и токены заводит
-root. Root может выпустить токен любого профиля. Аудита входов и квот нет;
-`last_used_at` токена обновляется не чаще раза в минуту. Модель и примеры —
-[teamwork.md](teamwork.md).
+отдельного факта: для разных аудиторий создавайте разные команды.
+Самостоятельной регистрации нет; команды, профили и платформенные токены
+по-прежнему заводит root, и root может выпустить токен любого профиля. С этапа 3
+есть локальные аккаунты и OIDC/SSO (Authentik) для входа в веб-консоль, но пока
+только через API `/ui/auth/*` и при `ANAMNESIS_UI=1`; страницы `/ui` — этап 5.
+Аудит входа и операций с аккаунтами — `platform_auth_event` (см. ниже и
+[auth.md](auth.md)); отдельного аудита входов по платформенным токенам
+прежнего API нет, `last_used_at` токена обновляется не чаще раза в минуту.
+Квот нет. Модель и примеры — [teamwork.md](teamwork.md).
 
 **Диагностика кода.** `GET /code/status` — число репозиториев/файлов/символов/
 рёбер, языки, лимиты; `GET /code/repos` — по репозиториям. Если индексация
@@ -657,9 +676,230 @@ SQLite job остаётся отдельным. PostgreSQL-тесты рассч
 `SELECT extname FROM pg_extension` (нужен `unaccent`),
 `SELECT count(*), count(doc_len>0) FROM fact_search` и
 `SELECT value FROM meta WHERE key='pg_search_schema'` (`4`).
-Для этапа 2: `SELECT value FROM meta WHERE key='pg_schema_version'` (`3`),
-`SELECT count(*) FROM fact_meta`, проверка столбцов
+Для этапа 2: `SELECT count(*) FROM fact_meta`, проверка столбцов
 `SELECT column_name FROM information_schema.columns WHERE table_schema =
 'public' AND table_name = 'facts' AND column_name IN ('agent_id',
 'metadata')` (две строки) и отсутствие сирот `fact_meta` (SQL — в
 [postgres.md](postgres.md#бэкапы-и-восстановление)).
+Для этапа 3: `SELECT value FROM meta WHERE key='pg_schema_version'` (`4`) и
+шесть таблиц входа в `public` (список — в
+[postgres.md](postgres.md#бэкапы-и-восстановление)).
+
+## Аутентификация, аккаунты и OIDC (этап 3)
+
+**Что включается.** По умолчанию `ANAMNESIS_UI=0`: маршруты `/ui/...` отвечают
+`404`, веб-входа нет. `ANAMNESIS_UI=1` включает API входа и сессии
+(`/ui/auth/methods`, `/ui/auth/local`, `/ui/auth/oidc/start|callback`,
+`/ui/auth/logout`, `/ui/auth/session`, `/ui/auth/sessions`, `/ui/auth/password` и
+др.). Сами HTML-страницы `/ui` в этом этапе не поставляются — они запланированы
+на этап 5; доступен только API входа, который будет использовать будущий
+интерфейс. Публичный API (`/remember`, `/recall` и т. д.) по-прежнему принимает
+только токены: браузерная сессия к нему не допускается. Админ-эндпоинты
+аккаунтов и входа (`/platform/accounts*`, `/platform/auth/events`,
+`/platform/group-map*`) требуют root-токен, а не сессию; остальные `/platform/*`
+работают по своим токенам и ролям, как раньше. Контракт маршрутов, cookie и
+кодов ответов — в [auth.md](auth.md), [api.md](api.md) и
+[platform.md](platform.md).
+
+**Установка `argon2-cffi`.** Локальный вход хеширует пароли через Argon2id из
+пакета `argon2-cffi`; он уже входит в `requirements.txt`
+(`argon2-cffi>=25.1.0`). `requirements-auth.txt` фиксирует проверенные версии
+`argon2-cffi` и транзитивных пакетов. Ставьте пакет в тот же интерпретатор, что
+и сервис:
+
+```bash
+/opt/anamnesis/.venv/bin/pip install -r requirements-auth.txt
+/opt/anamnesis/.venv/bin/python -c "import argon2; print(argon2.__version__)"
+```
+
+Можно установить из готового wheel с PyPI (`pip install -r requirements.txt` или
+`pip install 'argon2-cffi>=25.1.0'`) либо системным пакетом дистрибутива для
+того же Python; при сборке `argon2-cffi-bindings` из исходников может
+понадобиться компилятор C и заголовки libffi. Если ставите в отдельный каталог
+через `--target`, добавьте его в `PYTHONPATH` в окружении сервиса и CLI;
+`ANAMNESIS_ENV_FILE` переносит только переменные с префиксом `ANAMNESIS_`,
+поэтому `PYTHONPATH` через него не задаётся.
+
+**Проверка при старте.** При `ANAMNESIS_UI=1` `init_db()` затем
+`_validate_ui_startup()` → `validate_ui_config()` отказывается стартовать, если:
+
+* есть локальные аккаунты с паролем (`password_hash<>''`), но `argon2-cffi` не
+  установлен;
+* OIDC настроен частично или неверно (задана хотя бы одна из
+  `ANAMNESIS_OIDC_ISSUER/CLIENT_ID/CLIENT_SECRET/REDIRECT_URI`, но не все
+  четыре, либо issuer/redirect_uri не проходят проверку HTTPS);
+* нет ни одного способа входа: нет аккаунта с `password_hash<>''`, OIDC не
+  настроен и `ANAMNESIS_TOKEN` пуст.
+
+Способы входа: локальный аккаунт, OIDC или `ANAMNESIS_TOKEN` как break-glass
+(root-токен для админ-API). `ANAMNESIS_ALLOW_INSECURE=1` способом входа не
+считается. При `ANAMNESIS_UI=1` пустой `ANAMNESIS_TOKEN` допустим, если локальный
+или OIDC-вход настроен (`_check_exposure` не требует токен для UI), но тогда
+публичный API без токена недоступен — задавайте токен, если им пользуются
+API-клиенты.
+
+**Команды CLI.** `scripts/auth_admin.py` работает напрямую с default-хранилищем
+(SQLite или PostgreSQL), сам вызывает `init_db()`, а при создании аккаунта
+создаёт и личный store профиля; сервис для него не нужен. Задайте те же
+`ANAMNESIS_*`, что у сервиса
+(backend, `ANAMNESIS_PG_DSN` или `ANAMNESIS_DB`), либо укажите файл окружения
+`ANAMNESIS_ENV_FILE=/etc/anamnesis/anamnesis.env`: скрипт читает его до импорта
+`anamnesis`, понимает `KEY=VALUE`, `export ` и кавычки, но только ключи
+`ANAMNESIS_*`; уже заданные переменные окружения имеют приоритет. Пример
+bootstrap:
+
+```bash
+cd ~/anamnesis
+export ANAMNESIS_ENV_FILE=/etc/anamnesis/anamnesis.env
+/opt/anamnesis/.venv/bin/python scripts/auth_admin.py bootstrap --username admin
+```
+
+Пароль нельзя передавать в командной строке без необходимости: `--password`
+виден в списке процессов. Используйте интерактивный ввод (два раза, если
+запущено в терминале) или `--password-stdin`; сгенерированный пароль печатается
+один раз. Если пароль не задан в неинтерактивном запуске, `bootstrap` и
+`account passwd` генерируют случайный пароль, а `account create` без
+`--generate`/`--password`/`--password-stdin` создаёт аккаунт без локального
+пароля (вход только через OIDC).
+
+Подкоманды и флаги:
+
+* `bootstrap --username U [--email E] [--display-name D] [--password P |
+  --password-stdin] [--force]` — создать первый локальный root-аккаунт, личный
+  профиль и его store. Если root-аккаунт уже существует, отказывается работать
+  без `--force` (с `--force` создаёт ещё один root). Пишет аудит
+  `account_create` и `root_grant`;
+* `account create --username U [--email E] [--display-name D] [--password P |
+  --password-stdin | --generate | --no-password] [--root]` — создать локальный
+  аккаунт (с `--root` — сразу root). `--no-password` явно отключает локальный
+  пароль (аккаунт только для OIDC); `--generate` печатает случайный пароль один
+  раз;
+* `account list [--json]`, `account passwd --username U [--password P |
+  --password-stdin | --generate]` — список аккаунтов и смена/сброс пароля;
+  `passwd` отзывает все сессии аккаунта;
+* `account disable --username U [--force]`, `account enable --username U
+  [--force]` — блокировка/разблокировка; `disable` отзывает активные сессии;
+* `root grant --username U [--force]`, `root revoke --username U [--force]` —
+  выдать/снять глобальный root; `grant` выставляет `root_source='local'`,
+  `revoke` снимает root и очищает `root_source`;
+* `identity link --username U --provider P --subject S [--email E]
+  [--email-verified]`, `identity unlink --username U --provider P --subject S` —
+  привязать/отвязать OIDC identity (`unique(provider, subject)`);
+* `sessions list --username U [--json]` — активные сессии аккаунта;
+  `sessions revoke --username U [--session-id N]` — отозвать одну или все
+  активные сессии (без `--session-id` — все).
+
+Все действия CLI пишутся в аудит с `actor_name='cli'`. Коды выхода: `0` — успех,
+`2` — ошибка команды/валидации (сообщение `ошибка: ...` в stderr), `130` —
+прерывание с клавиатуры.
+
+**Защита последнего root.** Перед `account disable` и `root revoke`, если цель —
+активный root-аккаунт с активным профилем и операция лишает его root/активности,
+скрипт считает активные root-аккаунты (аккаунт и профиль `active`). Если он
+остался один, команда завершается ошибкой «это последний активный root-аккаунт»
+и не меняет данные. Сначала создайте/включите другой root либо осознанно
+укажите `--force`. Аналогичное правило действует в админ-API платформы; там
+оно может вернуть `409`.
+
+**Переменные входа.**
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `ANAMNESIS_UI` | `0` | `1` включает API входа `/ui/auth/*`; при `0` `/ui` отвечает `404` |
+| `ANAMNESIS_AUTH_COOKIE_SECURE` | `1` | `Secure`-cookie; при `1` имена `__Host-anamnesis_session`, `__Host-anamnesis_csrf`, `__Host-anamnesis_oidc`, при `0` — `anamnesis_session`, `anamnesis_csrf`, `anamnesis_oidc`. `0` — только локальный `http` без TLS |
+| `ANAMNESIS_AUTH_SESSION_TTL` | `43200` | абсолютный срок сессии, секунды |
+| `ANAMNESIS_AUTH_SESSION_IDLE` | `7200` | idle-таймаут сессии, секунды |
+| `ANAMNESIS_AUTH_MAX_FAILS` | `10` | число неудачных локальных входов, после которого включается блокировка |
+| `ANAMNESIS_AUTH_FAIL_WINDOW` | `900` | окно подсчёта неудач, секунды |
+| `ANAMNESIS_AUTH_ARGON2_TIME` | `3` | `time_cost` Argon2id (не ниже 1) |
+| `ANAMNESIS_AUTH_ARGON2_MEMORY` | `65536` | `memory_cost` Argon2id в KiB (не ниже 8192) |
+| `ANAMNESIS_AUTH_ARGON2_PARALLELISM` | `2` | `parallelism` Argon2id (не ниже 1) |
+| `ANAMNESIS_AUTH_PASSWORD_MIN`, `ANAMNESIS_AUTH_PASSWORD_MAX` | `12`, `256` | политика длины пароля: 12–256 символов; значения ниже нижних границ 8 и 64 поднимаются до них; пробельный пароль отклоняется |
+| `ANAMNESIS_TRUSTED_PROXY` | `0` | `1` — брать IP из левого `X-Forwarded-For` для `ip_hash` в сессиях/аудите; иначе `request.client.host` |
+
+`ANAMNESIS_TRUSTED_PROXY=1` включайте только за доверенным reverse proxy,
+который сам перезаписывает `X-Forwarded-For`: иначе клиент может подставить
+чужой адрес, и IP-хэш перестанет быть надёжным. Сессионная cookie —
+`HttpOnly`, `SameSite=Lax`, `Path=/`; CSRF-cookie доступна JavaScript, а её
+значение передаётся в заголовке `X-CSRF-Token` или `X-Anamnesis-CSRF` и
+сверяется с хэшем в сессии. Мутации `/ui/auth/*` проверяют `Origin`/`Referer`
+против `Host` запроса; reverse proxy должен сохранять `Host`.
+
+После `ANAMNESIS_AUTH_MAX_FAILS` неудачных `POST /ui/auth/local` за
+`ANAMNESIS_AUTH_FAIL_WINDOW` секунд для той же пары «username + IP-хэш» вход
+отвечает `429` с `Retry-After`, пока окно не истечёт; каждая такая попытка
+пишется в аудит как `login_locked`. Это дополняет общий token-bucket
+ограничитель HTTP, а не заменяет его. `account passwd` и `account disable`
+отзывают все сессии аккаунта; `/ui/auth/password` отзывает остальные сессии и
+ротирует текущую. Выход (`/ui/auth/logout`) отзывает текущую сессию,
+`/ui/auth/logout-all` — все.
+
+**OIDC/Authentik.** Вход — Authorization Code + PKCE `S256` с discovery, сверкой
+`issuer` и обменом кода; подпись ID-token не проверяется, данные пользователя
+берутся из userinfo endpoint. `ISSUER` и `REDIRECT_URI` должны быть `https`;
+`http` допускается только для loopback (`localhost`, `127.0.0.1`, `::1`).
+`ISSUER` не должен содержать query/fragment; завершающий `/` отбрасывается.
+`REDIRECT_URI` должен в точности совпадать с зарегистрированным в IdP, путь
+колбэка — `/ui/auth/oidc/callback`.
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `ANAMNESIS_OIDC_ISSUER` | — | issuer URL; discovery — `<issuer>/.well-known/openid-configuration`, `issuer` из discovery должен совпасть |
+| `ANAMNESIS_OIDC_CLIENT_ID` | — | client id в IdP |
+| `ANAMNESIS_OIDC_CLIENT_SECRET` | — | секрет клиента; только env, в БД и логи не пишется |
+| `ANAMNESIS_OIDC_REDIRECT_URI` | — | `https://<host>/ui/auth/oidc/callback` (или loopback `http` для локальной разработки) |
+| `ANAMNESIS_OIDC_PROVIDER` | `authentik` | имя провайдера в `platform_identity`/`platform_group_map`; строчная латиница/цифры/`_.-`, до 32 символов |
+| `ANAMNESIS_OIDC_SCOPES` | `openid profile email` | scopes через пробел; обязательно содержит `openid` |
+| `ANAMNESIS_OIDC_TIMEOUT` | `10` | таймаут HTTP-запросов к IdP, секунды (положительное число) |
+| `ANAMNESIS_OIDC_AUTO_CREATE` | `0` | `1` — автосоздавать аккаунт при первом входе; требует `ALLOWED_DOMAINS` и/или `ALLOWED_GROUPS` |
+| `ANAMNESIS_OIDC_ALLOWED_DOMAINS` | пусто | домены через запятую; проверяются только по подтверждённому email |
+| `ANAMNESIS_OIDC_ALLOWED_GROUPS` | пусто | группы IdP через запятую (claim `groups`) |
+| `ANAMNESIS_OIDC_LINK_EMAIL` | `0` | `1` — при входе привязать identity к существующему аккаунту с тем же подтверждённым email |
+| `ANAMNESIS_OIDC_FLOW_TTL` | `600` | срок жизни OIDC-потока (state) в секундах |
+
+Первые четыре переменные задаются все вместе или ни одной; частичная настройка —
+ошибка старта при `ANAMNESIS_UI=1`. Если `AUTO_CREATE=1` и заданы одновременно
+`ALLOWED_DOMAINS` и `ALLOWED_GROUPS`, действует строгое условие «и домен, и
+группа». Без auto-create пользователь должен заранее иметь аккаунт с
+привязанной identity (`identity link` или `LINK_EMAIL=1` с подтверждённым
+email), иначе вход отклоняется. Правила «группа IdP → команда/роль/root»
+задаются root-токеном через `/platform/group-map*`; при входе синхронизируются
+только членства `source='oidc'` и root с `root_source='oidc'`, ручные
+назначения и локальный root не перезаписываются. При уходе из группы
+OIDC-выданный root снимается. Группы и автосоздание описаны в
+[auth.md](auth.md) и [teamwork.md](teamwork.md).
+
+**Reverse proxy и TLS.** Терминацию TLS обычно выполняет reverse proxy перед
+uvicorn. Для OIDC используйте публичный HTTPS `REDIRECT_URI`; для Secure-cookie
+браузер должен открывать сайт по HTTPS. Прокси должен сохранять `Host` (сверка
+`Origin`/`Referer`) и, если включён `ANAMNESIS_TRUSTED_PROXY=1`,
+перезаписывать `X-Forwarded-For` адресом клиента. `ANAMNESIS_AUTH_COOKIE_SECURE=0`
+с именами без `__Host-` допустим только для локального `http` на loopback и
+тестов; не публикуйте такой вход в сеть.
+
+**Миграция PostgreSQL v4.** Перед обновлением сделайте `pg_dump` (см.
+[update.md](update.md#1-зафиксировать-версию-и-сделать-бэкап-postgresql)).
+Новый код при старте применяет `_pg_migrate_schema_v4` к `public` (схемы
+`tenant_*` — при первом обращении к store): добавляет `platform_member.source`,
+создаёт 6 таблиц и 11 индексов, сохраняет данные и старые членства как
+`'manual'`. Миграция идемпотентна; `meta.pg_schema_version` становится `'4'`.
+Проверка:
+
+```sql
+SELECT value FROM meta WHERE key = 'pg_schema_version';   -- 4
+SELECT count(*) FROM information_schema.tables
+ WHERE table_schema = 'public'
+   AND table_name IN ('platform_account','platform_identity','platform_session',
+                      'platform_auth_event','platform_auth_flow',
+                      'platform_group_map');              -- 6
+```
+
+Типы, индексы и миграцию v3→v4 проверяет
+`tests/test_postgres_backend.py::test_pg_schema_v4_auth_tables_indexes_and_migration`
+на отдельной одноразовой БД (`ANAMNESIS_BACKEND=postgres`,
+`ANAMNESIS_TEST_PG_DSN`). SQLite дополнительных действий не требует: таблицы
+создаются из `SCHEMA` при старте, `_migrate()` добавляет
+`platform_member.source`, если её нет. Откат кода безопасен благодаря
+аддитивности v4, но `/ui` и API входа в старом коде отсутствуют; полный откат
+схемы — восстановление дампа. Подробности — [update.md](update.md) и
+[postgres.md](postgres.md).

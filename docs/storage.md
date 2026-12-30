@@ -398,12 +398,13 @@ archived_at ...`, сносит старый `ux_facts` без `archived_at` в `
 `_migrate()` SQLite идемпотентна и гоняется на каждом старте — отдельной
 таблицы версий там нет. PostgreSQL, начиная с P1-схемы, ведёт
 `meta.pg_schema_version`: `init_pg` применяет нумерованные миграции из
-`_PG_MIGRATIONS` к каждой схеме (`public`, `tenant_*`) и записывает версию
+`_PG_MIGRATIONS` к каждой схеме (`public` — при старте, `tenant_*` — при
+инициализации store/первом обращении) и записывает версию
 после успешного применения. Миграция 1 переводит даты в `TIMESTAMPTZ`, кроме
 полей `facts` с пустой строкой как старым sentinel-значением, и добавляет
 CHECK/FK вокруг `facts`; миграция 2 добавляет nullable-колонку `facts.occurred_at`
 типа `TIMESTAMPTZ` и индекс `ix_facts_occurred` без backfill; миграция 3
-(`_pg_migrate_schema_v3`, текущая `PG_SCHEMA_VERSION = 3`) добавляет
+(`_pg_migrate_schema_v3`, этап 2) добавляет
 `facts.agent_id TEXT` с CHECK длины 1…64 или `NULL`, `facts.metadata JSONB` с
 CHECK `jsonb_typeof(metadata) = 'object'` или `NULL`, таблицу `fact_meta` с FK
 `ON DELETE CASCADE` и индексы `ix_facts_agent`, `ix_facts_created`,
@@ -412,10 +413,16 @@ CHECK `jsonb_typeof(metadata) = 'object'` или `NULL`, таблицу `fact_me
 `ix_facts_episode_scope` там не создаётся. Миграция v3 идемпотентна:
 `ADD COLUMN IF NOT EXISTS`, `CREATE TABLE/INDEX IF NOT EXISTS`, а CHECK
 добавляются `NOT VALID` и затем `VALIDATE`. Старые записи на обеих СУБД
-получают `NULL`; backfill не выполняется. Подробности — в
+получают `NULL`; backfill не выполняется. Миграция 4
+(`_pg_migrate_schema_v4`, текущая `PG_SCHEMA_VERSION = 4`, этап 3) добавляет
+`platform_member.source` (`ADD COLUMN IF NOT EXISTS ... NOT NULL DEFAULT
+'manual'`), шесть таблиц входа/аудита из `_PG_AUTH_TABLES` и 11 индексов из
+`_PG_AUTH_INDEXES`; она тоже идемпотентна и не переписывает данные — старые
+членства получают `'manual'`. Подробности — в
 [postgres.md](postgres.md) и [ops.md](ops.md). SQLite добавляет
 `occurred_at`, `agent_id` и `metadata` в `_migrate()` (`ALTER TABLE` +
-`CREATE INDEX IF NOT EXISTS`). Все миграции обязаны оставаться
+`CREATE INDEX IF NOT EXISTS`); этап 3 добавляет туда же
+`platform_member.source` (только если колонки ещё нет). Все миграции обязаны оставаться
 идемпотентными: SQLite
 проверяет колонки и индексы, PostgreSQL — фактический тип, наличие
 ограничений и запись версии.
@@ -578,6 +585,71 @@ public`. Таблицы `platform_*` в тенантном хранилище �
 каждого файла). Восстановление — вернуть файлы/схемы на место; реестр
 `platform_tenant` должен соответствовать каталогу. Тенанты создаются пустыми:
 перенос старых данных — отдельная ручная операция.
+
+## Аккаунты, сессии и аудит (этап 3)
+
+Таблицы входа — часть control plane: авторизация читает их только из
+default-хранилища (как `platform_tenant`/`platform_token`). В SQLite они
+создаются в `SCHEMA` через `CREATE TABLE IF NOT EXISTS`; в PostgreSQL входят в
+`_PG_AUTH_TABLES`/`_PG_AUTH_INDEXES` и в схему v4 каждого инициализируемого
+хранилища. В тенантном SQLite-файле/схеме PostgreSQL это пустые копии для
+единого `SCHEMA`, авторизация их не читает.
+
+| Таблица | Назначение | Ключевые поля и инварианты |
+|---|---|---|
+| `platform_account` | учётная запись человека | `username UNIQUE`, `email` (`NULL` или адрес), `display_name`, `password_hash` (PHC Argon2id или `''`), `status` (`active`/`disabled`), `is_root`, `root_source` (`local`/`oidc`/`''`), `profile_slug UNIQUE`, `created_at`, `updated_at`, `last_login_at` |
+| `platform_identity` | внешняя identity OIDC | `account_id`, `provider`, `subject`, `UNIQUE(provider, subject)`, `email`, `email_verified` (`0`/`1`), `created_at`, `last_login_at` |
+| `platform_session` | серверные сессии входа | `token_hash UNIQUE`, `account_id`, `created_at`, `expires_at`, `last_seen_at`, `revoked_at`, `csrf_hash`, `user_agent`, `ip_hash` |
+| `platform_auth_event` | аудит безопасности | `created_at`, `kind`, `account_id`, `actor_account_id`, `actor_name`, `provider`, `subject`, `detail`, `rate_key`, `ip_hash`, `user_agent` |
+| `platform_auth_flow` | одноразовые OIDC-потоки (state/PKCE) | `state_hash UNIQUE`, `provider`, `code_verifier`, `redirect_uri`, `next_path` (по умолчанию `/ui/`), `created_at`, `expires_at`, `used_at` |
+| `platform_group_map` | правила группа IdP → команда/роль/root | `provider`, `group_name`, `team_slug` (`''` для правила только с `grant_root`), `role` (`reader`/`editor`/`admin`), `grant_root`, `enabled`, `created_at`, `updated_at`, `UNIQUE(provider, group_name, team_slug)` |
+
+Новые индексы входа (SQLite — те же имена, что в PostgreSQL):
+`ux_platform_account_email` (частичный уникальный, `ON platform_account(email)
+WHERE email IS NOT NULL`), `ix_platform_account_status`,
+`ix_platform_identity_account`, `ix_platform_session_account`,
+`ix_platform_session_expires`, `ix_platform_auth_event_created`,
+`ix_platform_auth_event_account`, `ix_platform_auth_event_rate`,
+`ix_platform_auth_event_kind`, `ix_platform_auth_flow_expires`,
+`ix_platform_group_map_provider` — всего 11 новых. Пустой email хранится как `NULL`,
+поэтому частичный индекс не мешает нескольким аккаунтам без email; `username`
+и `profile_slug` уникальны обычными `UNIQUE`. В `platform_member` колонка
+`source TEXT NOT NULL DEFAULT 'manual'` отличает ручное назначение (`manual`)
+от синхронизированного с группой (`oidc`); ручные членства синхронизация не
+перезаписывает.
+
+**Что хранится и что нет.**
+
+- пароли — только в виде PHC-строки Argon2id (`argon2-cffi`, тип `ID`,
+  `hash_len=32`, `salt_len=16`; параметры по умолчанию `time_cost=3`,
+  `memory_cost=65536` KiB, `parallelism=2`, переопределяются `ANAMNESIS_AUTH_ARGON2_*`;
+  при входе с изменившимися параметрами хеш пересчитывается). `password_hash=''`
+  означает аккаунт только для OIDC; открытый пароль в БД и аудит не пишется;
+- токены сессии и CSRF — случайные 256 бит; в БД только их SHA-256
+  (`platform_session.token_hash`, `csrf_hash`). Сырой токен живёт в cookie
+  браузера и в ответе на вход; в таблицах его нет;
+- OIDC `state` — в `platform_auth_flow` только SHA-256 (`state_hash`), сырой
+  state лежит в `__Host-anamnesis_oidc`/`anamnesis_oidc`. PKCE
+  `code_verifier` хранится в `platform_auth_flow` открыто, потому что нужен для
+  обмена кода на токен; поток помечается `used_at` ровно один раз, а
+  `purge_flows()` при старте удаляет потоки старше суток. `client_secret`,
+  `access_token` и authorization code в БД не записываются;
+- IP-адрес — только `ip_hash = SHA-256("anamnesis-ip:" + адрес)` (в сессиях и
+  аудите); сырой IP не сохраняется. `rate_key` для ограничения локальных
+  входов — `SHA-256(username.strip().lower()[:128] + "|" + ip_hash)`; в
+  `platform_auth_event` пишутся только коды/краткие причины (`detail` до 500
+  символов), `user_agent` до 255, без паролей, токенов и кодов OIDC;
+- `platform_identity.email` заполняется только для подтверждённого адреса
+  (`email_verified=1`), иначе остаётся пустым.
+
+**Миграция SQLite.** Новые таблицы создаются из `SCHEMA` (там только
+`CREATE TABLE/INDEX IF NOT EXISTS`) на каждом старте `init_db()`/инициализации
+store. В `_migrate()` колонка `platform_member.source` проверяется через
+`PRAGMA table_info(platform_member)`; если её нет, выполняется
+`ALTER TABLE platform_member ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'`,
+затем коммит и запись в журнал. Старые назначения получают `'manual'`, новые
+строки без явного `source` — тоже `'manual'`. Повторный старт ничего не меняет;
+данные аккаунтов, identity и сессий не бэкфиллятся.
 
 ## MemFS: markdown-документы в БД
 

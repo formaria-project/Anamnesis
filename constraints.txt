@@ -1,7 +1,8 @@
 # Anamnesis — ограничения версий Python для локального SQLite/test-контура.
 #
-# Снимок: 2026-12-28, Python 3.12.14. Зафиксированы версии пакетов, на которых
-# локально получено «559 passed, 2 skipped».
+# Снимок: 2026-12-28, Python 3.12.14. 2026-12-30 добавлены пины argon2-cffi и
+# его транзитивных пакетов (этап 3, локальные аккаунты). Всего 27 пинов;
+# Argon2id-тесты этапа 3 проверены на этих версиях.
 # Пример использования: pip install -r requirements.txt -c constraints.txt
 #
 # Это не полный lock всего runtime:
@@ -16,7 +17,10 @@
 annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
+argon2-cffi==25.1.0
+argon2-cffi-bindings==26.2.0
 certifi==2026.11.20
+cffi==2.1.1
 colorama==0.4.6
 fastapi==0.168.4
 h11==0.16.0
@@ -32,6 +36,7 @@ pydantic-core==2.50.5
 pygments==2.21.1
 pytest==9.2.0
 pytest-asyncio==1.5.0
+pycparser==3.12
 sqlite-vec==0.1.9
 starlette==1.11.2
 typing-extensions==4.16.0

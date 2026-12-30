@@ -23,8 +23,8 @@ Anamnesis — NOTICE (черновик)
 Версии — по проверочному SQLite/test-окружению (см. constraints.txt). В локальном
 CI-эквивалентном прогоне 2026-12-28 полный requirements.txt (включая
 uvicorn[standard] и psycopg[binary]) устанавливался в отдельное временное venv;
-constraints.txt по-прежнему фиксирует только 23 пина SQLite/test-контура и не
-является полным runtime lock.
+constraints.txt фиксирует 27 пинов SQLite/test-контура (23 прежних и 4 для
+Argon2id этапа 3) и не является полным runtime lock.
 
 | Компонент | Назначение | Лицензия по метаданным/документации |
 |---|---|---|
@@ -36,13 +36,14 @@ constraints.txt по-прежнему фиксирует только 23 пин�
 | psycopg[binary]: psycopg и psycopg-binary | PostgreSQL-драйвер | psycopg — LGPL-3.0-only; libpq в составе бинарного wheel — PostgreSQL License (см. раздел 3) |
 | pytest | Тесты | MIT |
 | pytest-asyncio | Тесты | Apache-2.0 |
+| argon2-cffi (и транзитивные argon2-cffi-bindings, cffi, pycparser) | Хеширование паролей Argon2id (этап 3) | MIT; pycparser — BSD-3-Clause |
 | Node.js (только окружение для тестов JS SDK) | Runtime, не входит в npm-пакет | Не является зависимостью npm-пакета; при распространении Node.js учитывать его собственную лицензию |
 
 Транзитивные зависимости проверенного SQLite/test-контура (см.
 constraints.txt): starlette — BSD-3-Clause; anyio, httpcore, h11, idna,
 certifi, typing-extensions, typing-inspection, annotated-types,
 annotated-doc, packaging, pluggy, iniconfig, pygments, colorama,
-opentelemetry-api — их лицензии указаны в метаданных соответствующих
+opentelemetry-api, argon2-cffi-bindings, cffi, pycparser — их лицензии указаны в метаданных соответствующих
 пакетов (MIT, BSD, Apache-2.0, MPL-2.0, PSF-2.0 и др.). Список транзитивных
 зависимостей uvicorn[standard] и psycopg[binary] здесь неполон: в проверочном
 SQLite/test-контуре и constraints.txt они не зафиксированы; для NOTICE нужен

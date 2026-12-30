@@ -72,6 +72,14 @@ def _wipe() -> None:
         con.execute("DELETE FROM code_symbol")
         con.execute("DELETE FROM code_file")
         con.execute("DELETE FROM code_repo")
+        # Аутентификация этапа 3: сессии, аудит, OIDC-потоки, identity и
+        # аккаунты чистятся до профилей/команд, чтобы не оставалось сирот.
+        con.execute("DELETE FROM platform_auth_flow")
+        con.execute("DELETE FROM platform_auth_event")
+        con.execute("DELETE FROM platform_session")
+        con.execute("DELETE FROM platform_identity")
+        con.execute("DELETE FROM platform_account")
+        con.execute("DELETE FROM platform_group_map")
         con.execute("DELETE FROM platform_member")
         con.execute("DELETE FROM platform_profile")
         con.execute("DELETE FROM platform_team")

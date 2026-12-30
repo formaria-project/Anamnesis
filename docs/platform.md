@@ -31,11 +31,14 @@ Anamnesis поддерживает несколько независимых п�
 - `ANAMNESIS_TENANT_DIR` задаёт каталог SQLite-файлов тенантов. В PostgreSQL
   имена схем строятся сервером как `tenant_<slug>`; `search_path` соединения
   для тенанта — `<схема>, public`, все таблицы создаются в его схеме.
-- Control plane — таблицы `platform_tenant` и `platform_token` в **default**
-  (`public` для PostgreSQL) хранилище. Аутентификация всегда читает их из
-  default, даже если запрос пришёл с токеном другого тенанта. В тенантных
-  хранилищах есть пустые копии этих таблиц ради единого `SCHEMA`, но они не
-  используются для авторизации.
+- Control plane — таблицы `platform_tenant` и `platform_token`, а также
+  `platform_profile`, `platform_team`, `platform_member`, `platform_account`,
+  `platform_identity`, `platform_session`, `platform_auth_event`,
+  `platform_auth_flow`, `platform_group_map` в **default** (`public` для
+  PostgreSQL) хранилище. Аутентификация всегда читает их из default, даже если
+  запрос пришёл с токеном другого тенанта. В тенантных хранилищах есть пустые
+  копии этих таблиц ради единого `SCHEMA`, но они не используются для
+  авторизации.
 - Профили и команды — тоже control-plane таблицы `platform_profile`,
   `platform_team`, `platform_member` в default. Профиль `alice` получает
   store-тенант `u_alice`, команда `acme` — `t_acme` (обычные строки
@@ -105,13 +108,21 @@ curl -s -X POST "$ANAMNESIS_URL/platform/tokens" \
 
 ## Аутентификация
 
-Два способа:
+### API-токены
+
+Публичный API и остальные data/платформенные маршруты по-прежнему
+аутентифицируются только API-токеном (заголовок `X-Context-Token` или
+`Authorization: Bearer`):
 
 1. **Legacy-токен** `ANAMNESIS_TOKEN` (env/файл секрета). Даёт роль `admin`,
-   `is_root=true` и тенанта `default`. Пустой `TOKEN` — это
-   исторический тестовый/локальный режим: доступ без заголовка (и с
-   произвольным не-`ana_` заголовком) считается root-доступом default.
-   Внешний bind с пустым токеном запрещён проверкой `_check_exposure`.
+   `is_root=true` и тенанта `default`. Пустой `TOKEN` без
+   `ANAMNESIS_ALLOW_INSECURE=1` не даёт сервису стартовать (`_check_exposure`).
+   Исключение этапа 3: при `ANAMNESIS_UI=1` пустой `TOKEN` допустим, если
+   настроен локальный аккаунт или OIDC; при этом API остаётся token-only, и
+   запрос без токена получает `401`. В тестовом режиме
+   `ANAMNESIS_ALLOW_INSECURE=1` без `TOKEN` запрос без заголовка (и с
+   произвольным не-`ana_` заголовком) получает legacy-root доступ к
+   `default` — только для локальной отладки и тестов.
 2. **Платформенные токены**, начинающиеся с `ana_`. Создаются через
    `POST /platform/tokens`, показываются открытым текстом **один раз**; в
    `platform_token` хранится только `sha256`, префикс, метаданные, срок и
@@ -122,7 +133,69 @@ curl -s -X POST "$ANAMNESIS_URL/platform/tokens" \
    продолжает работать как root default.
 
 Токен передаётся в `X-Context-Token` или `Authorization: Bearer`. Не передавайте
-его в query string и логи.
+его в query string и логи. Cookie-сессия браузерной консоли к API не
+принимается: `/remember`, `/recall`, `/platform/whoami` и т. д. с одной cookie
+отвечают `401`.
+
+### Аккаунты, сессии и OIDC-вход (этап 3)
+
+Помимо токенов, этап 3 добавляет людей с учётными записями для JSON-API входа
+`/ui/auth/*` (HTML/JS-страниц `/ui` в этом этапе ещё нет — они относятся к
+этапу 5). Включение — `ANAMNESIS_UI=1`; при `0` любой путь `/ui*` отвечает
+`404`. Локальный вход — по `username`+паролю (Argon2id, PHC-строка в
+`platform_account.password_hash`), альтернативно — OIDC/Authentik
+(Authorization Code + PKCE S256; данные берутся из userinfo, ID-token не
+проверяется). Успешный вход создаёт серверную сессию (`platform_session`):
+в БД только SHA-256 токена и CSRF, cookie `HttpOnly` с `SameSite=Lax`; при
+`ANAMNESIS_AUTH_COOKIE_SECURE=1` (по умолчанию) — имена `__Host-…` и `Secure`.
+Абсолютный TTL сессии — 43200 с, idle — 7200 с; лимит неудачных входов — 10 за
+900 с на пару username+IP; мутации `/ui/auth/*` проверяют Origin/Referer и
+CSRF. Подробно — [auth.md](auth.md).
+
+Аккаунт (`platform_account`) сам по себе не является API-токеном: его личный
+профиль получает store `u_<slug>`, как и у обычного профиля, а вход в консоль
+даёт сессию владельца личного store. Связи:
+
+- **Профиль** (`platform_profile`) — человек; аккаунт ссылается на него через
+  `platform_account.profile_slug`. Аккаунт создаётся всегда с новым личным
+  профилем (подключить его к уже существующему ручному профилю через API/CLI
+  нельзя). OIDC-автосоздание (`ANAMNESIS_OIDC_AUTO_CREATE=1`, требует
+  `ALLOWED_DOMAINS` и/или `ALLOWED_GROUPS`, при обоих — AND) создаёт аккаунт,
+  профиль и store `u_<slug>`; аккаунт без пароля может входить только через
+  OIDC. Повторная привязка идёт по `platform_identity(provider, subject)`;
+  `LINK_EMAIL=1` разрешает привязку по подтверждённому e-mail.
+- **Членство в команде** (`platform_member`) имеет `source`: `manual` — ручное
+  назначение через API/CLI, `oidc` — синхронизировано с группой Authentik по
+  `platform_group_map`. OIDC-синхронизация при входе меняет только
+  `source='oidc'` и `root_source='oidc'`; ручные назначения и локальный root
+  не перезаписываются. Из нескольких групп для команды берётся высшая роль
+  (`reader`<`editor`<`admin`), устаревшие OIDC-членства удаляются, OIDC-root
+  снимается при уходе из группы; ручные членства не трогаются. Правила
+  группы (`provider`, `group_name`, `team_slug`, `role`, `grant_root`,
+  `enabled`) управляются через `/platform/group-map*` только root-токеном.
+- **Root-аккаунт** (`platform_account.is_root`, `root_source` =
+  `local`/`oidc`/`''`) — свойство аккаунта: даёт сессии административный
+  контекст (например, выбор любой активной команды через `X-Context-Team`) и
+  участвует в guard'е последнего root. Он **не** заменяет root-токен для
+  админ-API.
+- **Защита последнего root**: админ-API не даёт отключить/разжаловать
+  последний активный root-аккаунт (с активным профилем) — `409`; отдельно
+  запрещено отключать профиль последнего активного root-аккаунта
+  (`PATCH /platform/profiles/{slug}` → `409`). CLI обходит guard только
+  явным `--force`.
+
+**Границы.** Браузерная сессия не даёт доступа к публичному API, а API-токены
+(включая legacy) не дают доступа к `/ui`. Административный API аутентификации
+(`/platform/accounts*`, `/platform/auth/events`, `/platform/group-map*`)
+принимает **только root-токен** — legacy `ANAMNESIS_TOKEN` с `is_root=true`:
+сессия получает `401`, обычный платформенный `ana_`-токен (даже с ролью
+`admin`) — `403 root token required`. Это не то же самое, что
+`platform_account.is_root`. Все события входа и админ-действий пишутся в
+`platform_auth_event` (вид, актор, `subject`, `detail`, `ip_hash` — только
+SHA-256 IP; без паролей, токенов и секретов); просмотр — только root-токеном
+через `GET /platform/auth/events`. Полное руководство по env, cookie, CSRF,
+OIDC/Authentik, кодам ошибок, админ-API и CLI `scripts/auth_admin.py` —
+[auth.md](auth.md).
 
 ### Профили и команды
 
@@ -141,7 +214,7 @@ curl -s -X POST "$ANAMNESIS_URL/platform/tokens" \
 - Создавать команды/профили и менять их статус может только root; root также
   выпускает токены по `profile`. Team-admin может добавлять/менять/удалять
   участников своей команды. Отключение команды блокирует её общий store, но
-  не личный store человека; отключение профиля блокирует его токены.
+  не личный store человека; отключение профиля блокирует его токены и сессии.
 
 ### Роли и скоупы
 
@@ -203,6 +276,18 @@ token_role, teams}`. Работает с любым действующим то�
 | `POST /platform/teams/{team}/members` `{profile,role}` | root или team-admin | Добавить существующий профиль в команду |
 | `PATCH /platform/teams/{team}/members/{profile}` `{role}` | root или team-admin | Сменить роль участника |
 | `DELETE /platform/teams/{team}/members/{profile}` | root или team-admin | Удалить из команды; профиль и его данные остаются |
+| `GET/POST /platform/accounts`, `GET/PATCH /platform/accounts/{id}`, `POST …/password` | только root-токен | Аккаунты, сброс пароля; только legacy `ANAMNESIS_TOKEN` (не сессия и не `ana_`-токен) — [auth.md](auth.md) |
+| `GET/POST/DELETE /platform/accounts/{id}/identities…`, `GET/DELETE /platform/accounts/{id}/sessions…` | только root-токен | OIDC-identity и сессии аккаунта |
+| `GET /platform/auth/events` | только root-токен | Аудит входов и административных действий |
+| `GET/POST /platform/group-map`, `PATCH/DELETE /platform/group-map/{id}` | только root-токен | Правила групп Authentik → команды/root |
+
+Маршруты `/platform/accounts*`, `/platform/auth/events` и
+`/platform/group-map*` — root-only и **не принимают браузерную сессию**: без
+токена (в том числе с cookie сессии) — `401`, обычный `ana_`-токен (даже с
+ролью `admin`) — `403 root token required`, legacy `ANAMNESIS_TOKEN`
+(`is_root=true`) — доступ. `platform_account.is_root` — свойство аккаунта, а
+не токен; root-аккаунт не даёт доступа к этому API через сессию. Полные
+контракты, коды и ограничения — [auth.md](auth.md) и [api.md](api.md).
 
 Пример:
 
@@ -240,19 +325,26 @@ Python SDK предоставляет методы `whoami()`, `list_tenants()`,
 - Старые клиенты и БД продолжают работать без миграции: `default` — это
   прежний `ANAMNESIS_DB`/`public`, legacy-токен сохранён. Новые таблицы
   добавляются `CREATE TABLE IF NOT EXISTS` (SQLite `_migrate`, PostgreSQL
-  `_PG_TABLES`/`_PG_INDEXES`).
+  `_PG_TABLES`/`_PG_INDEXES`). Этап 3 добавляет таблицы аккаунтов/сессий/
+  аудита/групп и колонку `platform_member.source` (SQLite миграция
+  идемпотентна, PostgreSQL схема v4); см. [storage.md](storage.md) и
+  [postgres.md](postgres.md).
 - **Нет переноса существующих данных в нового тенанта** автоматически. Чтобы
   завести отдельного тенанта для старой инсталляции, сделайте новый экземпляр
   с его БД/схемой default либо перенесите данные отдельным скриптом. Создание
   тенанта с уже существующим файлом/схемой не перезаписывает их, но и не
   импортирует.
-- Роли есть и у токена, и у участника команды (профиля). Но паролей, SSO/OAuth,
-  самостоятельной регистрации, UI-ротации, журнала аудита входов, прав на
-  отдельный факт и квот нет. Root-токен один (env), для нескольких
-  root-администраторов используйте разные legacy-инстансы или платформенные
-  токены default с ролью admin (они не `is_root`). Root может выпустить токен
-  любого профиля; это модель административного доверия, а не «секрет от
-  администратора».
+- Роли есть и у токена, и у участника команды (профиля). Этап 3 добавил
+  локальные аккаунты (Argon2id), серверные сессии с CSRF, OIDC/Authentik,
+  аудит входов и административный API/CLI аккаунтов; самостоятельной
+  регистрации нет (кроме OIDC-автосоздания с доменами/группами), а HTML/JS
+  страниц `/ui` пока нет — только JSON-API входа `/ui/auth/*`. Прав на
+  отдельный факт и квот по-прежнему нет. Root-токен API один — env
+  `ANAMNESIS_TOKEN`; root-аккаунтов платформы может быть несколько (они
+  защищены guard'ом последнего, см. выше), но админ-API аутентификации
+  принимает только root-токен, не сессию и не `ana_`-токен. Root может
+  выпустить токен любого профиля; это модель административного доверия, а не
+  «секрет от администратора».
 - Изоляция — логическая на уровне БД и файловая для SQLite. Все тенанты
   обслуживает один процесс и один пул подключений к PostgreSQL; вредоносный
   SQL-инъекцией пользователь мог бы выйти за схему, поэтому запросы
@@ -272,4 +364,6 @@ Python SDK предоставляет методы `whoami()`, `list_tenants()`,
 физическая изоляция; `test_teams.py` также в PostgreSQL job CI),
 `tests/test_code_api.py::test_code_namespace_is_tenant_isolated`,
 `tests/test_postgres_backend.py::test_code_understanding_and_tenant_schema_on_postgres`
-(одноразовая БД PostgreSQL).
+(одноразовая БД PostgreSQL). Этап 3 проверяется в `tests/test_auth.py`
+(локальные аккаунты, сессии, админ-API, CLI), `tests/test_auth_oidc.py`
+(OIDC-клиент) и `tests/test_auth_oidc_flow.py` (сквозной OIDC и группы).

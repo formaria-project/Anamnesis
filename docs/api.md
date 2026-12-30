@@ -1,11 +1,17 @@
 # HTTP API
 
-Все эндпоинты, кроме `/health`, `/docs`, `/redoc` и `/openapi.json`, требуют
-токен: заголовок `X-Context-Token: <токен>` или `Authorization: Bearer <токен>`.
-При наличии обоих используется значение из `Authorization: Bearer`.
+Публичные эндпоинты без аутентификации: `/health`, `/docs`, `/redoc`,
+`/openapi.json` и `/favicon.ico`. Остальные data- и платформенные эндпоинты
+требуют API-токен: `X-Context-Token: <токен>` или `Authorization: Bearer <токен>`
+(при наличии обоих используется Bearer). Исключение — JSON-API входа
+`/ui/auth/*` (этап 3): он работает на серверных сессиях по cookie, а не на
+API-токенах; см. раздел «Вход в веб-консоль». API-токены (включая legacy) к
+`/ui` не допускаются, а cookie сессии не даёт доступа к публичному API.
 Пустой `ANAMNESIS_TOKEN` сам по себе доступ не открывает: без явного
 `ANAMNESIS_ALLOW_INSECURE=1` сервис не стартует (`_check_exposure`), а запросы
-без токена получают `401`. Флаг только для тестов и локальной отладки.
+без токена получают `401`; при `ANAMNESIS_UI=1` пустой `ANAMNESIS_TOKEN`
+допустим (нужен локальный аккаунт или OIDC), но API остаётся token-only.
+Флаг `ANAMNESIS_ALLOW_INSECURE=1` — только для тестов и локальной отладки.
 
 Хранилище выбирается переменной `ANAMNESIS_BACKEND`: `sqlite` (по умолчанию,
 путь отката) или `postgres` (PostgreSQL 16 + pgvector, production-бэкенд).
@@ -62,6 +68,10 @@
 | GET/PUT/DELETE | `/memfs/file`, `/memfs/tree`, `/memfs/history`, `/memfs/diff`, `/memfs/search` | MemFS: markdown-документы, ревизии, diff, поиск по блокам — [memfs.md](memfs.md) |
 | POST | `/memfs/rollback`, `/memfs/import` | rollback ревизии; импорт markdown/zip/tar (import — admin) |
 | GET | `/memfs/export` | json / tar / tar.gz / zip / git-bare-tar |
+| GET/POST/DELETE | `/ui/auth/*` | JSON-API входа этапа 3: методы, локальный вход, сессия, сессии, пароль, OIDC — [auth.md](auth.md) |
+| GET/POST/PATCH/DELETE | `/platform/accounts*` | root-токен: аккаунты, identity, сброс пароля, сессии |
+| GET | `/platform/auth/events` | root-токен: аудит входов и административных действий |
+| GET/POST/PATCH/DELETE | `/platform/group-map*` | root-токен: правила групп Authentik -> команды/root |
 
 ## GET /health
 
@@ -72,7 +82,10 @@
  "backend": "sqlite", "sqlite_vec": true, "pgvector": false,
  "vec_rows": 31962, "vec_orphans": 0, "embed_model": "bge-m3",
  "embed_dim": 1024, "embed_mismatch": false,
- "db": "/srv/anamnesis/context.db"}
+ "db": "/srv/anamnesis/context.db",
+ "ui_enabled": false,
+ "auth": {"ui_enabled": false, "local": false, "oidc": false,
+          "oidc_provider": "", "break_glass": true}}
 ```
 
 `expired` и `due_review` — разные счётчики: истёкшие записи не выдаются, а
@@ -95,6 +108,15 @@
 работал мониторинг. Пример сокращён; ответ также содержит `vec_error`, `metrics`,
 `embed_model_stored` и `embed_dim_stored`; `embed_mismatch: true` означает, что
 модель или размерность в env не совпадает с сохранёнными в базе.
+
+Поля этапа 3: `ui_enabled` (дублируется в `auth.ui_enabled`) — включён ли
+`ANAMNESIS_UI=1`; `auth.local` — есть ли локальный аккаунт с паролем и
+доступен ли `argon2-cffi`; `auth.oidc` — корректно ли настроен OIDC;
+`auth.oidc_provider` — имя провайдера или `""`; `auth.break_glass` — задан ли
+непустой legacy `ANAMNESIS_TOKEN`. При ошибке конфигурации OIDC добавляется
+`auth.oidc_error: "invalid_configuration"` (`oidc=false`). Имён аккаунтов и
+секретов в `auth` нет. Наличие `/health` без токена означает, что поле `db`
+(путь/адрес БД) тоже публично — учитывайте это.
 
 ## GET /stats
 
@@ -1684,10 +1706,248 @@ curl -sG "$ANAMNESIS_URL/code/callgraph" -H "X-Context-Token: $ANAMNESIS_TOKEN" 
   `ana_`-токен — `401`. MCP-инструменты: `code_index` и `code_navigate`
   (`repos|status|search|outline|definition|symbol|references|callgraph|impact|context`).
 
+## Вход в веб-консоль: `/ui/auth/*`
+
+Этап 3 добавляет локальные аккаунты, серверные сессии и OIDC/Authentik. В этом
+этапе реализован **только JSON-API входа**; HTML/JS-страницы `/ui` и
+`/ui/api/*` относятся к этапу 5. Если `ANAMNESIS_UI` не равен `1`, middleware
+отвечает `404` на любой путь `/ui` и `/ui/...`, а обработчики дополнительно
+проверяют флаг сами.
+
+Границы:
+
+- `/ui` и защищённые маршруты `/ui/auth/*` аутентифицируются только cookie сессии
+  (`__Host-anamnesis_session` при `ANAMNESIS_AUTH_COOKIE_SECURE=1`, по
+  умолчанию; `anamnesis_session` при `=0`). API-токены, включая legacy
+  `ANAMNESIS_TOKEN`, сессию не создают и к `/ui` доступа не дают.
+- Cookie-сессия не даёт доступа к публичному API: `/remember`, `/recall`,
+  `/stats`, `/platform/whoami`, `/platform/accounts` и др. с одной cookie
+  отвечают `401`.
+- Без сессии работают только точки входа: `GET /ui/auth/methods`,
+  `POST /ui/auth/local`, `GET /ui/auth/oidc/start`,
+  `GET /ui/auth/oidc/callback`.
+
+Cookie: сессия — `HttpOnly`, `SameSite=Lax`, `Path=/`,
+`Max-Age=ANAMNESIS_AUTH_SESSION_TTL`; CSRF — `SameSite=Lax`, `Path=/`, без
+`HttpOnly` (значение читает JS консоли), `Max-Age` тот же; OIDC state —
+`HttpOnly`, `SameSite=Lax`, `Path=/`, `Max-Age=ANAMNESIS_OIDC_FLOW_TTL`. При
+`ANAMNESIS_AUTH_COOKIE_SECURE=1` (по умолчанию) все три имени имеют префикс
+`__Host-` и флаг `Secure`, `Domain` не задаётся. Для локального HTTP задайте
+`ANAMNESIS_AUTH_COOKIE_SECURE=0` — имена станут `anamnesis_session`,
+`anamnesis_csrf`, `anamnesis_oidc` без `Secure`. Подробно о сессиях, TTL,
+ротации и CSRF — [auth.md](auth.md).
+
+Изменяющие запросы (`POST`/`DELETE`, кроме входа и callback) требуют:
+
+1. **Origin/Referer**: хост из `Origin` (приоритет) или `Referer` должен
+   совпадать с `Host` запроса без учёта регистра; схема не сравнивается.
+   Отсутствие обоих заголовков или чужой хост — `403 cross-origin request
+   rejected`. `POST /ui/auth/local` требует эту проверку всегда;
+   `GET /ui/auth/oidc/start` отклоняет запрос, только если `Origin`/`Referer`
+   передан и не совпал.
+2. **CSRF**: заголовок `X-CSRF-Token` или `X-Anamnesis-CSRF` (берётся первый
+   непустой) должен совпадать с cookie `__Host-anamnesis_csrf` /
+   `anamnesis_csrf`, а его SHA-256 — с `platform_session.csrf_hash`; иначе
+   `403 csrf check failed`.
+
+Порядок для защищённых маршрутов: Origin (`403`) → сессия (`401`) → CSRF
+(`403`). Если cookie CSRF потеряна, `GET /ui/auth/session` выдаёт новый токен
+и обновляет `csrf_hash` сессии.
+
+### Маршруты
+
+| Метод и путь | Сессия | Назначение и ответ |
+|---|---|---|
+| `GET /ui/auth/methods` | не нужна | `{ok, local, oidc, oidc_provider}`: какие способы входа доступны. `local` — есть аккаунт с паролем и установлен `argon2-cffi`; `oidc` — OIDC настроен корректно; `oidc_provider` — имя или `null`. `404` при выключенном UI; ошибка конфигурации OIDC не роняет ответ (`oidc=false`). |
+| `POST /ui/auth/local` | не нужна; Origin обязателен | Тело `{username: 1…128, password: 1…1024}`. Успех `200`: JSON сессии (ниже) и cookie сессии+CSRF. Неверный логин/пароль/отключённый аккаунт — `401 {"detail":"invalid username or password"}` (единообразно). Слишком много неудач — `429 {"detail":"too many login attempts"}` с `Retry-After` (секунды); даже верный пароль отклоняется. Нет `argon2-cffi` — `503 {"detail":"local authentication is unavailable"}`. Нет/чужой Origin/Referer — `403`. Ошибки входа — `Cache-Control: no-store`. |
+| `POST /ui/auth/logout` | нужна; Origin+CSRF | Отзывает текущую сессию, удаляет session/CSRF cookie. `200 {"ok":true}`. Без сессии — `401`, без CSRF/Origin — `403`. |
+| `POST /ui/auth/logout-all` | нужна; Origin+CSRF | Отзывает все сессии аккаунта (включая текущую) и удаляет cookie. `200 {"ok":true,"revoked":N}`. |
+| `GET /ui/auth/session` | не обязательна | Без активной сессии: `200 {"ok":true,"authenticated":false,"account":null}`. С сессией: `200` с JSON сессии (ниже); может обновить CSRF-cookie (и `csrf_hash`). С `X-Context-Team` — `400`/`403`/`404` по правилам команды. |
+| `GET /ui/auth/sessions` | нужна | `200 {"ok":true,"items":[…]}` — только активные сессии аккаунта: `{id, created_at, expires_at, last_seen_at, revoked_at, user_agent, current, active}`; хешей и IP нет. `401` без сессии. |
+| `DELETE /ui/auth/sessions/{session_id}` | нужна; Origin+CSRF | Отзывает свою активную сессию: `200 {"ok":true,"revoked":true,"current":bool}`. Если сессия не найдена, отозвана или принадлежит другому аккаунту — `404`. Для текущей сессии удаляет cookie. |
+| `POST /ui/auth/password` | нужна; Origin+CSRF | Тело `{current_password: 1…1024, new_password: 1…1024}`. Успех `200 {ok:true, csrf_token, sessions_revoked:true, session:{id, expires_at}}`: пароль заменён, все прочие сессии отозваны, текущая ротирована (новые cookie сессии и CSRF). Неверный текущий пароль — `403`; новый равен текущему, нарушает политику (12…256 по умолчанию) или у аккаунта нет локального пароля — `400`; `argon2-cffi` недоступен — `503`; без сессии — `401`. Неудачная смена пишет `password_change_fail`. |
+| `GET /ui/auth/oidc/start` | не нужна | Query `next` (до 512 символов; только относительный путь внутри `/ui`, иначе `/ui/`). Успех: `302` на `authorization_endpoint` IdP (Authorization Code + PKCE `S256`), cookie `__Host-anamnesis_oidc`/`anamnesis_oidc` c `state` (`HttpOnly`, `Max-Age=FLOW_TTL`). Чужой `Origin`/`Referer` — `403`; UI выключен или OIDC не настроен — `404`; ошибка конфигурации OIDC — `503 {"detail":"OIDC is not configured correctly"}`; ошибка discovery — `502 {"detail":"OIDC discovery failed","code":"<код>"}` (без секретов и URL). |
+| `GET /ui/auth/oidc/callback` | state-cookie + `state` из query | Query `code?`, `state?`, `error?`. Успех: `303` на сохранённый `next` (по умолчанию `/ui/`), ставит cookie сессии+CSRF, удаляет state-cookie. Любая ошибка: `303` на `/ui/?auth_error=<код>` и удаление state-cookie (`oidc_not_configured`, `state_mismatch`, `state_invalid`, `idp_denied`, `missing_code`, коды `OidcError`/`OidcLoginError`, `store_init_failed`, `session_failed`, `login_failed`, `auth_failed`). UI выключен — `404`. В редирект не попадают `code`, `state`, токены и тексты ошибок. |
+
+Ответ-сессия (`POST /ui/auth/local`, `GET /ui/auth/session`):
+
+```json
+{
+  "ok": true, "authenticated": true,
+  "account": {"id": 1, "username": "alice", "display_name": "Alice",
+              "email": "alice@example.com", "is_root": false,
+              "root_source": "", "profile": "alice", "profile_name": "Alice"},
+  "is_root": false, "role": "admin", "team": null, "space": "personal",
+  "profile": "alice", "csrf_token": "…",
+  "session": {"id": 3, "created_at": "2026-12-30T10:00:00+00:00",
+              "expires_at": "2026-12-30T22:00:00+00:00",
+              "last_seen_at": "2026-12-30T10:00:00+00:00"}
+}
+```
+
+Без `X-Context-Team` сессия — владелец личного store профиля: `role="admin"`,
+`space="personal"`, `team=null`. С `X-Context-Team: <team>` и активным
+членством (`platform_member`) возвращаются роль участника, `team` и
+`space="team"`; без членства — `403`, для неизвестной команды — `404`, для
+недопустимого slug — `400`. Root-аккаунт (`is_root=true`) может выбрать любую
+активную команду. В `account` нет `password_hash`, в `session` — хешей и IP.
+
+### OIDC/Authentik: ошибки и ограничения
+
+- Вход — Authorization Code + PKCE `S256` через `ANAMNESIS_OIDC_*` (ISSUER,
+  CLIENT_ID, CLIENT_SECRET, REDIRECT_URI, PROVIDER=`authentik`, SCOPES=`openid
+  profile email`, TIMEOUT=10, AUTO_CREATE=0, ALLOWED_DOMAINS, ALLOWED_GROUPS,
+  LINK_EMAIL=0, FLOW_TTL=600). OIDC считается настроенным, только если заданы
+  все четыре основные переменные; частичная конфигурация — ошибка (`503` на
+  старте входа, `RuntimeError` при старте сервиса с `ANAMNESIS_UI=1`).
+- Discovery: `GET {issuer}/.well-known/openid-configuration`; `issuer`
+  документа должен совпасть с настроенным; обязательны
+  `authorization_endpoint`, `token_endpoint`, `userinfo_endpoint`; все URL —
+  `https`, `http` допустим только для `localhost`/`127.0.0.1`/`::1`.
+  Редиректы не выполняются, любой не-2xx — ошибка.
+- После обмена кода проверяется только `access_token` (непустая строка) и
+  вызывается `userinfo_endpoint` с `Authorization: Bearer`. **ID-token не
+  запрашивается и не проверяется**: его подпись, `aud`, `nonce` и срок не
+  валидируются. Нет RP-initiated/back-channel logout и refresh-токенов.
+- Данные userinfo: `sub` (обязателен, непустой, до 255), `email` (строка или
+  пусто), `email_verified` (bool или строка `"true"`), `groups` (если поле
+  есть — только список строк). Если в userinfo есть `iss`, он должен
+  совпадать с issuer. Остальные поля отбрасываются.
+- Поиск аккаунта: `platform_identity` по `(provider, sub)` → иначе при
+  `LINK_EMAIL=1` привязка к существующему аккаунту с тем же подтверждённым
+  e-mail → иначе при `AUTO_CREATE=1` автосоздание, если сработал фильтр
+  допуска → иначе отказ (`not_provisioned`/`not_allowed`).
+- `AUTO_CREATE=1` требует `ALLOWED_DOMAINS` и/или `ALLOWED_GROUPS` (иначе
+  ошибка конфигурации). Если заданы оба — строгий **AND**: нужен
+  подтверждённый (`email_verified=true`) e-mail с доменом из
+  `ALLOWED_DOMAINS` **и** хотя бы одна группа из `ALLOWED_GROUPS`. Эти фильтры
+  ограничивают только автосоздание; уже привязанные identity входят без них.
+- Автосозданный аккаунт не имеет локального пароля (только OIDC); username
+  берётся из локальной части e-mail или `user`, `display_name=username`,
+  e-mail сохраняется только у подтверждённого адреса; создаётся личный
+  профиль/store `u_<slug>`.
+- Группы (`platform_group_map`) синхронизируются при каждом OIDC-входе:
+  совпавшие включённые правила дают членство `platform_member.source='oidc'`
+  с высшей ролью (`reader`<`editor`<`admin`), `grant_root=true` —
+  `is_root/root_source='oidc'`. Ручные членства (`source='manual'`) и
+  локальный root (`root_source='local'`) не перезаписываются. Устаревшие
+  OIDC-членства удаляются, OIDC-root снимается при уходе из группы; на
+  следующем входе. Подробности и аудит — [auth.md](auth.md) и
+  [teamwork.md](teamwork.md).
+- `/health` показывает `ui_enabled` и `auth` (см. раздел `/health`), без
+  секретов и имён аккаунтов.
+
+### Сводка кодов ответов `/ui/auth/*`
+
+| Код | Когда |
+|---|---|
+| `200` | Успешный JSON-ответ (вход, сессия, методы, списки, logout, смена пароля) |
+| `302` | Успешный старт OIDC — редирект на IdP |
+| `303` | Callback OIDC: успех (на `next`) или ошибка (на `/ui/?auth_error=…`) |
+| `400` | Новый пароль нарушает политику/совпадает с текущим; у аккаунта нет локального пароля; недопустимый `X-Context-Team` |
+| `401` | Нет/недействительна сессия на защищённом `/ui/auth/*`; неверные учётные данные или отключённый аккаунт при локальном входе (одинаковый текст) |
+| `403` | Не прошла проверка Origin/Referer или CSRF; неверный текущий пароль; нет membership в выбранной команде или она отключена |
+| `404` | `ANAMNESIS_UI≠1` (любой `/ui*`); OIDC не настроен на старте; неизвестная команда в `X-Context-Team`; отзываемая сессия/сессия не своя |
+| `409` | В `/ui/auth/*` не используется; `409` есть у административного API (дубликаты, защита последнего root, конфликты group-map) |
+| `422` | Ошибка валидации Pydantic/query (например, пустой `username`, слишком длинное поле) |
+| `429` | Превышен лимит неудачных локальных входов (`Retry-After`, по умолчанию 10 за 900 с на username+IP) |
+| `502` | Ошибка discovery на `GET /ui/auth/oidc/start` |
+| `503` | Нет `argon2-cffi` (локальный вход/смена пароля); ошибка конфигурации OIDC на старте |
+
+## Административный API аутентификации
+
+Маршруты `/platform/accounts*`, `/platform/auth/events` и
+`/platform/group-map*` управляют аккаунтами, identity, сессиями, аудитом и
+правилами групп. Все они объявлены с `Depends(require_token)` и дополнительно
+вызывают `_require_root_identity()`, поэтому требуют **root-токен**:
+
+- без токена или с cookie-сессией — `401 invalid or missing token`;
+- с платформенным `ana_`-токеном без `admin`-скоупа — `403 token scope 'admin'
+  required`;
+- с платформенным `ana_`-токеном с `admin`-скоупом, но `is_root=false` —
+  `403 root token required`;
+- с legacy `ANAMNESIS_TOKEN` (`is_root=true`) — доступ разрешён (в тестовом
+  режиме `ANAMNESIS_ALLOW_INSECURE=1` без `TOKEN` — legacy-root без заголовка).
+
+Браузерная сессия сюда не допускается вообще (даже сессия аккаунта с
+`is_root=true`); `platform_account.is_root` — свойство аккаунта для консоли, а
+не root-токен. Это отдельный контур от `/platform/teams`, `/platform/tokens` и
+т. д.; см. [auth.md](auth.md) и [platform.md](platform.md).
+
+### Аккаунты, identity и сессии
+
+| Метод и путь | Параметры / тело | Ответ |
+|---|---|---|
+| `GET /platform/accounts` | `status?` (`active`\|`disabled`), `query?` (≤128), `limit?` (1…500, по умолчанию 200), `offset?` (≥0) | `{ok, items:[account…], limit, offset}`; неверный `status` — `400` |
+| `POST /platform/accounts` | `{username, password?, email?, display_name?, is_root?}` | `{ok, account}`; дубликат — `409`; невалидные поля/пароль — `400`; ошибка создания store — `500` (аккаунт откатывается) |
+| `GET /platform/accounts/{account_id}` | — | `{ok, account:{…, identities:[…]}}`; нет — `404` |
+| `PATCH /platform/accounts/{account_id}` | `{display_name?, email?, status?, is_root?}`; хотя бы одно поле | `{ok, account}`; пустое тело/неверный `status` — `400`; нет — `404`; дубликат e-mail — `409`; последний активный root — `409` |
+| `POST /platform/accounts/{account_id}/password` | `{password?}`; пусто/`null` — сгенерировать | `{ok, generated, sessions_revoked:true}`; `password` только при `generated=true`; `Cache-Control: no-store`; политика — `400`; нет — `404` |
+| `GET /platform/accounts/{account_id}/identities` | — | `{ok, items:[identity…]}`; нет аккаунта — `404` |
+| `POST /platform/accounts/{account_id}/identities` | `{provider, subject, email?, email_verified?}` | `{ok, identity}`; невалидные поля — `400`; дубликат `(provider, subject)` — `409`; нет аккаунта — `404` |
+| `DELETE /platform/accounts/{account_id}/identities/{identity_id}` | — | `{ok, unlinked:true}`; не найдена у аккаунта — `404` |
+| `GET /platform/accounts/{account_id}/sessions` | — | `{ok, items:[активные сессии]}`; нет аккаунта — `404` |
+| `DELETE /platform/accounts/{account_id}/sessions` | — | `{ok, revoked:N}`; нет аккаунта — `404` |
+| `DELETE /platform/accounts/{account_id}/sessions/{session_id}` | — | `{ok, revoked:true}`; нет активной сессии у аккаунта — `404` |
+
+`account` — публичное представление (`id`, `username`, `email`,
+`display_name`, `status`, `is_root`, `root_source`, `profile`, `profile_name`,
+`profile_status`, `profile_tenant`, `has_password`, `created_at`,
+`updated_at`, `last_login_at`), без `password_hash`. В `email` пустое значение
+хранится как `NULL`; уникальность непустого e-mail — частичный уникальный
+индекс (`409`). При создании автоматически создаётся личный профиль/store
+`u_<slug>` (см. [platform.md](platform.md)). `is_root=true` ставит
+`root_source='local'`; `is_root=false` очищает его. `status='disabled'`
+отзывает все сессии и запрещает вход; при этом пишутся `account_disable` и
+`session_revoke_all`. `PATCH` с попыткой отключить/разжаловать последний
+активный root-аккаунт (с активным профилем) — `409 cannot disable or demote
+the last active root account`; профиль последнего root защищён отдельно в
+`PATCH /platform/profiles/{slug}` (`409`). `POST .../identities` сохраняет
+`email` только при `email_verified=true`. Сессии в выдаче — только активные,
+без хешей и IP.
+
+### Аудит
+
+| Метод и путь | Параметры | Ответ |
+|---|---|---|
+| `GET /platform/auth/events` | `limit?` (1…500, по умолчанию 100), `kind?` (`[a-z0-9_]{1,48}`), `account_id?` (≥1; совпадение с `account_id` или `actor_account_id`), `before_id?` (≥1, keyset-пагинация), `provider?` (`[a-z0-9][a-z0-9_.-]{0,31}`) | `{ok, items:[event…], limit}`; неверные `kind`/`provider` — `400`; `limit` вне диапазона — `422`; сортировка `id DESC` |
+
+Событие: `id`, `created_at`, `kind`, `account_id`, `actor_account_id`,
+`actor_name`, `provider`, `subject`, `detail`, `ip_hash`, `user_agent`.
+`rate_key` хранится в БД, но в API не отдаётся. Виды событий: `login_ok`,
+`login_fail`, `login_locked`, `logout`, `logout_all`, `session_revoke`,
+`session_revoke_all`, `password_change_ok`, `password_change_fail`,
+`password_reset`, `oidc_start`, `oidc_login_ok`, `oidc_fail`,
+`account_create`, `account_update`, `account_disable`, `account_enable`,
+`root_grant`, `root_revoke`, `identity_link`, `identity_unlink`, `group_sync`,
+`group_map_create`, `group_map_update`, `group_map_delete`. В аудит не
+попадают пароли, токены, коды OIDC и `client_secret`; IP хранится только как
+SHA-256, сырой IP и имя пользователя в `rate_key` не пишутся. API удаления
+событий и настраиваемого срока хранения нет.
+
+### Правила групп
+
+| Метод и путь | Параметры / тело | Ответ |
+|---|---|---|
+| `GET /platform/group-map` | `provider?` | `{ok, items:[…]}`; невалидный provider — `400` |
+| `POST /platform/group-map` | `{provider, group_name, team_slug?, role?, grant_root?, enabled?}` | `{ok, item}`; дубликат `(provider, group_name, team_slug)` — `409`; невалидные поля или нет `team_slug`/`grant_root=true` — `400`; несуществующая команда — `404` |
+| `PATCH /platform/group-map/{map_id}` | `{group_name?, team_slug?, role?, grant_root?, enabled?}`; хотя бы одно | `{ok, item}`; нет правила/команды — `404`; пустое тело/невалидные поля — `400`; дубликат — `409` |
+| `DELETE /platform/group-map/{map_id}` | — | `{ok, deleted:true}`; нет правила — `404` |
+
+Правило: `provider` (`[a-z0-9][a-z0-9_.-]{0,31}`, не меняется при `PATCH`),
+`group_name` (1…255, пробелы схлопываются), `team_slug`
+(`[a-z][a-z0-9_]{1,29}` или пусто; команда должна существовать), `role`
+(`reader|editor|admin`, по умолчанию `reader`), `grant_root` (по умолчанию
+`false`), `enabled` (по умолчанию `true`). Нужен `team_slug` или
+`grant_root=true`. Семантика синхронизации при OIDC-входе (высшая роль,
+AND для автосоздания, неприкосновенность `manual` и локального root) — в
+[auth.md](auth.md) и [teamwork.md](teamwork.md).
+
 ## Платформа: тенанты, токены и скоупы
 
 Подробная модель — [platform.md](platform.md), командный режим —
-[teamwork.md](teamwork.md). Legacy `ANAMNESIS_TOKEN` — root/admin тенанта
+[teamwork.md](teamwork.md), аккаунты/сессии/OIDC/root-API — [auth.md](auth.md).
+Legacy `ANAMNESIS_TOKEN` — root/admin тенанта
 `default`. Платформенные токены начинаются с `ana_`, в БД хранится только
 sha256; открытый токен возвращается один раз при создании. Тенант запроса
 определяется токеном; данные хранятся физически отдельно: SQLite-файл

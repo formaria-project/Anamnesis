@@ -26,6 +26,9 @@ TABLES = (
     "timeline_fact", "timeline_event", "profile_slot",
     "memfs_block", "memfs_revision", "memfs_commit", "memfs_doc",
     "code_edge", "code_symbol", "code_file", "code_repo",
+    "platform_auth_flow", "platform_auth_event", "platform_session",
+    "platform_identity", "platform_account", "platform_group_map",
+    "platform_member", "platform_profile", "platform_team",
     "platform_token", "platform_tenant",
     "fact_vec", "fact_search", "fact_link", "consolidation_log",
     "maintenance_log", "ingest_queue", "version_chunk", "source_version",
@@ -880,7 +883,7 @@ def test_pg_schema_v2_occurred_at_migration(api):
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
         ).fetchone()["value"] == str(pg_store.PG_SCHEMA_VERSION)
-        assert str(pg_store.PG_SCHEMA_VERSION) == "3"
+        assert str(pg_store.PG_SCHEMA_VERSION) == "4"
         assert con.execute(
             "SELECT 1 FROM pg_indexes WHERE schemaname=? "
             "AND indexname='ix_facts_occurred'", (schema,)).fetchone()
@@ -951,7 +954,7 @@ def test_pg_schema_v3_scopes_fact_meta_indexes_and_migration(api):
         assert cols["metadata"] == ("jsonb", "YES")
         assert str(con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"]) == "3" == str(pg_store.PG_SCHEMA_VERSION)
+        ).fetchone()["value"]) == "4" == str(pg_store.PG_SCHEMA_VERSION)
 
         idx = {r["indexname"] for r in con.execute(
             "SELECT indexname FROM pg_indexes WHERE schemaname=?", (schema,))}
@@ -1051,7 +1054,7 @@ def test_pg_schema_v3_scopes_fact_meta_indexes_and_migration(api):
         assert row["agent_id"] is None and row["metadata"] is None
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"] == "3"
+        ).fetchone()["value"] == "4"
         assert con.execute(
             "SELECT count(*) c FROM information_schema.tables "
             "WHERE table_schema=? AND table_name='fact_meta'",
@@ -1069,6 +1072,266 @@ def test_pg_schema_v3_scopes_fact_meta_indexes_and_migration(api):
         }
         assert checks.get("facts_agent_chk") is True, checks
         assert checks.get("facts_metadata_obj_chk") is True, checks
+    finally:
+        try:
+            con.execute("SET search_path TO public")
+            con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            con.commit()
+        finally:
+            con.close()
+
+
+def test_pg_schema_v4_auth_tables_indexes_and_migration(api):
+    """Схема v4: аккаунты/identity/сессии/аудит/OIDC/group-map и source.
+
+    Свежая схема: BIGINT IDENTITY, TIMESTAMPTZ, частичный уникальный индекс
+    email и уникальность (provider, subject)/(provider, group, team).
+    Миграция v3→v4: платформенные auth-таблицы создаются, у platform_member
+    появляется source с default 'manual'; старые членства сохраняются как
+    manual. Повторный запуск идемпотентен.
+    """
+    import pg_store
+
+    schema = "schema_v4_auth"
+    con = anamnesis._control_conn()
+    auth_tables = (
+        "platform_account", "platform_identity", "platform_session",
+        "platform_auth_event", "platform_auth_flow", "platform_group_map",
+    )
+    auth_indexes = {
+        "ux_platform_account_email", "ix_platform_account_status",
+        "ix_platform_identity_account", "ix_platform_session_account",
+        "ix_platform_session_expires", "ix_platform_auth_event_created",
+        "ix_platform_auth_event_account", "ix_platform_auth_event_rate",
+        "ix_platform_auth_event_kind", "ix_platform_auth_flow_expires",
+        "ix_platform_group_map_provider",
+    }
+    ts = "2026-12-01T10:00:00+00:00"
+    try:
+        con.execute("SET search_path TO public")
+        con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        con.execute(f"CREATE SCHEMA {schema}")
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+
+        def _columns() -> dict[tuple[str, str], dict]:
+            rows = con.execute(
+                "SELECT table_name, column_name, data_type, is_nullable, "
+                "column_default, is_identity FROM information_schema.columns "
+                "WHERE table_schema=?", (schema,)).fetchall()
+            return {(r["table_name"], r["column_name"]): dict(r) for r in rows}
+
+        def _ts(value) -> None:
+            # PgConnection отдаёт timestamptz наружу ISO-строкой +00:00.
+            assert isinstance(value, str), type(value)
+            assert value.startswith("2026-12-01T10:00:00") and value.endswith("+00:00"), value
+
+        cols = _columns()
+        for table in auth_tables:
+            ident = cols[(table, "id")]
+            assert ident["data_type"] == "bigint", (table, ident)
+            assert ident["is_identity"] == "YES", (table, ident)
+
+        timestamptz = (
+            ("platform_account", "created_at", "NO"),
+            ("platform_account", "updated_at", "NO"),
+            ("platform_account", "last_login_at", "YES"),
+            ("platform_identity", "created_at", "NO"),
+            ("platform_identity", "last_login_at", "YES"),
+            ("platform_session", "created_at", "NO"),
+            ("platform_session", "expires_at", "NO"),
+            ("platform_session", "last_seen_at", "NO"),
+            ("platform_session", "revoked_at", "YES"),
+            ("platform_auth_event", "created_at", "NO"),
+            ("platform_auth_flow", "created_at", "NO"),
+            ("platform_auth_flow", "expires_at", "NO"),
+            ("platform_auth_flow", "used_at", "YES"),
+            ("platform_group_map", "created_at", "NO"),
+            ("platform_group_map", "updated_at", "NO"),
+        )
+        for table, column, nullable in timestamptz:
+            info = cols[(table, column)]
+            assert info["data_type"] == "timestamp with time zone", (table, column, info)
+            assert info["is_nullable"] == nullable, (table, column, info)
+        assert cols[("platform_account", "is_root")]["data_type"] == "integer"
+        assert cols[("platform_account", "password_hash")]["data_type"] == "text"
+        assert cols[("platform_identity", "email_verified")]["data_type"] == "integer"
+        assert cols[("platform_account", "email")]["is_nullable"] == "YES"
+
+        # platform_member.source существует и по умолчанию 'manual'.
+        src = cols[("platform_member", "source")]
+        assert src["data_type"] == "text" and src["is_nullable"] == "NO"
+        assert "manual" in (src["column_default"] or "")
+
+        idx = {r["indexname"] for r in con.execute(
+            "SELECT indexname FROM pg_indexes WHERE schemaname=?", (schema,))}
+        assert auth_indexes <= idx, auth_indexes - idx
+        email_idx = con.execute(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname=? "
+            "AND indexname='ux_platform_account_email'", (schema,)).fetchone()["indexdef"]
+        assert "UNIQUE INDEX" in email_idx and "WHERE (email IS NOT NULL)" in email_idx, email_idx
+
+        # --- значения по умолчанию, типы и ограничения ---
+        con.execute(
+            f"INSERT INTO {schema}.platform_account(username, email, display_name, "
+            "password_hash, is_root, root_source, profile_slug, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            ("alice", "alice@example.com", "Alice", "", 1, "local", "alice", ts, ts))
+        con.commit()
+        acc = con.execute(
+            f"SELECT * FROM {schema}.platform_account WHERE username='alice'").fetchone()
+        assert acc["status"] == "active" and acc["is_root"] == 1
+        _ts(acc["created_at"])
+        assert acc["last_login_at"] is None
+        alice_id = acc["id"]
+
+        # дубли username/profile_slug/email отклоняются; NULL email не конфликтует.
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.platform_account(username, email, profile_slug, "
+                "created_at, updated_at) VALUES('alice', NULL, 'alice2', ?, ?)", (ts, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.platform_account(username, email, profile_slug, "
+                "created_at, updated_at) VALUES('alice2', 'alice@example.com', 'alice2', ?, ?)",
+                (ts, ts))
+        for username in ("bob", "carol"):
+            con.execute(
+                f"INSERT INTO {schema}.platform_account(username, email, profile_slug, "
+                "created_at, updated_at) VALUES(?, NULL, ?, ?, ?)",
+                (username, username, ts, ts))
+        # после того как у обоих NULL, одинаковый email всё равно уникален
+        con.execute(f"UPDATE {schema}.platform_account SET email='shared@example.com' "
+                    "WHERE username='bob'")
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(f"UPDATE {schema}.platform_account SET email='shared@example.com' "
+                        "WHERE username='carol'")
+        con.commit()
+
+        con.execute(
+            f"INSERT INTO {schema}.platform_identity(account_id, provider, subject, "
+            "created_at) VALUES(?, 'authentik', 'sub-1', ?)", (alice_id, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.platform_identity(account_id, provider, subject, "
+                "created_at) VALUES(?, 'authentik', 'sub-1', ?)", (alice_id, ts))
+        con.commit()
+        ident = con.execute(
+            f"SELECT * FROM {schema}.platform_identity WHERE subject='sub-1'").fetchone()
+        assert ident["email"] == "" and ident["email_verified"] == 0
+        _ts(ident["created_at"])
+
+        con.execute(
+            f"INSERT INTO {schema}.platform_session(token_hash, account_id, created_at, "
+            "expires_at, last_seen_at, csrf_hash) VALUES('h1', ?, ?, ?, ?, 'c1')",
+            (alice_id, ts, ts, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.platform_session(token_hash, account_id, created_at, "
+                "expires_at, last_seen_at, csrf_hash) VALUES('h1', ?, ?, ?, ?, 'c2')",
+                (alice_id, ts, ts, ts))
+        con.commit()
+        sess = con.execute(
+            f"SELECT * FROM {schema}.platform_session WHERE token_hash='h1'").fetchone()
+        _ts(sess["expires_at"])
+        assert sess["revoked_at"] is None and sess["user_agent"] == ""
+        assert sess["ip_hash"] == ""
+
+        con.execute(
+            f"INSERT INTO {schema}.platform_auth_event(created_at, kind) VALUES(?, 'login_fail')",
+            (ts,))
+        con.commit()
+        ev = con.execute(
+            f"SELECT * FROM {schema}.platform_auth_event WHERE kind='login_fail'").fetchone()
+        assert ev["actor_name"] == "" and ev["detail"] == "" and ev["provider"] == ""
+        _ts(ev["created_at"])
+        assert ev["subject"] == ""
+
+        con.execute(
+            f"INSERT INTO {schema}.platform_auth_flow(state_hash, provider, code_verifier, "
+            "redirect_uri, created_at, expires_at) VALUES('sh1', 'authentik', 'v1', "
+            "'https://app.example/ui/auth/oidc/callback', ?, ?)", (ts, ts))
+        con.commit()
+        flow = con.execute(
+            f"SELECT * FROM {schema}.platform_auth_flow WHERE state_hash='sh1'").fetchone()
+        assert flow["next_path"] == "/ui/" and flow["used_at"] is None
+        _ts(flow["expires_at"])
+
+        con.execute(
+            f"INSERT INTO {schema}.platform_group_map(provider, group_name, team_slug, "
+            "created_at, updated_at) VALUES('authentik', 'admins', 'acme', ?, ?)", (ts, ts))
+        con.execute(
+            f"INSERT INTO {schema}.platform_group_map(provider, group_name, team_slug, "
+            "created_at, updated_at) VALUES('authentik', 'admins', 'beta', ?, ?)", (ts, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.platform_group_map(provider, group_name, team_slug, "
+                "created_at, updated_at) VALUES('authentik', 'admins', 'acme', ?, ?)", (ts, ts))
+        con.commit()
+        gm = con.execute(
+            f"SELECT * FROM {schema}.platform_group_map WHERE team_slug='acme'").fetchone()
+        assert gm["role"] == "reader" and gm["grant_root"] == 0 and gm["enabled"] == 1
+
+        # --- миграция v3→v4: source и auth-таблицы ---
+        con.execute(
+            f"INSERT INTO {schema}.platform_member(team_slug, profile_slug, role, "
+            "created_at, updated_at) VALUES('acme', 'alice', 'editor', ?, ?)", (ts, ts))
+        con.commit()
+        con.execute(
+            f"DROP TABLE {schema}.platform_auth_flow, {schema}.platform_auth_event, "
+            f"{schema}.platform_session, {schema}.platform_identity, "
+            f"{schema}.platform_account, {schema}.platform_group_map CASCADE")
+        con.execute(f"ALTER TABLE {schema}.platform_member DROP COLUMN source")
+        con.execute(f"UPDATE {schema}.meta SET value='3' WHERE key='pg_schema_version'")
+        con.commit()
+        assert "source" not in [c for (t, c) in _columns() if t == "platform_member"]
+        old_member = con.execute(
+            f"SELECT * FROM {schema}.platform_member WHERE team_slug='acme' "
+            "AND profile_slug='alice'").fetchone()
+        assert old_member["role"] == "editor"
+
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+        assert con.execute(
+            f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
+        ).fetchone()["value"] == "4" == str(pg_store.PG_SCHEMA_VERSION)
+        present = {r["table_name"] for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema=?",
+            (schema,))}
+        assert set(auth_tables) <= present
+        cols = _columns()
+        src = cols[("platform_member", "source")]
+        assert src["data_type"] == "text" and src["is_nullable"] == "NO"
+        assert "manual" in (src["column_default"] or "")
+        idx = {r["indexname"] for r in con.execute(
+            "SELECT indexname FROM pg_indexes WHERE schemaname=?", (schema,))}
+        assert auth_indexes <= idx, auth_indexes - idx
+
+        # Старое членство сохранилось и стало manual; новые строки получают manual.
+        old_member = con.execute(
+            f"SELECT * FROM {schema}.platform_member WHERE team_slug='acme' "
+            "AND profile_slug='alice'").fetchone()
+        assert old_member["role"] == "editor" and old_member["source"] == "manual"
+        con.execute(
+            f"INSERT INTO {schema}.platform_member(team_slug, profile_slug, role, "
+            "created_at, updated_at) VALUES('acme', 'bob', 'reader', ?, ?)", (ts, ts))
+        con.commit()
+        assert con.execute(
+            f"SELECT source FROM {schema}.platform_member WHERE team_slug='acme' "
+            "AND profile_slug='bob'").fetchone()["source"] == "manual"
+        # После миграции таблицы снова принимают данные (IDENTITY и TIMESTAMPTZ).
+        con.execute(
+            f"INSERT INTO {schema}.platform_account(username, email, profile_slug, "
+            "created_at, updated_at) VALUES('v4user', 'v4@example.com', 'v4user', ?, ?)",
+            (ts, ts))
+        con.execute(
+            f"INSERT INTO {schema}.platform_session(token_hash, account_id, created_at, "
+            "expires_at, last_seen_at, csrf_hash) VALUES('h-v4', ?, ?, ?, ?, 'c-v4')",
+            (int(con.execute(f"SELECT id, created_at FROM {schema}.platform_account "
+                             "WHERE username='v4user'").fetchone()["id"]), ts, ts, ts))
+        con.commit()
+        assert con.execute(
+            f"SELECT count(*) AS c FROM {schema}.platform_session "
+            "WHERE token_hash='h-v4'").fetchone()["c"] == 1
     finally:
         try:
             con.execute("SET search_path TO public")

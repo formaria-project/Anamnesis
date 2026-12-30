@@ -54,7 +54,8 @@ mkdir -p "$CODE_BACKUP"
 for f in /opt/anamnesis/anamnesis.py /opt/anamnesis/anamnesis_mcp.py \
          /opt/anamnesis/pg_store.py /opt/anamnesis/session_ingest.py \
          /opt/anamnesis/code_understanding.py /opt/anamnesis/llm_consolidator.py \
-         /opt/anamnesis/memfs.py; do
+         /opt/anamnesis/memfs.py /opt/anamnesis/auth.py \
+         /opt/anamnesis/auth_oidc.py; do
   [ -f "$f" ] && cp -p "$f" "$CODE_BACKUP/"
 done
 
@@ -71,9 +72,22 @@ cmp /opt/anamnesis/anamnesis.py "$PWD/server/anamnesis.py"
 
 Почему копируются все `server/*.py`: служба запускается с
 `WorkingDirectory=/opt/anamnesis` и импортирует `pg_store`, `code_understanding`,
-`llm_consolidator`, `memfs` и `session_ingest` как соседние модули. Одной
-подмены `anamnesis.py` недостаточно. Скопируйте и `anamnesis_mcp.py`, если на
-сервере используется MCP-сервер.
+`llm_consolidator`, `memfs`, `session_ingest`, `auth` и `auth_oidc` как соседние
+модули. Одной подмены `anamnesis.py` недостаточно. Скопируйте и
+`anamnesis_mcp.py`, если на сервере используется MCP-сервер.
+
+Для локального входа этапа 3 установите зависимость в venv службы (она уже
+входит в `requirements.txt` как `argon2-cffi>=25.1.0`, а `requirements-auth.txt`
+фиксирует проверенные версии `argon2-cffi` и транзитивных пакетов):
+
+```bash
+/opt/anamnesis/.venv/bin/pip install -r requirements-auth.txt
+/opt/anamnesis/.venv/bin/python -c "import argon2; print(argon2.__version__)"
+```
+
+Проверяйте импорт тем же интерпретатором, которым запускается служба. Если
+пакет установлен в отдельный каталог, пробросьте его через `PYTHONPATH` в
+окружении службы; не подменяйте venv.
 
 ## 3. Рестарт
 
@@ -106,6 +120,10 @@ systemctl is-active anamnesis
 начнёт отвечать; не запускайте второй процесс на той же базе и не делайте
 повторный `kill`, пока идёт миграция.
 
+Если включаете веб-вход (`ANAMNESIS_UI=1`), сначала создайте локального
+администратора или настройте OIDC (раздел 8): с `ANAMNESIS_UI=1` и без единого
+способа входа служба намеренно не стартует.
+
 Если служба не поднялась, смотрите журнал:
 
 ```bash
@@ -129,10 +147,11 @@ curl -s -G -H "X-Context-Token: $TOKEN" \
 |---|---|
 | `/health` | `ok: true`, `facts` не меньше значения до обновления, `vec_orphans: 0`, `vec_error` пуст |
 | `/health` | `embed_model` совпадает с `embed_model_stored`, `embed_mismatch: false` |
+| `/health` | `ui_enabled` отражает `ANAMNESIS_UI`; `auth.local`, `auth.oidc`, `auth.oidc_provider`, `auth.break_glass` — фактическую настройку входа (без имён аккаунтов и секретов) |
 | `/platform/whoami` | прежние поля плюс `profile`, `team`, `space`, `store`, `token_role`, `teams` |
 | `/platform/teams` | `ok: true`, список команд (для root допустим пустой список) |
 | `/recall` | HTTP 200, есть `items` и `context` |
-| PostgreSQL | есть `platform_team`, `platform_profile`, `platform_member`, `profile_slot`, `timeline_event`, `memfs_doc`, `fact_meta`; `SELECT value FROM meta WHERE key='pg_search_schema'` = `4`; `SELECT value FROM meta WHERE key='pg_schema_version'` = `3` |
+| PostgreSQL | есть `platform_team`, `platform_profile`, `platform_member` (с `source`), `profile_slot`, `timeline_event`, `memfs_doc`, `fact_meta`, `platform_account`, `platform_identity`, `platform_session`, `platform_auth_event`, `platform_auth_flow`, `platform_group_map`; `SELECT value FROM meta WHERE key='pg_search_schema'` = `4`; `SELECT value FROM meta WHERE key='pg_schema_version'` = `4` |
 
 Полезные SQL-проверки для PostgreSQL:
 
@@ -147,6 +166,10 @@ docker exec anamnesis-pg psql -U anamnesis -d anamnesis -c \
   "SELECT value FROM meta WHERE key='pg_schema_version'"
 docker exec anamnesis-pg psql -U anamnesis -d anamnesis -c \
   "SELECT count(*) FROM fact_meta"
+docker exec anamnesis-pg psql -U anamnesis -d anamnesis -c \
+  "SELECT count(*) FROM platform_account"
+docker exec anamnesis-pg psql -U anamnesis -d anamnesis -c \
+  "SELECT column_default FROM information_schema.columns WHERE table_schema='public' AND table_name='platform_member' AND column_name='source'"
 ```
 
 Проверьте журнал на `Traceback` и сообщения о миграции:
@@ -181,6 +204,13 @@ docker exec -i anamnesis-pg pg_restore -U anamnesis -d anamnesis --clean --if-ex
 Не откатывайте базу под работающим процессом. Всё, что записано после дампа,
 при полном откате теряется — держите окно обновления коротким.
 
+Схема v4 этапа 3 аддитивна: старый код после её применения обычно продолжает
+работать — новые таблицы он не читает, а `platform_member.source` имеет
+`DEFAULT 'manual'`, поэтому старые вставки членств проходят. Откат кода убирает
+маршруты `/ui` и API входа; аккаунты, сессии и OIDC-потоки остаются в базе до
+восстановления дампа или следующего обновления. Для полного отката к прежнему
+состоянию восстановите дамп базы (служба должна быть остановлена).
+
 ## 6. После успешного обновления
 
 - Запишите установленный коммит и md5/sha256 файлов: `git rev-parse --short HEAD`,
@@ -195,7 +225,127 @@ docker exec -i anamnesis-pg pg_restore -U anamnesis -d anamnesis --clean --if-ex
 ## 7. Кратко для SQLite-одиночки
 
 1. Остановите запись или снимите `.backup`.
-2. Скопируйте `server/*.py` в каталог, откуда запускается uvicorn (плоско).
-3. Проверьте `py_compile`, перезапустите процесс и дождитесь `/health`.
-4. Проверьте `/health`, `/recall` и `/platform/whoami`.
-5. Откат — вернуть сохранённые `.py` и, при необходимости, снимок базы.
+2. Установите зависимости в интерпретатор службы: полный
+   `pip install -r requirements.txt` или для этапа 3
+   `pip install -r requirements-auth.txt` (argon2-cffi).
+3. Скопируйте `server/*.py` (включая `auth.py` и `auth_oidc.py`) в каталог,
+   откуда запускается uvicorn (плоско).
+4. Проверьте `py_compile`, перезапустите процесс и дождитесь `/health`.
+5. Проверьте `/health`, `/recall` и `/platform/whoami`.
+6. Если нужен веб-вход, задайте `ANAMNESIS_UI=1`, создайте локального
+   администратора или настройте OIDC (раздел 8) и перезапустите службу.
+7. Откат — вернуть сохранённые `.py` и, при необходимости, снимок базы.
+
+## 8. Этап 3: аккаунты, вход и схема v4
+
+Порядок включения локальных аккаунтов и OIDC после обновления кода
+(разделы 1–5). Процедуру стоит сначала проверить на копии рабочего контура;
+бэкап и окно обслуживания обязательны.
+
+### 8.1. Зависимость
+
+Локальный вход использует Argon2id из `argon2-cffi`. Пакет уже в
+`requirements.txt` (`argon2-cffi>=25.1.0`); установите его в интерпретатор
+службы и проверьте импорт:
+
+```bash
+/opt/anamnesis/.venv/bin/pip install -r requirements-auth.txt
+/opt/anamnesis/.venv/bin/python -c "import argon2; print(argon2.__version__)"
+```
+
+`requirements-auth.txt` фиксирует проверенные версии `argon2-cffi` и
+транзитивных пакетов. Без пакета локальный парольный вход недоступен, а
+`ANAMNESIS_UI=1` при наличии парольных аккаунтов не стартует. Устанавливайте
+пакет до `bootstrap` и включения UI.
+
+### 8.2. Схема
+
+SQLite: при старте `init_db()`/`_migrate()` создаёт таблицы входа из `SCHEMA`
+(`IF NOT EXISTS`) и добавляет `platform_member.source`, если колонки ещё нет.
+Отдельная команда миграции не нужна. PostgreSQL: `init_pg` применяет миграцию
+v4 (`PG_SCHEMA_VERSION = 4`) к `public` при старте; схемы `tenant_*` получают её
+при первом обращении к store. Миграция идемпотентна и сохраняет данные; старые
+членства получают `source='manual'`. Сделайте `pg_dump`/`.backup` (раздел 1) до
+старта нового кода. Подробности — [postgres.md](postgres.md) и
+[storage.md](storage.md).
+
+### 8.3. Локальный администратор
+
+Команды выполняйте из каталога репозитория интерпретатором службы с теми же
+`ANAMNESIS_*`, что у сервиса (backend, DSN или путь SQLite). Удобно указать
+файл окружения:
+
+```bash
+cd ~/anamnesis
+export ANAMNESIS_ENV_FILE=/etc/anamnesis/anamnesis.env
+/opt/anamnesis/.venv/bin/python scripts/auth_admin.py bootstrap --username admin
+```
+
+`bootstrap` создаёт локальный root-аккаунт, личный профиль и его store, пишет
+аудит `account_create` и `root_grant`. Если root уже существует, команда
+отказывается работать без `--force`. Пароль можно передать через `--password`
+(виден в списке процессов), через `--password-stdin` или ввести интерактивно;
+без терминала и без этих флагов скрипт сгенерирует случайный пароль и напечатает
+его один раз. Остальные команды (`account create/list/passwd/disable/enable`,
+`root grant/revoke`, `identity link/unlink`, `sessions list/revoke`) и флаги
+описаны в [ops.md](ops.md#аутентификация-аккаунты-и-oidc-этап-3).
+
+### 8.4. OIDC/Authentik (по желанию)
+
+Для входа через Authentik задайте в env-файле четыре обязательные переменные
+(все одновременно) и зарегистрируйте redirect URI в провайдере:
+
+```dotenv
+ANAMNESIS_OIDC_ISSUER=https://id.example.com/application/o/anamnesis/
+ANAMNESIS_OIDC_CLIENT_ID=CHANGE_ME
+ANAMNESIS_OIDC_CLIENT_SECRET=CHANGE_ME
+ANAMNESIS_OIDC_REDIRECT_URI=https://anamnesis.example.com/ui/auth/oidc/callback
+```
+
+`ISSUER` и `REDIRECT_URI` должны быть `https` (открытый `http` допускается
+только для loopback); issuer из discovery должен совпадать с заданным.
+Необязательные переменные и значения по умолчанию: `PROVIDER=authentik`,
+`SCOPES="openid profile email"` (обязательно с `openid`), `TIMEOUT=10`,
+`AUTO_CREATE=0`, `ALLOWED_DOMAINS`/`ALLOWED_GROUPS` пустые, `LINK_EMAIL=0`,
+`FLOW_TTL=600`. `AUTO_CREATE=1` требует `ALLOWED_DOMAINS` и/или
+`ALLOWED_GROUPS`; если заданы оба ограничения, нужны оба условия, а домен
+проверяется только по подтверждённому email. Правила «группа IdP → команда,
+роль, root» задаются через `/platform/group-map` root-токеном; ручные членства
+и локальный root синхронизация не перезаписывает. Полный контракт —
+[auth.md](auth.md), [ops.md](ops.md) и [teamwork.md](teamwork.md).
+
+### 8.5. Включение и проверка
+
+1. Для локального входа выполните `bootstrap` (8.3); для OIDC настройте
+   переменные (8.4). Оставьте `ANAMNESIS_TOKEN`, если публичным API-клиентам
+   нужен токен: он же служит break-glass root-токеном для админ-API.
+2. Добавьте в env-файл `ANAMNESIS_UI=1` (и при необходимости остальные
+   `ANAMNESIS_AUTH_*`/`ANAMNESIS_OIDC_*`) и перезапустите службу (раздел 3).
+   При `ANAMNESIS_UI=0` маршруты `/ui` отвечают `404`, и вход не включается.
+3. Проверьте ответы:
+
+   ```bash
+   curl -s localhost:8090/health
+   curl -s localhost:8090/ui/auth/methods
+   ```
+
+   В `/health` должны быть `ui_enabled: true` и `auth` с фактическими
+   `local`/`oidc`/`oidc_provider`/`break_glass`; `/ui/auth/methods` при
+   включённом UI возвращает `local` и `oidc` (например, `local: true` после
+   bootstrap). Это API входа; сами страницы `/ui` в этом этапе не
+   поставляются — они запланированы на этап 5. Публичный API (факты, recall и
+   т. д.) по-прежнему требует токен, а не сессию.
+4. Для PostgreSQL убедитесь, что в `public` (и в схемах `tenant_*` после первого
+   обращения) `SELECT value FROM meta WHERE key='pg_schema_version'` равен `'4'`,
+   а `platform_account` и остальные таблицы входа существуют. Миграцию и
+   индексы проверяет тест
+   `tests/test_postgres_backend.py::test_pg_schema_v4_auth_tables_indexes_and_migration`
+   на отдельной одноразовой базе (`ANAMNESIS_BACKEND=postgres`,
+   `ANAMNESIS_TEST_PG_DSN`); рабочую базу для теста не используйте.
+5. При ошибке старта с `ANAMNESIS_UI=1` смотрите журнал: причина — нет ни
+   одного способа входа, неполная/небезопасная настройка OIDC или отсутствует
+   `argon2-cffi` при локальных парольных аккаунтах.
+
+Откат кода описан в разделе 5; аккаунты и сессии при откате кода остаются в
+базе, а старый код просто не обслуживает `/ui`. Для полного отката схемы
+восстановите дамп, снятый в разделе 1.

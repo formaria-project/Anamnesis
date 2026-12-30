@@ -28,12 +28,16 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
+import auth
+import auth_oidc
+from auth_oidc import OidcError
 from llm_consolidator import (
     ChatClient as LLMChatClient,
     LLMError,
@@ -155,6 +159,9 @@ ROLE_SCOPES = {
 }
 _ANON = Identity("default", "anonymous", ())
 _IDENTITY: ContextVar[Identity | None] = ContextVar("anamnesis_identity", default=None)
+# Строка активной UI-сессии (join platform_session/platform_account) для
+# /ui*; для API-запросов всегда None. Сессия не даёт доступа к публичному API.
+_UI_SESSION: ContextVar[dict | None] = ContextVar("anamnesis_ui_session", default=None)
 
 
 def _bump(name: str, n: int = 1) -> None:
@@ -554,6 +561,9 @@ CREATE TABLE IF NOT EXISTS platform_member(
   team_slug TEXT NOT NULL,
   profile_slug TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'reader',
+  -- manual — назначено администратором; oidc — синхронизировано с группой
+  -- Authentik при входе. Ручные назначения синхронизация не перезаписывает.
+  source TEXT NOT NULL DEFAULT 'manual',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(team_slug, profile_slug)
@@ -562,6 +572,106 @@ CREATE INDEX IF NOT EXISTS ix_platform_member_team
   ON platform_member(team_slug, id);
 CREATE INDEX IF NOT EXISTS ix_platform_member_profile
   ON platform_member(profile_slug, team_slug);
+-- Учётные записи людей, внешние/локальные identity и серверные сессии для
+-- браузерной консоли (/ui). API-токены продолжают работать как раньше.
+-- Эти таблицы читаются только из default-хранилища (control plane).
+CREATE TABLE IF NOT EXISTS platform_account(
+  id INTEGER PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  email TEXT,
+  display_name TEXT NOT NULL DEFAULT '',
+  password_hash TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active',
+  is_root INTEGER NOT NULL DEFAULT 0,
+  -- local — root выдан CLI/администратором; oidc — группой Authentik.
+  root_source TEXT NOT NULL DEFAULT '',
+  profile_slug TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_login_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_platform_account_email
+  ON platform_account(email) WHERE email IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_platform_account_status
+  ON platform_account(status, id);
+CREATE TABLE IF NOT EXISTS platform_identity(
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL,
+  provider TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  email_verified INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  last_login_at TEXT,
+  UNIQUE(provider, subject)
+);
+CREATE INDEX IF NOT EXISTS ix_platform_identity_account
+  ON platform_identity(account_id, id);
+CREATE TABLE IF NOT EXISTS platform_session(
+  id INTEGER PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  account_id INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  revoked_at TEXT,
+  csrf_hash TEXT NOT NULL,
+  user_agent TEXT NOT NULL DEFAULT '',
+  ip_hash TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_platform_session_account
+  ON platform_session(account_id, id);
+CREATE INDEX IF NOT EXISTS ix_platform_session_expires
+  ON platform_session(expires_at);
+CREATE TABLE IF NOT EXISTS platform_auth_event(
+  id INTEGER PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  account_id INTEGER,
+  actor_account_id INTEGER,
+  actor_name TEXT NOT NULL DEFAULT '',
+  provider TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '',
+  rate_key TEXT NOT NULL DEFAULT '',
+  ip_hash TEXT NOT NULL DEFAULT '',
+  user_agent TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_platform_auth_event_created
+  ON platform_auth_event(created_at);
+CREATE INDEX IF NOT EXISTS ix_platform_auth_event_account
+  ON platform_auth_event(account_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_platform_auth_event_rate
+  ON platform_auth_event(rate_key, created_at);
+CREATE INDEX IF NOT EXISTS ix_platform_auth_event_kind
+  ON platform_auth_event(kind, created_at);
+CREATE TABLE IF NOT EXISTS platform_auth_flow(
+  id INTEGER PRIMARY KEY,
+  state_hash TEXT NOT NULL UNIQUE,
+  provider TEXT NOT NULL,
+  code_verifier TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  next_path TEXT NOT NULL DEFAULT '/ui/',
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_platform_auth_flow_expires
+  ON platform_auth_flow(expires_at);
+CREATE TABLE IF NOT EXISTS platform_group_map(
+  id INTEGER PRIMARY KEY,
+  provider TEXT NOT NULL,
+  group_name TEXT NOT NULL,
+  team_slug TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL DEFAULT 'reader',
+  grant_root INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(provider, group_name, team_slug)
+);
+CREATE INDEX IF NOT EXISTS ix_platform_group_map_provider
+  ON platform_group_map(provider, group_name);
 -- Понимание кода: отдельное пространство имён, не смешивается с facts.
 CREATE TABLE IF NOT EXISTS code_repo(
   id INTEGER PRIMARY KEY,
@@ -2713,6 +2823,15 @@ def _migrate(con: sqlite3.Connection) -> None:
         "VALUES (new.id, new.text, new.topic, new.tags); END"
     )
     con.commit()
+    # Этап 3: источник членства (manual/oidc). Новые таблицы аккаунтов,
+    # сессий и аудита создаются из SCHEMA (CREATE IF NOT EXISTS) при каждом
+    # старте; здесь только колонка уже существующей platform_member.
+    pm_cols = {r[1] for r in con.execute("PRAGMA table_info(platform_member)")}
+    if "source" not in pm_cols:
+        con.execute("ALTER TABLE platform_member ADD COLUMN "
+                    "source TEXT NOT NULL DEFAULT 'manual'")
+        con.commit()
+        LOG.info("миграция — platform_member.source (manual/oidc)")
     # Задачи, висевшие в работе на момент рестарта, никто не доработает — вернуть в очередь.
     con.execute("UPDATE ingest_queue SET state='new' WHERE state='running'")
     con.commit()
@@ -3816,6 +3935,47 @@ def _resolve_request_identity(request: Request) -> Identity | None:
     return ident
 
 
+def _is_ui_path(path: str) -> bool:
+    return path == "/ui" or path.startswith("/ui/")
+
+
+def _identity_from_session_row(row) -> Identity | None:
+    """Identity браузерной сессии: владелец личного профиля (роль admin)."""
+    tenant = str(row["profile_tenant"] or "")
+    if not tenant or row["profile_status"] != "active":
+        return None
+    return Identity(
+        tenant, "admin", tuple(ROLE_SCOPES["admin"]), token_id=None,
+        is_root=bool(row["is_root"]), legacy=False,
+        profile=str(row["profile_slug"] or ""), team="",
+        store_tenant=tenant, token_role="admin")
+
+
+def _resolve_ui_identity(request: Request):
+    """Вернуть (Identity | None, строка сессии | None) для /ui*.
+
+    Сессия читается только из HttpOnly-cookie; API-токены (включая legacy)
+    доступ к /ui не дают. Публичный API, наоборот, cookie не принимает.
+    """
+    token = request.cookies.get(auth.session_cookie_name(), "")
+    if not token or len(token) > 512:
+        return None, None
+    con = _control_conn()
+    try:
+        row = auth.resolve_session(con, token)
+        if row is None:
+            return None, None
+        ident = _identity_from_session_row(row)
+        if ident is None:
+            return None, None
+        team = _request_team(request)
+        if team:
+            ident = _team_identity(ident, team)
+        return ident, dict(row)
+    finally:
+        con.close()
+
+
 def _required_scope(request: Request) -> str:
     path = request.url.path.rstrip("/") or "/"
     method = request.method.upper()
@@ -3848,6 +4008,15 @@ def _check_exposure() -> None:
     нём громко пишется в журнал.  С токеном поведение прежнее.
     """
     if TOKEN:
+        return
+    if auth.ui_enabled():
+        # Браузерная консоль входит по сессиям этапа 3; публичный API при этом
+        # остаётся token-only, поэтому пустой legacy-токен не открывает его.
+        # Наличие хотя бы одного способа входа проверяет _validate_ui_startup().
+        if ALLOW_INSECURE:
+            LOG.warning(
+                "ANAMNESIS_TOKEN пуст и ANAMNESIS_ALLOW_INSECURE=1: API открыт "
+                "без токена (режим тестов/отладки), UI — по сессиям.")
         return
     if not ALLOW_INSECURE:
         raise RuntimeError(
@@ -4276,11 +4445,34 @@ async def _maintenance_loop() -> None:
         await asyncio.sleep(max(60, ANAMNESIS_MAINTENANCE_EVERY))
 
 
+def _validate_ui_startup() -> None:
+    """Проверить конфигурацию входа при ANAMNESIS_UI=1 (после init_db)."""
+    if not auth.ui_enabled():
+        return
+    con = _control_conn()
+    try:
+        auth.validate_ui_config(con, break_glass=bool(TOKEN))
+        auth.purge_flows(con)
+        local = bool(con.execute(
+            "SELECT 1 FROM platform_account WHERE password_hash<>'' LIMIT 1"
+        ).fetchone()) and auth.argon2_available()
+        try:
+            oidc = auth.oidc_settings()
+        except auth.AuthError as exc:
+            raise RuntimeError(f"anamnesis: ANAMNESIS_UI=1: {exc}") from exc
+        LOG.info(
+            "UI enabled: local=%s oidc=%s legacy_break_glass=%s",
+            local, bool(oidc), bool(TOKEN))
+    finally:
+        con.close()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     configure_logging()
     _check_exposure()
     init_db()
+    _validate_ui_startup()
     global _wake, _WORKERS_READY
     _wake = asyncio.Event()
     _WORKERS_READY = asyncio.Event()
@@ -4304,7 +4496,11 @@ app = FastAPI(title="Anamnesis", version="0.2.0", lifespan=lifespan)
 @app.middleware("http")
 async def _tenant_identity_middleware(request: Request, call_next):
     """Определить тенанта/роль до эндпоинта и привязать их к async-контексту."""
-    if request.url.path not in PUBLIC_PATHS and RATE_LIMIT_PER_WINDOW > 0:
+    path = request.url.path
+    if _is_ui_path(path) and not auth.ui_enabled():
+        # ANAMNESIS_UI=0: ни /ui, ни /ui/api, ни статика не должны существовать.
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    if path not in PUBLIC_PATHS and RATE_LIMIT_PER_WINDOW > 0:
         # Лимит до похода за identity: иначе поток неверных platform-токенов
         # бесконечно дёргает БД ещё до того, как упрётся в ограничитель.
         supplied_token = _request_token(request)
@@ -4319,13 +4515,23 @@ async def _tenant_identity_middleware(request: Request, call_next):
         allowed, retry_after = _RATE_LIMITER.check(bucket_key)
         if not allowed:
             _bump("rate_limited")
-            LOG.warning("rate limit exceeded path=%s", request.url.path)
+            LOG.warning("rate limit exceeded path=%s", path)
             response = JSONResponse(
                 status_code=429, content={"detail": "rate limit exceeded"})
             response.headers["Retry-After"] = str(retry_after)
             return response
-    if request.url.path in PUBLIC_PATHS:
+    ui_session = None
+    if path in PUBLIC_PATHS:
         ident = _ANON
+    elif _is_ui_path(path):
+        try:
+            ident, ui_session = await asyncio.to_thread(_resolve_ui_identity, request)
+        except HTTPException as exc:
+            return JSONResponse(status_code=exc.status_code,
+                                content={"detail": exc.detail})
+        except Exception:
+            LOG.exception("UI session resolution failed for %s", path)
+            ident, ui_session = None, None
     else:
         try:
             ident = await asyncio.to_thread(_resolve_request_identity, request)
@@ -4335,12 +4541,14 @@ async def _tenant_identity_middleware(request: Request, call_next):
             return JSONResponse(status_code=exc.status_code,
                                 content={"detail": exc.detail})
         except Exception:
-            LOG.exception("identity resolution failed for %s", request.url.path)
+            LOG.exception("identity resolution failed for %s", path)
             ident = None
     token = _IDENTITY.set(ident or _ANON)
+    session_token = _UI_SESSION.set(ui_session)
     try:
         return await call_next(request)
     finally:
+        _UI_SESSION.reset(session_token)
         _IDENTITY.reset(token)
 
 
@@ -6415,6 +6623,23 @@ async def health():
                 "AND archived_at=''").fetchone()["c"]
         except DB_ERRORS:
             ent_rows = entities_pending = None
+        # Состояние входа для диагностики: только факт наличия способов, без
+        # имён аккаунтов, провайдерских секретов и путей.
+        auth_info = {
+            "ui_enabled": auth.ui_enabled(),
+            "local": bool(con.execute(
+                "SELECT 1 FROM platform_account WHERE password_hash<>'' LIMIT 1"
+            ).fetchone()) and auth.argon2_available(),
+            "oidc": False, "oidc_provider": "", "break_glass": bool(TOKEN),
+        }
+        try:
+            settings = auth.oidc_settings()
+            if settings is not None:
+                auth_info["oidc"] = True
+                auth_info["oidc_provider"] = settings.provider
+        except auth.AuthError:
+            auth_info["oidc"] = False
+            auth_info["oidc_error"] = "invalid_configuration"
     finally:
         con.close()
     vec_stats = _vec_stats()
@@ -6447,6 +6672,8 @@ async def health():
         "embed_dim_stored": EMBED_DIM_STORED or None,
         "embed_mismatch": EMBED_MISMATCH,
         "db": (PG_DSN.split("@")[-1] if BACKEND == "postgres" else DB_PATH),
+        "ui_enabled": auth_info["ui_enabled"],
+        "auth": auth_info,
     }
 
 
@@ -12280,11 +12507,16 @@ def _platform_profile_dict(row) -> dict:
 
 
 def _platform_member_dict(row) -> dict:
-    return {
+    out = {
         "team": row["team_slug"], "profile": row["profile_slug"],
         "role": row["role"], "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+    try:
+        out["source"] = row["source"] or "manual"
+    except (KeyError, IndexError, TypeError):
+        out["source"] = "manual"
+    return out
 
 
 def _require_team_manager(ident: Identity, team_slug: str, con=None):
@@ -12790,6 +13022,23 @@ def platform_update_profile(profile_slug: str, body: PlatformProfilePatch):
             status = body.status.strip().lower()
             if status not in ("active", "disabled"):
                 raise HTTPException(status_code=400, detail="status: active|disabled")
+        if status == "disabled" and row["status"] != "disabled":
+            # Профиль последнего активного root-аккаунта не выключаем: иначе
+            # администратор теряет доступ к управлению (кроме CLI/токена).
+            root_account = con.execute(
+                "SELECT 1 FROM platform_account WHERE profile_slug=? "
+                "AND is_root=1 AND status='active'", (slug,)).fetchone()
+            if root_account:
+                active_roots = int(con.execute(
+                    "SELECT count(*) AS c FROM platform_account a "
+                    "JOIN platform_profile p ON p.slug=a.profile_slug "
+                    "WHERE a.is_root=1 AND a.status='active' "
+                    "AND p.status='active'").fetchone()["c"])
+                if active_roots <= 1:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="cannot disable the profile of the last active "
+                               "root account")
         now = _now()
         con.execute(
             "UPDATE platform_profile SET name=?, status=?, updated_at=? WHERE slug=?",
@@ -12815,7 +13064,7 @@ def platform_list_team_members(team_slug: str):
     try:
         _require_team_manager(ident, slug, con)
         rows = con.execute(
-            "SELECT m.team_slug, m.profile_slug, m.role, m.created_at, "
+            "SELECT m.team_slug, m.profile_slug, m.role, m.source, m.created_at, "
             "m.updated_at, p.name AS profile_name, p.status AS profile_status "
             "FROM platform_member m LEFT JOIN platform_profile p "
             "  ON p.slug=m.profile_slug WHERE m.team_slug=? "
@@ -12856,12 +13105,12 @@ def platform_add_team_member(team_slug: str, body: PlatformMemberIn):
             raise HTTPException(status_code=409, detail="already a team member")
         now = _now()
         con.execute(
-            "INSERT INTO platform_member(team_slug, profile_slug, role, "
-            "created_at, updated_at) VALUES(?, ?, ?, ?, ?)",
+            "INSERT INTO platform_member(team_slug, profile_slug, role, source, "
+            "created_at, updated_at) VALUES(?, ?, ?, 'manual', ?, ?)",
             (slug, profile_slug, role, now, now))
         con.commit()
         row = con.execute(
-            "SELECT team_slug, profile_slug, role, created_at, updated_at "
+            "SELECT team_slug, profile_slug, role, source, created_at, updated_at "
             "FROM platform_member WHERE team_slug=? AND profile_slug=?",
             (slug, profile_slug)).fetchone()
         return {"ok": True, **_platform_member_dict(row)}
@@ -12881,18 +13130,18 @@ def platform_update_team_member(team_slug: str, profile_slug: str,
     try:
         _require_team_manager(ident, slug, con)
         row = con.execute(
-            "SELECT team_slug, profile_slug, role, created_at, updated_at "
+            "SELECT team_slug, profile_slug, role, source, created_at, updated_at "
             "FROM platform_member WHERE team_slug=? AND profile_slug=?",
             (slug, profile_slug)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="team member not found")
         con.execute(
-            "UPDATE platform_member SET role=?, updated_at=? "
+            "UPDATE platform_member SET role=?, source='manual', updated_at=? "
             "WHERE team_slug=? AND profile_slug=?",
             (role, _now(), slug, profile_slug))
         con.commit()
         row = con.execute(
-            "SELECT team_slug, profile_slug, role, created_at, updated_at "
+            "SELECT team_slug, profile_slug, role, source, created_at, updated_at "
             "FROM platform_member WHERE team_slug=? AND profile_slug=?",
             (slug, profile_slug)).fetchone()
         return {"ok": True, **_platform_member_dict(row)}
@@ -12920,5 +13169,1147 @@ def platform_remove_team_member(team_slug: str, profile_slug: str):
         con.commit()
         return {"ok": True, "team": slug, "profile": profile_slug,
                 "deleted": True}
+    finally:
+        con.close()
+
+
+# =============================================================================
+# Этап 3. Аутентификация: локальные аккаунты, сессии, OIDC, администрирование
+# =============================================================================
+
+class LocalLoginIn(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+class PasswordChangeIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=1024)
+    new_password: str = Field(min_length=1, max_length=1024)
+
+
+class AccountCreateIn(BaseModel):
+    username: str = Field(min_length=2, max_length=48)
+    password: str | None = Field(None, max_length=1024)
+    email: str = Field("", max_length=254)
+    display_name: str = Field("", max_length=128)
+    is_root: bool = False
+
+
+class AccountPatchIn(BaseModel):
+    display_name: str | None = Field(None, max_length=128)
+    email: str | None = Field(None, max_length=254)
+    status: str | None = Field(None, max_length=16)
+    is_root: bool | None = None
+
+
+class AccountPasswordIn(BaseModel):
+    password: str | None = Field(None, max_length=1024)
+
+
+class IdentityLinkIn(BaseModel):
+    provider: str = Field(min_length=1, max_length=32)
+    subject: str = Field(min_length=1, max_length=255)
+    email: str = Field("", max_length=254)
+    email_verified: bool = False
+
+
+class GroupMapIn(BaseModel):
+    provider: str = Field(min_length=1, max_length=32)
+    group_name: str = Field(min_length=1, max_length=255)
+    team_slug: str = Field("", max_length=30)
+    role: str = Field("reader", max_length=16)
+    grant_root: bool = False
+    enabled: bool = True
+
+
+class GroupMapPatchIn(BaseModel):
+    group_name: str | None = Field(None, max_length=255)
+    team_slug: str | None = Field(None, max_length=30)
+    role: str | None = Field(None, max_length=16)
+    grant_root: bool | None = None
+    enabled: bool | None = None
+
+
+def _auth_meta(request: Request) -> tuple[str, str]:
+    """(sha256 IP, user-agent) для аудита; сырой IP нигде не сохраняется."""
+    ip = ""
+    if os.environ.get("ANAMNESIS_TRUSTED_PROXY", "0").strip() == "1":
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            ip = xff.split(",")[0].strip()
+    if not ip:
+        ip = request.client.host if request.client else "-"
+    ua = request.headers.get("user-agent", "") or ""
+    return auth.hash_ip(ip[:128]), ua[:255]
+
+
+def _same_origin(request: Request) -> bool:
+    """Сверка Origin/Referer с Host запроса. Схему не сравниваем: за reverse
+    proxy TLS терминируется, а Host прокси обычно сохраняет."""
+    host = (request.headers.get("host") or "").strip().lower()
+    if not host:
+        return False
+    for header in ("origin", "referer"):
+        raw = (request.headers.get(header) or "").strip()
+        if not raw:
+            continue
+        try:
+            parts = urlsplit(raw)
+        except Exception:
+            return False
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            return False
+        return parts.netloc.lower() == host
+    return False
+
+
+def _require_ui_origin(request: Request) -> None:
+    if not _same_origin(request):
+        raise HTTPException(status_code=403, detail="cross-origin request rejected")
+
+
+def _ui_require_session(request: Request):
+    ident = _IDENTITY.get()
+    session = _UI_SESSION.get()
+    if not session or ident is None or ident.role == "anonymous":
+        raise HTTPException(status_code=401, detail="authentication required")
+    return ident, session
+
+
+def _ui_require_csrf(request: Request, session) -> None:
+    header = (request.headers.get("x-csrf-token")
+              or request.headers.get("x-anamnesis-csrf") or "").strip()
+    cookie = request.cookies.get(auth.csrf_cookie_name(), "")
+    if not auth.verify_csrf(session, header, cookie):
+        raise HTTPException(status_code=403, detail="csrf check failed")
+
+
+def _session_payload(row, csrf_token: str, ident: Identity | None = None) -> dict:
+    account = {
+        "id": int(row["account_id"]), "username": row["username"],
+        "display_name": row["display_name"] or "",
+        "email": row["email"] or "", "is_root": bool(row["is_root"]),
+        "root_source": row["root_source"] or "",
+        "profile": row["profile_slug"], "profile_name": row["profile_name"] or "",
+    }
+    ident = ident or _IDENTITY.get()
+    active_ident = ident if ident is not None and ident.role != "anonymous" else None
+    role = active_ident.role if active_ident is not None else "admin"
+    team = active_ident.team if active_ident is not None else ""
+    return {
+        "ok": True, "authenticated": True, "account": account,
+        "is_root": bool(row["is_root"]), "role": role,
+        "team": team or None, "space": "team" if team else "personal",
+        "profile": row["profile_slug"], "csrf_token": csrf_token,
+        "session": {
+            "id": int(row["session_id"]), "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+            "last_seen_at": row["last_seen_at"],
+        },
+    }
+
+
+def _set_session_cookies(response, session: dict) -> None:
+    secure = auth.cookie_secure()
+    common = {"path": "/", "secure": secure, "samesite": "lax"}
+    max_age = auth.session_ttl_seconds()
+    response.set_cookie(auth.session_cookie_name(), session["token"],
+                        httponly=True, max_age=max_age, **common)
+    response.set_cookie(auth.csrf_cookie_name(), session["csrf_token"],
+                        httponly=False, max_age=max_age, **common)
+
+
+def _clear_session_cookies(response) -> None:
+    secure = auth.cookie_secure()
+    response.delete_cookie(auth.session_cookie_name(), path="/", secure=secure,
+                           httponly=True, samesite="lax")
+    response.delete_cookie(auth.csrf_cookie_name(), path="/", secure=secure,
+                           httponly=False, samesite="lax")
+
+
+def _clear_state_cookie(response) -> None:
+    response.delete_cookie(auth.state_cookie_name(), path="/",
+                           secure=auth.cookie_secure(), httponly=True,
+                           samesite="lax")
+
+
+def _auth_json(payload: dict, status_code: int = 200,
+               session: dict | None = None, clear_session: bool = False):
+    response = JSONResponse(payload, status_code=status_code)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    if session is not None:
+        _set_session_cookies(response, session)
+    if clear_session:
+        _clear_session_cookies(response)
+    return response
+
+
+def _auth_methods_info(con) -> dict:
+    local = bool(con.execute(
+        "SELECT 1 FROM platform_account WHERE password_hash<>'' LIMIT 1"
+    ).fetchone()) and auth.argon2_available()
+    oidc = False
+    provider = ""
+    try:
+        settings = auth.oidc_settings()
+        if settings is not None:
+            oidc = True
+            provider = settings.provider
+    except auth.AuthError:
+        oidc = False
+    return {"local": local, "oidc": oidc, "oidc_provider": provider or None}
+
+
+def _login_rate_key(username: str, ip_hash: str) -> str:
+    raw = str(username or "").strip().lower()[:128]
+    return hashlib.sha256((raw + "|" + str(ip_hash or "")).encode("utf-8")).hexdigest()
+
+
+def _local_login_sync(username: str, password: str, ip_hash: str, ua: str) -> dict:
+    """Проверить логин/пароль и выдать сессию. Выполняется в рабочем потоке."""
+    con = _control_conn()
+    try:
+        if not auth.argon2_available():
+            return {"status": 503, "detail": "local authentication is unavailable"}
+        rate_key = _login_rate_key(username, ip_hash)
+        locked, retry = auth.login_locked(con, rate_key)
+        if locked:
+            auth.audit_event(
+                con, "login_locked", actor_name=str(username)[:128],
+                detail="rate_limit", rate_key=rate_key, ip_hash=ip_hash,
+                user_agent=ua)
+            return {"status": 429, "detail": "too many login attempts",
+                    "retry": retry}
+        account, reason, new_hash = auth.authenticate_password(
+            con, username, password)
+        if reason != "ok" or account is None:
+            if reason == "ok":
+                reason = "invalid"
+            auth.audit_event(
+                con, "login_fail",
+                account_id=int(account["id"]) if account is not None else None,
+                actor_name=(account["username"] if account is not None
+                            else str(username)[:128]),
+                detail=reason, rate_key=rate_key, ip_hash=ip_hash,
+                user_agent=ua)
+            return {"status": 401, "detail": "invalid username or password"}
+        if new_hash:
+            con.execute(
+                "UPDATE platform_account SET password_hash=?, updated_at=? WHERE id=?",
+                (new_hash, _now(), int(account["id"])))
+            con.commit()
+        session = auth.create_session(
+            con, int(account["id"]), user_agent=ua, ip_hash=ip_hash)
+        auth.audit_event(
+            con, "login_ok", account_id=int(account["id"]),
+            actor_name=account["username"], detail="local",
+            ip_hash=ip_hash, user_agent=ua)
+        row = auth.resolve_session(con, session["token"], touch=False)
+        if row is None:
+            return {"status": 500, "detail": "session could not be created"}
+        return {"status": 200, "session": session, "row": dict(row)}
+    except auth.AuthError as exc:
+        LOG.warning("local login failed: %s", exc)
+        return {"status": 503, "detail": "local authentication is unavailable"}
+    finally:
+        con.close()
+
+
+def _oidc_login_sync(settings, userinfo: dict, ip_hash: str, ua: str) -> dict:
+    """Завершить OIDC-вход: аккаунт/группы, tenant store, сессия, аудит."""
+    con = _control_conn()
+    provider = settings.provider
+    subject = str(userinfo.get("sub") or "")
+    try:
+        try:
+            res = auth.resolve_or_provision_oidc(con, settings, userinfo)
+        except auth.OidcLoginError as exc:
+            auth.audit_event(
+                con, "oidc_fail", actor_name=f"oidc:{provider}",
+                provider=provider, subject=subject, detail=exc.code,
+                ip_hash=ip_hash, user_agent=ua)
+            return {"ok": False, "code": exc.code}
+        account = res["account"]
+        if res["created"]:
+            try:
+                _ensure_tenant_store(account["profile_tenant"])
+            except Exception as exc:
+                LOG.exception("OIDC: не создан tenant store для %s", account["profile"])
+                auth.audit_event(
+                    con, "oidc_fail", account_id=account["id"],
+                    actor_name=f"oidc:{provider}", provider=provider,
+                    subject=subject, detail="store_init_failed",
+                    ip_hash=ip_hash, user_agent=ua)
+                return {"ok": False, "code": "store_init_failed"}
+        session = auth.create_session(
+            con, account["id"], user_agent=ua, ip_hash=ip_hash)
+        detail = ("created" if res["created"]
+                  else ("linked" if res["linked"] else "login"))
+        auth.audit_event(
+            con, "oidc_login_ok", account_id=account["id"],
+            actor_name=account["username"], provider=provider,
+            subject=subject, detail=detail, ip_hash=ip_hash, user_agent=ua)
+        row = auth.resolve_session(con, session["token"], touch=False)
+        if row is None:
+            return {"ok": False, "code": "session_failed"}
+        return {"ok": True, "session": session, "row": dict(row),
+                "created": res["created"], "linked": res["linked"]}
+    finally:
+        con.close()
+
+
+def _safe_error_code(value: str) -> str:
+    raw = str(value or "")
+    return raw if re.fullmatch(r"[a-z][a-z0-9_]{0,47}", raw) else "auth_failed"
+
+
+def _oidc_error_redirect(code: str):
+    response = RedirectResponse(
+        "/ui/?auth_error=" + _safe_error_code(code), status_code=303)
+    response.headers["Cache-Control"] = "no-store"
+    _clear_state_cookie(response)
+    return response
+
+
+@app.get("/ui/auth/methods")
+def ui_auth_methods():
+    if not auth.ui_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    con = _control_conn()
+    try:
+        methods = _auth_methods_info(con)
+    finally:
+        con.close()
+    return _auth_json({"ok": True, **methods})
+
+
+@app.post("/ui/auth/local")
+async def ui_auth_local(body: LocalLoginIn, request: Request):
+    if not auth.ui_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    _require_ui_origin(request)
+    ip_hash, ua = _auth_meta(request)
+    result = await asyncio.to_thread(
+        _local_login_sync, body.username, body.password, ip_hash, ua)
+    if result["status"] != 200:
+        response = JSONResponse({"detail": result["detail"]},
+                                status_code=int(result["status"]))
+        response.headers["Cache-Control"] = "no-store"
+        if result.get("retry"):
+            response.headers["Retry-After"] = str(result["retry"])
+        return response
+    session = result["session"]
+    payload = _session_payload(result["row"], session["csrf_token"], ident=None)
+    return _auth_json(payload, session=session)
+
+
+@app.post("/ui/auth/logout")
+def ui_auth_logout(request: Request):
+    if not auth.ui_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    _require_ui_origin(request)
+    ident, row = _ui_require_session(request)
+    _ui_require_csrf(request, row)
+    ip_hash, ua = _auth_meta(request)
+    token = request.cookies.get(auth.session_cookie_name(), "")
+    con = _control_conn()
+    try:
+        auth.revoke_session_by_token(con, token)
+        auth.audit_event(
+            con, "logout", account_id=int(row["account_id"]),
+            actor_name=row["username"], ip_hash=ip_hash, user_agent=ua)
+    finally:
+        con.close()
+    return _auth_json({"ok": True}, clear_session=True)
+
+
+@app.post("/ui/auth/logout-all")
+def ui_auth_logout_all(request: Request):
+    if not auth.ui_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    _require_ui_origin(request)
+    ident, row = _ui_require_session(request)
+    _ui_require_csrf(request, row)
+    ip_hash, ua = _auth_meta(request)
+    account_id = int(row["account_id"])
+    con = _control_conn()
+    try:
+        revoked = auth.revoke_all_sessions(con, account_id)
+        auth.audit_event(
+            con, "logout_all", account_id=account_id,
+            actor_name=row["username"], detail=f"revoked={revoked}",
+            ip_hash=ip_hash, user_agent=ua)
+    finally:
+        con.close()
+    return _auth_json({"ok": True, "revoked": revoked}, clear_session=True)
+
+
+@app.get("/ui/auth/session")
+def ui_auth_session(request: Request):
+    if not auth.ui_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    ident = _IDENTITY.get()
+    row = _UI_SESSION.get()
+    if not row or ident is None or ident.role == "anonymous":
+        return _auth_json({"ok": True, "authenticated": False, "account": None})
+    csrf_cookie = request.cookies.get(auth.csrf_cookie_name(), "")
+    new_csrf = ""
+    stored = str(row["csrf_hash"] or "")
+    valid_cookie = (bool(csrf_cookie) and bool(stored)
+                    and secrets.compare_digest(
+                        auth.hash_token(csrf_cookie), stored))
+    if not valid_cookie:
+        # Cookie CSRF потерян/не совпал: выдаём новый токен и обновляем хеш
+        # в сессии. Старый токен становится недействительным.
+        new_csrf = auth.new_csrf_token()
+        con = _control_conn()
+        try:
+            con.execute("UPDATE platform_session SET csrf_hash=? WHERE id=?",
+                        (auth.hash_token(new_csrf), int(row["session_id"])))
+            con.commit()
+        finally:
+            con.close()
+        csrf_cookie = new_csrf
+        row = dict(row)
+        row["csrf_hash"] = auth.hash_token(new_csrf)
+    payload = _session_payload(row, csrf_cookie, ident=ident)
+    response = _auth_json(payload)
+    if new_csrf:
+        response.set_cookie(
+            auth.csrf_cookie_name(), new_csrf,
+            max_age=auth.session_ttl_seconds(), path="/",
+            secure=auth.cookie_secure(), httponly=False, samesite="lax")
+    return response
+
+
+@app.get("/ui/auth/sessions")
+def ui_auth_sessions(request: Request):
+    if not auth.ui_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    ident, row = _ui_require_session(request)
+    con = _control_conn()
+    try:
+        items = auth.list_sessions(con, int(row["account_id"]))
+    finally:
+        con.close()
+    current_id = int(row["session_id"])
+    for item in items:
+        item["current"] = item["id"] == current_id
+    return _auth_json({"ok": True, "items": items})
+
+
+@app.delete("/ui/auth/sessions/{session_id}")
+def ui_auth_revoke_session(session_id: int, request: Request):
+    if not auth.ui_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    _require_ui_origin(request)
+    ident, row = _ui_require_session(request)
+    _ui_require_csrf(request, row)
+    ip_hash, ua = _auth_meta(request)
+    account_id = int(row["account_id"])
+    current_id = int(row["session_id"])
+    con = _control_conn()
+    try:
+        target = con.execute(
+            "SELECT id FROM platform_session WHERE id=? AND account_id=? "
+            "AND revoked_at IS NULL", (int(session_id), account_id)).fetchone()
+        if target is None:
+            raise HTTPException(status_code=404, detail="session not found")
+        auth.revoke_session(con, int(session_id), account_id=account_id)
+        auth.audit_event(
+            con, "session_revoke", account_id=account_id,
+            actor_name=row["username"], subject=f"session:{int(session_id)}",
+            detail="self", ip_hash=ip_hash, user_agent=ua)
+    finally:
+        con.close()
+    current = int(session_id) == current_id
+    response = _auth_json(
+        {"ok": True, "revoked": True, "current": current},
+        clear_session=current)
+    return response
+
+
+@app.post("/ui/auth/password")
+def ui_auth_password_change(body: PasswordChangeIn, request: Request):
+    if not auth.ui_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    _require_ui_origin(request)
+    ident, row = _ui_require_session(request)
+    _ui_require_csrf(request, row)
+    if not auth.argon2_available():
+        raise HTTPException(status_code=503,
+                            detail="local authentication is unavailable")
+    ip_hash, ua = _auth_meta(request)
+    account_id = int(row["account_id"])
+    con = _control_conn()
+    try:
+        account = auth.get_account(con, account_id)
+        if account is None:
+            raise HTTPException(status_code=401, detail="authentication required")
+        if not account["password_hash"]:
+            raise HTTPException(
+                status_code=400,
+                detail="password login is not configured for this account")
+        ok, _needs = auth.verify_password(
+            body.current_password, account["password_hash"])
+        if not ok:
+            auth.audit_event(
+                con, "password_change_fail", account_id=account_id,
+                actor_name=account["username"], detail="bad_current_password",
+                ip_hash=ip_hash, user_agent=ua)
+            raise HTTPException(status_code=403,
+                                detail="current password is incorrect")
+        if secrets.compare_digest(body.new_password, body.current_password):
+            raise HTTPException(status_code=400,
+                                detail="new password must differ from current")
+        try:
+            new_hash = auth.hash_password(body.new_password)
+        except auth.AuthError as exc:
+            auth.audit_event(
+                con, "password_change_fail", account_id=account_id,
+                actor_name=account["username"], detail="policy",
+                ip_hash=ip_hash, user_agent=ua)
+            raise HTTPException(status_code=400, detail=str(exc))
+        now_iso = _now()
+        con.execute(
+            "UPDATE platform_account SET password_hash=?, updated_at=? WHERE id=?",
+            (new_hash, now_iso, account_id))
+        auth.revoke_all_sessions(
+            con, account_id, now=now_iso, except_id=int(row["session_id"]),
+            commit=False)
+        con.commit()
+        new_session = auth.rotate_session(
+            con, row, now=now_iso, user_agent=ua, ip_hash=ip_hash)
+        auth.audit_event(
+            con, "password_change_ok", account_id=account_id,
+            actor_name=account["username"], detail="self",
+            ip_hash=ip_hash, user_agent=ua)
+        return _auth_json({
+            "ok": True, "csrf_token": new_session["csrf_token"],
+            "sessions_revoked": True,
+            "session": {"id": new_session["id"],
+                        "expires_at": new_session["expires_at"]},
+        }, session=new_session)
+    finally:
+        con.close()
+
+
+@app.get("/ui/auth/oidc/start")
+async def ui_oidc_start(request: Request,
+                        next: str | None = Query(None, max_length=512)):
+    if not auth.ui_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    origin = request.headers.get("origin") or request.headers.get("referer") or ""
+    if origin and not _same_origin(request):
+        raise HTTPException(status_code=403, detail="cross-origin request rejected")
+    try:
+        settings = auth.oidc_settings()
+    except auth.AuthError as exc:
+        LOG.warning("OIDC: ошибка конфигурации: %s", exc)
+        raise HTTPException(status_code=503,
+                            detail="OIDC is not configured correctly")
+    if settings is None:
+        raise HTTPException(status_code=404, detail="OIDC is not configured")
+    ip_hash, ua = _auth_meta(request)
+    try:
+        discovery = await auth_oidc.discover(settings.config)
+    except OidcError as exc:
+        con = _control_conn()
+        try:
+            auth.audit_event(
+                con, "oidc_fail", actor_name=f"oidc:{settings.provider}",
+                provider=settings.provider, detail=exc.code,
+                ip_hash=ip_hash, user_agent=ua)
+        finally:
+            con.close()
+        return _auth_json({"detail": "OIDC discovery failed",
+                           "code": _safe_error_code(exc.code)}, status_code=502)
+    verifier, challenge = auth_oidc.new_pkce()
+    con = _control_conn()
+    try:
+        flow = auth.create_flow(
+            con, settings.provider, verifier, settings.config.redirect_uri,
+            auth.safe_next_path(next))
+        auth.audit_event(
+            con, "oidc_start", actor_name=f"oidc:{settings.provider}",
+            provider=settings.provider, detail="started",
+            ip_hash=ip_hash, user_agent=ua)
+    finally:
+        con.close()
+    url = auth_oidc.build_authorization_url(
+        settings.config, discovery, flow["state"], challenge)
+    response = RedirectResponse(url, status_code=302)
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(
+        auth.state_cookie_name(), flow["state"],
+        max_age=auth.oidc_flow_ttl_seconds(), path="/",
+        secure=auth.cookie_secure(), httponly=True, samesite="lax")
+    return response
+
+
+@app.get("/ui/auth/oidc/callback")
+async def ui_oidc_callback(
+        request: Request,
+        code: str | None = Query(None, max_length=4096),
+        state: str | None = Query(None, max_length=512),
+        error: str | None = Query(None, max_length=512)):
+    if not auth.ui_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    ip_hash, ua = _auth_meta(request)
+    provider = "oidc"
+    settings = None
+    try:
+        settings = auth.oidc_settings()
+        if settings is not None:
+            provider = settings.provider
+    except auth.AuthError:
+        settings = None
+    if settings is None:
+        con = _control_conn()
+        try:
+            auth.audit_event(
+                con, "oidc_fail", actor_name="oidc", detail="oidc_not_configured",
+                ip_hash=ip_hash, user_agent=ua)
+        finally:
+            con.close()
+        return _oidc_error_redirect("oidc_not_configured")
+    cookie_state = request.cookies.get(auth.state_cookie_name(), "")
+    if (not state or not cookie_state or len(state) > 512
+            or len(cookie_state) > 512
+            or not secrets.compare_digest(state, cookie_state)):
+        con = _control_conn()
+        try:
+            auth.audit_event(
+                con, "oidc_fail", actor_name=f"oidc:{provider}",
+                provider=provider, detail="state_mismatch",
+                ip_hash=ip_hash, user_agent=ua)
+        finally:
+            con.close()
+        return _oidc_error_redirect("state_mismatch")
+    con = _control_conn()
+    try:
+        flow = auth.consume_flow(con, state, provider)
+    finally:
+        con.close()
+    if flow is None:
+        con = _control_conn()
+        try:
+            auth.audit_event(
+                con, "oidc_fail", actor_name=f"oidc:{provider}",
+                provider=provider, detail="state_invalid",
+                ip_hash=ip_hash, user_agent=ua)
+        finally:
+            con.close()
+        return _oidc_error_redirect("state_invalid")
+    if error:
+        con = _control_conn()
+        try:
+            auth.audit_event(
+                con, "oidc_fail", actor_name=f"oidc:{provider}",
+                provider=provider, detail="idp_denied",
+                ip_hash=ip_hash, user_agent=ua)
+        finally:
+            con.close()
+        return _oidc_error_redirect("idp_denied")
+    if not code or len(code) > 4096:
+        con = _control_conn()
+        try:
+            auth.audit_event(
+                con, "oidc_fail", actor_name=f"oidc:{provider}",
+                provider=provider, detail="missing_code",
+                ip_hash=ip_hash, user_agent=ua)
+        finally:
+            con.close()
+        return _oidc_error_redirect("missing_code")
+    try:
+        discovery = await auth_oidc.discover(settings.config)
+        access_token = await auth_oidc.exchange_code(
+            settings.config, discovery, code, flow["code_verifier"])
+        userinfo = await auth_oidc.fetch_userinfo(
+            settings.config, discovery, access_token)
+    except OidcError as exc:
+        con = _control_conn()
+        try:
+            auth.audit_event(
+                con, "oidc_fail", actor_name=f"oidc:{provider}",
+                provider=provider, detail=exc.code,
+                ip_hash=ip_hash, user_agent=ua)
+        finally:
+            con.close()
+        return _oidc_error_redirect(exc.code)
+    result = await asyncio.to_thread(
+        _oidc_login_sync, settings, userinfo, ip_hash, ua)
+    if not result.get("ok"):
+        return _oidc_error_redirect(result.get("code", "login_failed"))
+    next_path = flow["next_path"] or "/ui/"
+    response = RedirectResponse(next_path, status_code=303)
+    response.headers["Cache-Control"] = "no-store"
+    _set_session_cookies(response, result["session"])
+    _clear_state_cookie(response)
+    return response
+
+
+# --- административный API этапа 3 (только root-токен; сессии сюда не ходят) ---
+
+def _auth_actor(ident: Identity) -> str:
+    if ident.legacy:
+        return "legacy-token"
+    if ident.token_id is not None:
+        return f"token:{int(ident.token_id)}"
+    return "session"
+
+
+def _admin_audit(con, request: Request, ident: Identity, kind: str, *,
+                 account_id: int | None = None, subject: str = "",
+                 detail: str = "", provider: str = "") -> None:
+    ip_hash, ua = _auth_meta(request)
+    auth.audit_event(
+        con, kind, account_id=account_id, actor_name=_auth_actor(ident),
+        provider=provider, subject=subject, detail=detail,
+        ip_hash=ip_hash, user_agent=ua)
+
+
+def _last_root_guard(con, target, *, new_status: str, new_is_root: bool) -> None:
+    """Не дать отключить/разжаловать последний активный root-аккаунт."""
+    was_active_root = (bool(target["is_root"]) and target["status"] == "active"
+                       and target["profile_status"] == "active")
+    will_be_active_root = (bool(new_is_root) and new_status == "active"
+                           and target["profile_status"] == "active")
+    if was_active_root and not will_be_active_root:
+        count = con.execute(
+            "SELECT count(*) AS c FROM platform_account a "
+            "JOIN platform_profile p ON p.slug=a.profile_slug "
+            "WHERE a.is_root=1 AND a.status='active' AND p.status='active'"
+        ).fetchone()["c"]
+        if int(count) <= 1:
+            raise HTTPException(
+                status_code=409,
+                detail="cannot disable or demote the last active root account")
+
+
+def _account_or_404(con, account_id: int):
+    row = auth.get_account(con, int(account_id))
+    if row is None:
+        raise HTTPException(status_code=404, detail="account not found")
+    return row
+
+
+@app.get("/platform/accounts", dependencies=[Depends(require_token)])
+def platform_list_accounts(
+        status: str = Query("", max_length=16),
+        query: str = Query("", max_length=128),
+        limit: int = Query(200, ge=1, le=500),
+        offset: int = Query(0, ge=0)):
+    _require_root_identity()
+    status_v = status.strip().lower()
+    if status_v and status_v not in ("active", "disabled"):
+        raise HTTPException(status_code=400, detail="status: active|disabled")
+    con = _control_conn()
+    try:
+        items = auth.list_accounts(
+            con, limit=limit, offset=offset, status=status_v, query=query)
+    finally:
+        con.close()
+    return {"ok": True, "items": items, "limit": limit, "offset": offset}
+
+
+@app.post("/platform/accounts", dependencies=[Depends(require_token)])
+async def platform_create_account(body: AccountCreateIn, request: Request):
+    ident = _require_root_identity()
+    con = _control_conn()
+    try:
+        try:
+            created = auth.create_account(
+                con, body.username, body.password or None,
+                email=body.email, display_name=body.display_name,
+                is_root=bool(body.is_root), root_source="local")
+        except auth.AuthError as exc:
+            msg = str(exc)
+            raise HTTPException(
+                status_code=409 if "already" in msg else 400, detail=msg)
+        except DB_ERRORS:
+            raise HTTPException(
+                status_code=409, detail="account or email already exists")
+    finally:
+        con.close()
+    try:
+        await asyncio.to_thread(_ensure_tenant_store, created["profile_tenant"])
+    except Exception as exc:
+        LOG.exception("platform account: tenant store init failed")
+        con = _control_conn()
+        try:
+            auth.delete_account(con, created["id"])
+        finally:
+            con.close()
+        raise HTTPException(
+            status_code=500,
+            detail=f"failed to initialize profile store: {type(exc).__name__}")
+    con = _control_conn()
+    try:
+        _admin_audit(
+            con, request, ident, "account_create",
+            account_id=created["id"], subject=created["username"], detail="api")
+    finally:
+        con.close()
+    return {"ok": True, "account": created}
+
+
+@app.get("/platform/accounts/{account_id}", dependencies=[Depends(require_token)])
+def platform_get_account(account_id: int):
+    _require_root_identity()
+    con = _control_conn()
+    try:
+        row = _account_or_404(con, account_id)
+        out = auth.account_dict(row)
+        out["identities"] = auth.identities_for_account(con, int(account_id))
+        return {"ok": True, "account": out}
+    finally:
+        con.close()
+
+
+@app.patch("/platform/accounts/{account_id}", dependencies=[Depends(require_token)])
+def platform_update_account(account_id: int, body: AccountPatchIn,
+                            request: Request):
+    ident = _require_root_identity()
+    con = _control_conn()
+    try:
+        target = _account_or_404(con, account_id)
+        changes: dict = {}
+        if body.display_name is not None:
+            changes["display_name"] = body.display_name
+        if body.email is not None:
+            changes["email"] = body.email
+        if body.status is not None:
+            status_v = body.status.strip().lower()
+            if status_v not in ("active", "disabled"):
+                raise HTTPException(status_code=400, detail="status: active|disabled")
+            changes["status"] = status_v
+        if body.is_root is not None:
+            changes["is_root"] = bool(body.is_root)
+        if not changes:
+            raise HTTPException(status_code=400, detail="no fields to update")
+        new_status = changes.get("status", target["status"])
+        new_is_root = changes.get("is_root", bool(target["is_root"]))
+        _last_root_guard(con, target, new_status=new_status,
+                         new_is_root=bool(new_is_root))
+        active_sessions = int(con.execute(
+            "SELECT count(*) AS c FROM platform_session "
+            "WHERE account_id=? AND revoked_at IS NULL",
+            (int(account_id),)).fetchone()["c"])
+        try:
+            old, new = auth.update_account(con, int(account_id), **changes)
+        except auth.AuthError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except DB_ERRORS:
+            raise HTTPException(
+                status_code=409, detail="account or email already exists")
+        if changes.get("status") is not None and new["status"] != old["status"]:
+            if new["status"] == "disabled":
+                _admin_audit(con, request, ident, "account_disable",
+                             account_id=int(account_id),
+                             subject=new["username"], detail="api")
+                if active_sessions:
+                    _admin_audit(
+                        con, request, ident, "session_revoke_all",
+                        account_id=int(account_id), subject=new["username"],
+                        detail=f"account_disabled;revoked={active_sessions}")
+            else:
+                _admin_audit(con, request, ident, "account_enable",
+                             account_id=int(account_id),
+                             subject=new["username"], detail="api")
+        if (changes.get("is_root") is not None
+                and bool(new["is_root"]) != bool(old["is_root"])):
+            _admin_audit(
+                con, request, ident,
+                "root_grant" if new["is_root"] else "root_revoke",
+                account_id=int(account_id), subject=new["username"], detail="api")
+        changed_fields = [k for k in ("display_name", "email") if k in changes]
+        if changed_fields:
+            _admin_audit(
+                con, request, ident, "account_update",
+                account_id=int(account_id), subject=new["username"],
+                detail=json.dumps({"fields": changed_fields}, ensure_ascii=False))
+        return {"ok": True, "account": auth.account_dict(new)}
+    finally:
+        con.close()
+
+
+@app.post("/platform/accounts/{account_id}/password",
+          dependencies=[Depends(require_token)])
+def platform_account_password(account_id: int, body: AccountPasswordIn,
+                              request: Request):
+    ident = _require_root_identity()
+    con = _control_conn()
+    try:
+        target = _account_or_404(con, account_id)
+        generated = False
+        password = body.password
+        if password is None or password == "":
+            password = auth.generate_password()
+            generated = True
+        try:
+            auth.set_account_password(
+                con, int(account_id), password, revoke_sessions=True)
+        except auth.AuthError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        _admin_audit(
+            con, request, ident, "password_reset",
+            account_id=int(account_id), subject=target["username"],
+            detail="generated" if generated else "provided")
+        out = {"ok": True, "generated": generated, "sessions_revoked": True}
+        if generated:
+            out["password"] = password
+        return _auth_json(out)
+    finally:
+        con.close()
+
+
+@app.get("/platform/accounts/{account_id}/identities",
+         dependencies=[Depends(require_token)])
+def platform_account_identities(account_id: int):
+    _require_root_identity()
+    con = _control_conn()
+    try:
+        _account_or_404(con, account_id)
+        return {"ok": True, "items": auth.identities_for_account(
+            con, int(account_id))}
+    finally:
+        con.close()
+
+
+@app.post("/platform/accounts/{account_id}/identities",
+          dependencies=[Depends(require_token)])
+def platform_account_link_identity(account_id: int, body: IdentityLinkIn,
+                                   request: Request):
+    ident = _require_root_identity()
+    con = _control_conn()
+    try:
+        _account_or_404(con, account_id)
+        try:
+            item = auth.link_identity(
+                con, int(account_id), body.provider, body.subject,
+                email=body.email, email_verified=bool(body.email_verified))
+        except auth.AuthError as exc:
+            msg = str(exc)
+            raise HTTPException(
+                status_code=409 if "already" in msg else 400, detail=msg)
+        except DB_ERRORS:
+            raise HTTPException(status_code=409, detail="identity already linked")
+        _admin_audit(
+            con, request, ident, "identity_link", account_id=int(account_id),
+            provider=item["provider"], subject=item["subject"], detail="api")
+        return {"ok": True, "identity": item}
+    finally:
+        con.close()
+
+
+@app.delete("/platform/accounts/{account_id}/identities/{identity_id}",
+            dependencies=[Depends(require_token)])
+def platform_account_unlink_identity(account_id: int, identity_id: int,
+                                     request: Request):
+    ident = _require_root_identity()
+    con = _control_conn()
+    try:
+        _account_or_404(con, account_id)
+        row = con.execute(
+            "SELECT provider, subject FROM platform_identity "
+            "WHERE id=? AND account_id=?",
+            (int(identity_id), int(account_id))).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="identity not found")
+        if not auth.unlink_identity(con, int(account_id), int(identity_id)):
+            raise HTTPException(status_code=404, detail="identity not found")
+        _admin_audit(
+            con, request, ident, "identity_unlink", account_id=int(account_id),
+            provider=row["provider"], subject=row["subject"], detail="api")
+        return {"ok": True, "unlinked": True}
+    finally:
+        con.close()
+
+
+@app.get("/platform/accounts/{account_id}/sessions",
+         dependencies=[Depends(require_token)])
+def platform_account_sessions(account_id: int):
+    _require_root_identity()
+    con = _control_conn()
+    try:
+        _account_or_404(con, account_id)
+        items = auth.list_sessions(con, int(account_id))
+        return {"ok": True, "items": items}
+    finally:
+        con.close()
+
+
+@app.delete("/platform/accounts/{account_id}/sessions",
+            dependencies=[Depends(require_token)])
+def platform_account_revoke_sessions(account_id: int, request: Request):
+    ident = _require_root_identity()
+    con = _control_conn()
+    try:
+        target = _account_or_404(con, account_id)
+        revoked = auth.revoke_all_sessions(con, int(account_id))
+        _admin_audit(
+            con, request, ident, "session_revoke_all",
+            account_id=int(account_id), subject=target["username"],
+            detail=f"api;revoked={revoked}")
+        return {"ok": True, "revoked": revoked}
+    finally:
+        con.close()
+
+
+@app.delete("/platform/accounts/{account_id}/sessions/{session_id}",
+            dependencies=[Depends(require_token)])
+def platform_account_revoke_session(account_id: int, session_id: int,
+                                     request: Request):
+    ident = _require_root_identity()
+    con = _control_conn()
+    try:
+        target = _account_or_404(con, account_id)
+        ok = auth.revoke_session(
+            con, int(session_id), account_id=int(account_id))
+        if not ok:
+            raise HTTPException(status_code=404, detail="session not found")
+        _admin_audit(
+            con, request, ident, "session_revoke",
+            account_id=int(account_id), subject=target["username"],
+            detail=f"api;session={int(session_id)}")
+        return {"ok": True, "revoked": True}
+    finally:
+        con.close()
+
+
+@app.get("/platform/auth/events", dependencies=[Depends(require_token)])
+def platform_auth_events(
+        limit: int = Query(100, ge=1, le=500),
+        kind: str = Query("", max_length=48),
+        account_id: int | None = Query(None, ge=1),
+        before_id: int | None = Query(None, ge=1),
+        provider: str = Query("", max_length=32)):
+    _require_root_identity()
+    if kind and not re.fullmatch(r"[a-z0-9_]{1,48}", kind):
+        raise HTTPException(status_code=400, detail="invalid kind")
+    provider_v = provider.strip().lower()
+    if provider_v and not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,31}", provider_v):
+        raise HTTPException(status_code=400, detail="invalid provider")
+    con = _control_conn()
+    try:
+        items = auth.list_events(
+            con, limit=limit, kind=kind, account_id=account_id,
+            before_id=before_id, provider=provider_v)
+    finally:
+        con.close()
+    return {"ok": True, "items": items, "limit": limit}
+
+
+@app.get("/platform/group-map", dependencies=[Depends(require_token)])
+def platform_list_group_map(provider: str = Query("", max_length=32)):
+    _require_root_identity()
+    con = _control_conn()
+    try:
+        try:
+            items = auth.list_group_maps(con, provider.strip().lower())
+        except auth.AuthError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"ok": True, "items": items}
+    finally:
+        con.close()
+
+
+@app.post("/platform/group-map", dependencies=[Depends(require_token)])
+def platform_create_group_map(body: GroupMapIn, request: Request):
+    ident = _require_root_identity()
+    team = body.team_slug.strip().lower()
+    con = _control_conn()
+    try:
+        if team and not con.execute(
+                "SELECT 1 FROM platform_team WHERE slug=?", (team,)).fetchone():
+            raise HTTPException(status_code=404, detail="team not found")
+        try:
+            item = auth.create_group_map(
+                con, body.provider, body.group_name, team, body.role,
+                bool(body.grant_root), bool(body.enabled))
+        except auth.AuthError as exc:
+            msg = str(exc)
+            raise HTTPException(
+                status_code=409 if "already exists" in msg else 400, detail=msg)
+        except DB_ERRORS:
+            raise HTTPException(status_code=409, detail="group map already exists")
+        _admin_audit(
+            con, request, ident, "group_map_create", provider=item["provider"],
+            subject=item["group_name"], detail=json.dumps({
+                "team": item["team_slug"], "role": item["role"],
+                "grant_root": item["grant_root"], "enabled": item["enabled"],
+            }, ensure_ascii=False))
+        return {"ok": True, "item": item}
+    finally:
+        con.close()
+
+
+@app.patch("/platform/group-map/{map_id}", dependencies=[Depends(require_token)])
+def platform_update_group_map(map_id: int, body: GroupMapPatchIn,
+                              request: Request):
+    ident = _require_root_identity()
+    con = _control_conn()
+    try:
+        current = auth.get_group_map(con, int(map_id))
+        if not current:
+            raise HTTPException(status_code=404, detail="group map not found")
+        changes: dict = {}
+        if body.group_name is not None:
+            changes["group_name"] = body.group_name
+        if body.team_slug is not None:
+            changes["team_slug"] = body.team_slug.strip().lower()
+        if body.role is not None:
+            changes["role"] = body.role
+        if body.grant_root is not None:
+            changes["grant_root"] = bool(body.grant_root)
+        if body.enabled is not None:
+            changes["enabled"] = bool(body.enabled)
+        if not changes:
+            raise HTTPException(status_code=400, detail="no fields to update")
+        new_team = str(changes.get("team_slug", current["team_slug"])).strip().lower()
+        if new_team and not con.execute(
+                "SELECT 1 FROM platform_team WHERE slug=?", (new_team,)).fetchone():
+            raise HTTPException(status_code=404, detail="team not found")
+        try:
+            item = auth.update_group_map(con, int(map_id), **changes)
+        except auth.AuthError as exc:
+            msg = str(exc)
+            if "not found" in msg:
+                raise HTTPException(status_code=404, detail=msg)
+            raise HTTPException(
+                status_code=409 if "already exists" in msg else 400, detail=msg)
+        except DB_ERRORS:
+            raise HTTPException(status_code=409, detail="group map already exists")
+        _admin_audit(
+            con, request, ident, "group_map_update", provider=item["provider"],
+            subject=item["group_name"], detail=json.dumps({
+                "fields": sorted(changes.keys()),
+                "team": item["team_slug"], "role": item["role"],
+                "grant_root": item["grant_root"], "enabled": item["enabled"],
+            }, ensure_ascii=False))
+        return {"ok": True, "item": item}
+    finally:
+        con.close()
+
+
+@app.delete("/platform/group-map/{map_id}", dependencies=[Depends(require_token)])
+def platform_delete_group_map(map_id: int, request: Request):
+    ident = _require_root_identity()
+    con = _control_conn()
+    try:
+        current = auth.get_group_map(con, int(map_id))
+        if not current:
+            raise HTTPException(status_code=404, detail="group map not found")
+        deleted = auth.delete_group_map(con, int(map_id))
+        if not deleted:
+            raise HTTPException(status_code=404, detail="group map not found")
+        _admin_audit(
+            con, request, ident, "group_map_delete",
+            provider=current["provider"], subject=current["group_name"],
+            detail=json.dumps({"team": current["team_slug"]},
+                              ensure_ascii=False))
+        return {"ok": True, "deleted": True}
     finally:
         con.close()
