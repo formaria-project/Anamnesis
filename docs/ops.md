@@ -34,6 +34,8 @@ ANAMNESIS_MAX_BATCH_ITEMS=1000
 # Ограничитель частоты: запросов на токен за окно, секунд; 0 — выключить
 ANAMNESIS_RATE_LIMIT=300
 ANAMNESIS_RATE_WINDOW=60
+# TTL аренды задачи (claim) в трекере, секунд: 30..604800
+ANAMNESIS_WORK_CLAIM_TTL=3600
 # ANAMNESIS_RERANK_URL=http://127.0.0.1:8083/rerank
 ```
 
@@ -683,7 +685,9 @@ SQLite job остаётся отдельным. PostgreSQL-тесты рассч
 [postgres.md](postgres.md#бэкапы-и-восстановление)).
 Для этапа 3: `SELECT value FROM meta WHERE key='pg_schema_version'` (`4`) и
 шесть таблиц входа в `public` (список — в
-[postgres.md](postgres.md#бэкапы-и-восстановление)).
+[postgres.md](postgres.md#бэкапы-и-восстановление)). Для этапа 4:
+`pg_schema_version` = `5` и семь таблиц `work_*` в каждой схеме store (список —
+в [postgres.md](postgres.md) и [work.md](work.md)).
 
 ## Аутентификация, аккаунты и OIDC (этап 3)
 
@@ -903,3 +907,78 @@ SELECT count(*) FROM information_schema.tables
 аддитивности v4, но `/ui` и API входа в старом коде отсутствуют; полный откат
 схемы — восстановление дампа. Подробности — [update.md](update.md) и
 [postgres.md](postgres.md).
+
+## Задачи, сессии и журнал процесса (этап 4)
+
+**Что включается.** Маршруты `/work/*` и MCP-инструменты `work_*` доступны
+сразу после обновления кода; отдельного флага включения, сервиса, воркера или
+новых Python-зависимостей нет. Данные живут в каждом store (личном профиле,
+команде, именованном тенанте, `default`) и изолированы так же, как факты;
+полный контракт — [work.md](work.md). HTML-страниц `/ui` для трекера в этапе 4
+нет (они на этапе 5).
+
+**TTL claim (`ANAMNESIS_WORK_CLAIM_TTL`).** Переменная читается процессом в
+момент `POST /work/tasks/{id}/claim`, если клиент не передал `ttl_seconds`;
+по умолчанию `3600` секунд (1 час), допустимый диапазон — 30…604800 (7 суток).
+Значение не кешируется при старте, но окружение процесса задаётся при запуске:
+правка env-файла без перезапуска на работающий процесс не влияет. Каждый
+HTTP-процесс читает окружение сам, поэтому при нескольких процессах задайте
+переменную в общем `EnvironmentFile`. Значение вне диапазона даёт `400` на
+claim; нечисловая строка трактуется как `3600` с фактическим значением по
+умолчанию. Явный `ttl_seconds` в теле запроса (30…604800) важнее переменной;
+значение вне диапазона отклоняется схемой (`422`).
+
+Истечение аренды **ленивое**: фонового задания, которое снимает claim или
+меняет статус задачи, нет. По истечении срока задача перестаёт считаться
+занятой (`claim_expired=true`, снова `ready`), а `claimed_by` остаётся в
+строке до release, нового claim или перехвата. Это не утечка и не очередь:
+освобождать истёкшие claim вручную не требуется. `force=true` в claim/release
+при активном чужом claim доступен только эффективному `admin`; без `force`
+чужой активный claim даёт `409`, истёкший можно перехватить.
+
+**Миграция PostgreSQL v5.** Перед обновлением сделайте `pg_dump` (см.
+[update.md](update.md#1-зафиксировать-версию-и-сделать-бэкап-postgresql)).
+Новый код при старте применяет `_pg_migrate_schema_v5` к `public` (схемы
+`tenant_*` — при первом обращении к store): создаёт 7 таблиц `work_*` и 20
+индексов, не меняя существующие данные; миграция идемпотентна, повторный запуск
+ничего не делает. После успешного применения `meta.pg_schema_version`
+становится `'5'`. Проверка:
+
+```sql
+SELECT value FROM meta WHERE key = 'pg_schema_version';   -- 5
+SELECT count(*) FROM information_schema.tables
+ WHERE table_schema = 'public'
+   AND table_name IN ('work_project','work_task','work_dependency',
+                      'work_session','work_task_session','work_event',
+                      'work_fact_link');                   -- 7
+SELECT count(*) FROM information_schema.tables
+ WHERE table_schema = 'public'
+   AND table_name LIKE 'work\_%' AND table_type = 'BASE TABLE'; -- 7
+```
+
+Типы (`BIGINT IDENTITY`, `TIMESTAMPTZ`, `JSONB`), FK/CHECK, индексы и миграцию
+v4→v5 проверяет
+`tests/test_postgres_backend.py::test_pg_schema_v5_work_tables_indexes_and_migration`
+на отдельной одноразовой БД (`ANAMNESIS_BACKEND=postgres`,
+`ANAMNESIS_TEST_PG_DSN`). SQLite дополнительных действий не требует: таблицы
+`work_*` создаются из `SCHEMA` при старте/инициализации store; `_migrate()` их
+не добавляет (старые базы получают их через `CREATE TABLE IF NOT EXISTS` в
+`SCHEMA`). После старта проверьте `/health` и, например, `GET /work/stats`.
+
+**Бэкап, откат, эксплуатация.** Отдельного бэкапа трекера нет: данные входят в
+общий снимок SQLite (`*.db` в `ANAMNESIS_TENANT_DIR` + `ANAMNESIS_DB`) или в
+`pg_dump` всех схем. При откате кода старые версии просто не знают `/work/*`;
+таблицы остаются в базе (v5 аддитивна), поэтому откат кода безопасен, полный
+откат схемы — восстановление дампа. Физического удаления задач, проектов и
+сессий через API нет: `DELETE` проекта/задачи — архивация, журнал append-only;
+роста «мусора» от этого не больше, чем от обычных фактов, но при необходимости
+учитывайте объём событий и связей в `work/stats`. Для проверки на SQLite без
+PostgreSQL:
+
+```bash
+.venv/bin/python -m pytest -q tests/test_work.py tests/test_mcp_new_tools.py tests/test_sdk.py
+node sdk/javascript/test.mjs
+```
+
+AI-автоизвлечения задач из диалога и автоматических summary-фактов по
+завершении нет; всё создаётся явными `/work/*`-запросами (MCP/SDK/HTTP).

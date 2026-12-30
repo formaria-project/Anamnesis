@@ -68,6 +68,7 @@ API-токенах; см. раздел «Вход в веб-консоль». AP
 | GET/PUT/DELETE | `/memfs/file`, `/memfs/tree`, `/memfs/history`, `/memfs/diff`, `/memfs/search` | MemFS: markdown-документы, ревизии, diff, поиск по блокам — [memfs.md](memfs.md) |
 | POST | `/memfs/rollback`, `/memfs/import` | rollback ревизии; импорт markdown/zip/tar (import — admin) |
 | GET | `/memfs/export` | json / tar / tar.gz / zip / git-bare-tar |
+| GET/POST/PATCH/DELETE | `/work/*` | задачи, проекты, зависимости, claim, журнал событий, сессии и связи с фактами этапа 4 — [work.md](work.md) |
 | GET/POST/DELETE | `/ui/auth/*` | JSON-API входа этапа 3: методы, локальный вход, сессия, сессии, пароль, OIDC — [auth.md](auth.md) |
 | GET/POST/PATCH/DELETE | `/platform/accounts*` | root-токен: аккаунты, identity, сброс пароля, сессии |
 | GET | `/platform/auth/events` | root-токен: аудит входов и административных действий |
@@ -2006,6 +2007,45 @@ sha256; открытый токен возвращается один раз п�
   лидер (advisory lock в PostgreSQL, lock-файл в SQLite), остальные ждут и
   подхватывают роль после его ухода. Коннекторы/SDK см.
   [sdk/README.md](../sdk/README.md).
+
+## Задачи, сессии и журнал процесса (этап 4)
+
+Полный контракт — [work.md](work.md). Трекер живёт в **текущем store** запроса:
+без `X-Context-Team` — в личном/`default`, с заголовком — в общем store команды
+`t_<team>`. У каждого store свои `work_*` и независимые id; данные не
+смешиваются с control plane (`platform_*`), а задачи/проекты/сессии/события/
+связи с фактами хранятся в тех же SQLite-файлах или схемах PostgreSQL, что и
+остальные данные store (SQLite — 7 таблиц, PostgreSQL — схема v5; см.
+[storage.md](storage.md) и [postgres.md](postgres.md)).
+
+Все `/work/*` требуют токен (`X-Context-Token`/`Bearer`); `GET` — scope `read`,
+изменяющие `POST`/`PATCH`/`DELETE` — `write`. В команде роль участника
+пересекается со скоупами токена. Дополнительно владелец записи
+(`created_by == actor.id`) или эффективный `admin` нужен для смены статуса
+проекта, его архивации и архивации/восстановления задачи; `force` в
+claim/release — только `admin`. `owner_profile_slug` и `assignee_agent` — метки,
+а не права. Подробнее — [teamwork.md](teamwork.md).
+
+| Группа | Маршруты | Назначение |
+|---|---|---|
+| Проекты | `GET/POST /work/projects`, `GET/PATCH/DELETE /work/projects/{key}`, `GET /work/projects/{key}/events` | доски в store; архив без физического удаления; `DELETE` = архивация, вернуть — `PATCH {status:"active"}` |
+| Задачи | `GET/POST /work/tasks`, `GET /work/ready`, `GET/PATCH/DELETE /work/tasks/{id}`, `POST /work/tasks/{id}/restore` | список с фильтрами, готовые задачи, создание/правка, архив/восстановление |
+| Claim | `POST /work/tasks/{id}/claim`, `POST /work/tasks/{id}/release` | аренда агентом с TTL (`ANAMNESIS_WORK_CLAIM_TTL`, по умолчанию 3600 с) |
+| Зависимости | `GET/POST /work/tasks/{id}/dependencies`, `DELETE /work/tasks/{id}/dependencies/{depends_on_id}` | `blocks`/`relates`/`duplicates`/`supersedes`; только `blocks` блокирует |
+| События | `GET /work/tasks/{id}/events`, `POST /work/tasks/{id}/events`, `GET /work/events`, `GET /work/events/{id}` | append-only журнал; `before_id`-пагинация; `completed`/`cancelled`/`blocked` идемпотентны |
+| Сессии | `GET/POST /work/sessions`, `GET/PATCH /work/sessions/{episode_id}`, `GET/POST /work/tasks/{id}/sessions`, `DELETE /work/tasks/{id}/sessions/{episode_id}` | карточка сессии и связь задача↔сессия (`primary`/`supporting`) |
+| Факты | `GET/POST /work/tasks/{id}/facts`, `DELETE /work/tasks/{id}/facts/{fact_id}`, `GET/POST /work/events/{id}/facts`, `DELETE /work/events/{id}/facts/{fact_id}` | ссылки на факты того же store без копирования текста |
+| Сводка | `GET /work/stats` | счётчики задач/проектов/сессий/событий/связей |
+
+Задача несёт `version`; изменяющие операции над ней принимают `version` в теле
+или query и/или `If-Match` и при расхождении отвечают `409`. Ошибки — обычный
+`{"detail": "…"}` (`400`/`401`/`403`/`404`/`409`), ошибки схемы — `422`;
+подробности и точные списки полей/ответов — в [work.md](work.md). MCP:
+`work_ready`, `work_create`, `work_update`, `work_checkpoint`,
+`work_link_session`; SDK: 37 методов `work_*` в Python и `work*` (плюс
+snake_case-алиасы) в JavaScript — [sdk/README.md](../sdk/README.md). HTML-страниц
+`/ui` для задач пока нет (этап 5), автоматического извлечения задач из чата и
+создания summary-фактов при завершении тоже нет.
 
 ## Профиль и таймлайн
 

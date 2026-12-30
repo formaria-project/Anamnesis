@@ -203,3 +203,64 @@ def test_call_url_encodes_repeated_tags_and_metadata(monkeypatch):
     assert "metadata.env=%22prod%22" in url, url
     assert "metadata.n=5" in url, url
     assert "q=x+y" in url or "q=x%20y" in url, url
+
+
+def test_work_mcp_tools_advertised():
+    tools = {t["name"]: t for t in mcp.TOOLS}
+    assert {"work_ready", "work_create", "work_update", "work_checkpoint",
+            "work_link_session"} <= set(tools)
+    assert tools["work_ready"]["inputSchema"]["properties"]["project"]
+    assert "title" in tools["work_create"]["inputSchema"]["required"]
+    assert "task_id" in tools["work_update"]["inputSchema"]["required"]
+    assert tools["work_checkpoint"]["inputSchema"]["properties"]["data"]["type"] == "object"
+    assert tools["work_link_session"]["inputSchema"]["properties"]["role"]["enum"] == [
+        "primary", "supporting"]
+
+
+def test_work_mcp_tools_dispatch(monkeypatch):
+    calls = []
+
+    def fake(method, path, body=None, params=None):
+        calls.append((method, path, body, params))
+        return {"ok": True, "items": [], "task": {"id": 1}}
+
+    monkeypatch.setattr(mcp, "_call", fake)
+    mcp._dispatch("work_ready", {"project": "alpha", "kind": "task",
+                                 "assignee_agent": "", "agent_id": "agent-1",
+                                 "parent_id": 3, "limit": 5, "offset": 2})
+    assert calls[-1] == ("GET", "/work/ready", None, {
+        "project": "alpha", "kind": "task", "agent_id": "agent-1",
+        "parent_id": 3, "limit": 5, "offset": 2})
+    mcp._dispatch("work_create", {"project": "alpha", "title": "Сделать",
+                                  "kind": "bug", "priority": 7,
+                                  "unknown": "ignored"})
+    assert calls[-1][0:2] == ("POST", "/work/tasks")
+    assert calls[-1][2] == {"project": "alpha", "kind": "bug",
+                            "title": "Сделать", "priority": 7}
+    with pytest.raises(ValueError):
+        mcp._dispatch("work_create", {"project": "alpha"})
+    mcp._dispatch("work_update", {"task_id": 4, "title": "Новое",
+                                  "parent_id": None, "version": 2,
+                                  "unknown": "ignored"})
+    assert calls[-1] == ("PATCH", "/work/tasks/4", {
+        "parent_id": None, "title": "Новое", "version": 2}, None)
+    with pytest.raises(ValueError):
+        mcp._dispatch("work_update", {"title": "x"})
+    mcp._dispatch("work_checkpoint", {
+        "task_id": 4, "body": "Проверено", "data": {"note": "x"},
+        "current": 2, "total": 5, "episode_id": "ep-7", "version": 3})
+    assert calls[-1] == ("POST", "/work/tasks/4/events", {
+        "kind": "checkpoint", "body": "Проверено", "episode_id": "ep-7",
+        "version": 3, "data": {"note": "x", "current": 2, "total": 5}}, None)
+    mcp._dispatch("work_checkpoint", {"task_id": 4, "kind": "progress"})
+    assert calls[-1][2] == {"kind": "progress"}
+    mcp._dispatch("work_link_session", {
+        "task_id": 4, "episode_id": "ep-7", "role": "supporting",
+        "agent_id": "agent-1", "title": "Сессия", "version": 3})
+    assert calls[-1] == ("POST", "/work/tasks/4/sessions", {
+        "episode_id": "ep-7", "role": "supporting", "agent_id": "agent-1",
+        "title": "Сессия", "version": 3}, None)
+    with pytest.raises(ValueError):
+        mcp._dispatch("work_link_session", {"task_id": 4})
+    with pytest.raises(ValueError):
+        mcp._dispatch("work_checkpoint", {"task_id": 4, "data": []})

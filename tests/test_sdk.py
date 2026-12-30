@@ -950,6 +950,248 @@ def test_transport_anamnesis_error_is_not_rewrapped():
     assert info.value is original
 
 
+def test_work_task_tracker_methods():
+    ok = json_response({"ok": True, "items": []})
+    client, tr = make_client(*([ok] * 50))
+
+    client.work_stats()
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == ("GET", "/work/stats")
+
+    client.work_projects(status="active", include_archived=True,
+                         limit=7, offset=3)
+    last = tr.calls[-1]
+    assert last["method"] == "GET" and path_of(last["url"]) == "/work/projects"
+    assert query_of(last["url"]) == {
+        "status": "active", "include_archived": "true", "limit": "7",
+        "offset": "3"}
+
+    client.work_project_create("alpha", name="Alpha", description="Desc")
+    last = tr.calls[-1]
+    assert last["method"] == "POST" and path_of(last["url"]) == "/work/projects"
+    assert last["body"] == {"key": "alpha", "name": "Alpha",
+                            "description": "Desc"}
+
+    client.work_project("my key")
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == (
+        "GET", "/work/projects/my%20key")
+
+    client.work_project_update("alpha", name="New", status=_sdk._NOTHING)
+    last = tr.calls[-1]
+    assert last["method"] == "PATCH"
+    assert path_of(last["url"]) == "/work/projects/alpha"
+    assert last["body"] == {"name": "New"}
+
+    client.work_project_archive("alpha")
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == (
+        "DELETE", "/work/projects/alpha")
+
+    client.work_project_events("alpha", kind="created", actor_id="account:1",
+                               limit=5, before_id=9, order="asc")
+    last = tr.calls[-1]
+    assert last["method"] == "GET"
+    assert path_of(last["url"]) == "/work/projects/alpha/events"
+    assert query_of(last["url"]) == {
+        "kind": "created", "actor_id": "account:1", "limit": "5",
+        "before_id": "9", "order": "asc"}
+
+    client.work_ready(project="alpha", kind="task", assignee_agent="bot",
+                      agent_id="agent:1", owner_profile_slug="ed",
+                      episode_id="ep-1", parent_id=4, limit=5, offset=2)
+    last = tr.calls[-1]
+    assert last["method"] == "GET" and path_of(last["url"]) == "/work/ready"
+    assert query_of(last["url"]) == {
+        "project": "alpha", "kind": "task", "assignee_agent": "bot",
+        "agent_id": "agent:1", "owner_profile_slug": "ed",
+        "episode_id": "ep-1", "parent_id": "4", "limit": "5", "offset": "2"}
+
+    client.work_tasks(project="alpha", status="pending", kind="bug",
+                      ready=True, blocked=False, assignee_agent="bot",
+                      agent_id="agent:1", owner_profile_slug="ed",
+                      episode_id="ep-1", parent_id=4, project_id=2,
+                      include_archived=True, limit=5, offset=2,
+                      order="ready")
+    last = tr.calls[-1]
+    assert last["method"] == "GET" and path_of(last["url"]) == "/work/tasks"
+    assert query_of(last["url"]) == {
+        "project": "alpha", "status": "pending", "kind": "bug",
+        "ready": "true", "blocked": "false", "assignee_agent": "bot",
+        "agent_id": "agent:1", "owner_profile_slug": "ed",
+        "episode_id": "ep-1", "parent_id": "4", "project_id": "2",
+        "include_archived": "true", "limit": "5", "offset": "2",
+        "order": "ready"}
+
+    client.work_task_create("Fix", "alpha", project_id=2, kind="bug",
+                            priority=5, parent_id=None)
+    last = tr.calls[-1]
+    assert last["method"] == "POST" and path_of(last["url"]) == "/work/tasks"
+    assert last["body"] == {"title": "Fix", "project": "alpha",
+                            "project_id": 2, "kind": "bug", "priority": 5}
+
+    client.work_task(3)
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == ("GET", "/work/tasks/3")
+
+    client.work_task_update(3, title="New", status="active",
+                            parent_id=None, version=2)
+    last = tr.calls[-1]
+    assert last["method"] == "PATCH"
+    assert path_of(last["url"]) == "/work/tasks/3"
+    assert last["body"] == {"title": "New", "status": "active",
+                            "parent_id": None, "version": 2}
+
+    client.work_task_archive(3, version=2)
+    last = tr.calls[-1]
+    assert last["method"] == "DELETE"
+    assert path_of(last["url"]) == "/work/tasks/3"
+    assert query_of(last["url"]) == {"version": "2"}
+    client.work_task_archive(3)
+    assert query_of(tr.calls[-1]["url"]) == {}
+
+    client.work_task_restore(3, version=4)
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == (
+        "POST", "/work/tasks/3/restore")
+    assert last["body"] == {"version": 4}
+    client.work_task_restore(3)
+    assert tr.calls[-1]["body"] is None
+
+    client.work_claim(3, "agent-1", ttl_seconds=120, force=True, version=2)
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == (
+        "POST", "/work/tasks/3/claim")
+    assert last["body"] == {"agent": "agent-1", "force": True,
+                            "ttl_seconds": 120, "version": 2}
+    client.work_release(3, "agent-1", version=2)
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == (
+        "POST", "/work/tasks/3/release")
+    assert last["body"] == {"agent": "agent-1", "force": False, "version": 2}
+
+    client.work_events(task_id=3, project="alpha", project_id=2,
+                       episode_id="ep-1", kind="progress",
+                       actor_id="agent:1", limit=10, before_id=11,
+                       order="asc")
+    last = tr.calls[-1]
+    assert last["method"] == "GET" and path_of(last["url"]) == "/work/events"
+    assert query_of(last["url"]) == {
+        "task_id": "3", "project": "alpha", "project_id": "2",
+        "episode_id": "ep-1", "kind": "progress", "actor_id": "agent:1",
+        "limit": "10", "before_id": "11", "order": "asc"}
+
+    client.work_event(8)
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == (
+        "GET", "/work/events/8")
+
+    client.work_task_events(3, kind="checkpoint", actor_id="agent:1",
+                            limit=5, before_id=7, order="asc")
+    last = tr.calls[-1]
+    assert last["method"] == "GET"
+    assert path_of(last["url"]) == "/work/tasks/3/events"
+    assert query_of(last["url"]) == {
+        "kind": "checkpoint", "actor_id": "agent:1", "limit": "5",
+        "before_id": "7", "order": "asc"}
+
+    client.work_task_event_add(3, "checkpoint", body="Done",
+                               data={"current": 1, "total": 2},
+                               episode_id="ep-1", version=2)
+    last = tr.calls[-1]
+    assert last["method"] == "POST"
+    assert path_of(last["url"]) == "/work/tasks/3/events"
+    assert last["body"] == {"kind": "checkpoint", "body": "Done",
+                            "data": {"current": 1, "total": 2},
+                            "episode_id": "ep-1", "version": 2}
+    client.work_checkpoint(3, body="p", data={"note": "x"})
+    last = tr.calls[-1]
+    assert last["body"] == {"kind": "checkpoint", "body": "p",
+                            "data": {"note": "x"}}
+    client.work_checkpoint(3, kind="progress", data={"current": 1,
+                                                     "total": 3})
+    assert tr.calls[-1]["body"] == {"kind": "progress",
+                                    "data": {"current": 1, "total": 3}}
+    client.work_task_event_add(3, "blocked")
+    assert tr.calls[-1]["body"] == {"kind": "blocked"}
+
+    client.work_dependencies(3)
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == (
+        "GET", "/work/tasks/3/dependencies")
+    client.work_dependency_add(3, 4, relation="relates")
+    last = tr.calls[-1]
+    assert last["method"] == "POST"
+    assert last["body"] == {"depends_on": 4, "relation": "relates"}
+    client.work_dependency_remove(3, 4, relation="relates")
+    last = tr.calls[-1]
+    assert last["method"] == "DELETE"
+    assert path_of(last["url"]) == "/work/tasks/3/dependencies/4"
+    assert query_of(last["url"]) == {"relation": "relates"}
+
+    client.work_task_sessions(3)
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == (
+        "GET", "/work/tasks/3/sessions")
+    client.work_link_session(3, "ep-1", role="supporting", agent_id="a",
+                             title="T", version=2)
+    last = tr.calls[-1]
+    assert last["method"] == "POST"
+    assert last["body"] == {"episode_id": "ep-1", "role": "supporting",
+                            "agent_id": "a", "title": "T", "version": 2}
+    client.work_unlink_session(3, "ep-1", version=2)
+    last = tr.calls[-1]
+    assert last["method"] == "DELETE"
+    assert path_of(last["url"]) == "/work/tasks/3/sessions/ep-1"
+    assert query_of(last["url"]) == {"version": "2"}
+    client.work_task_facts(3)
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == (
+        "GET", "/work/tasks/3/facts")
+    client.work_task_fact_link(3, 7)
+    last = tr.calls[-1]
+    assert last["body"] == {"fact_id": 7}
+    client.work_task_fact_unlink(3, 7)
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == (
+        "DELETE", "/work/tasks/3/facts/7")
+
+    client.work_sessions(agent_id="a", status="active", limit=5, offset=1)
+    last = tr.calls[-1]
+    assert last["method"] == "GET" and path_of(last["url"]) == "/work/sessions"
+    assert query_of(last["url"]) == {
+        "agent_id": "a", "status": "active", "limit": "5", "offset": "1"}
+    client.work_session_create("ep-1", agent_id="a", title="T",
+                               status="ended")
+    last = tr.calls[-1]
+    assert last["method"] == "POST" and path_of(last["url"]) == "/work/sessions"
+    assert last["body"] == {"episode_id": "ep-1", "status": "ended",
+                            "agent_id": "a", "title": "T"}
+    client.work_session_create("ep-1")
+    assert tr.calls[-1]["body"] == {"episode_id": "ep-1", "status": "active"}
+    client.work_session("ep-1")
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == (
+        "GET", "/work/sessions/ep-1")
+    client.work_session_update("ep-1", title="New", status="ended")
+    last = tr.calls[-1]
+    assert last["method"] == "PATCH"
+    assert last["body"] == {"title": "New", "status": "ended"}
+    client.work_event_facts(8)
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == (
+        "GET", "/work/events/8/facts")
+    client.work_event_fact_link(8, 7)
+    last = tr.calls[-1]
+    assert last["method"] == "POST"
+    assert path_of(last["url"]) == "/work/events/8/facts"
+    assert last["body"] == {"fact_id": 7}
+    client.work_event_fact_unlink(8, 7)
+    last = tr.calls[-1]
+    assert (last["method"], path_of(last["url"])) == (
+        "DELETE", "/work/events/8/facts/7")
+
+
 # --- транспорт по умолчанию (urllib), без реальной сети --------------------
 
 

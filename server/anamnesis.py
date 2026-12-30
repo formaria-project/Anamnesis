@@ -33,10 +33,11 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 import auth
 import auth_oidc
+import work
 from auth_oidc import OidcError
 from llm_consolidator import (
     ChatClient as LLMChatClient,
@@ -147,6 +148,7 @@ class Identity(NamedTuple):
     team: str = ""
     store_tenant: str = ""
     token_role: str = ""
+    token_name: str = ""
 
     def can(self, scope: str) -> bool:
         return scope in self.scopes
@@ -672,6 +674,146 @@ CREATE TABLE IF NOT EXISTS platform_group_map(
 );
 CREATE INDEX IF NOT EXISTS ix_platform_group_map_provider
   ON platform_group_map(provider, group_name);
+-- Этап 4. Задачи, сессии и журнал процесса. Хранятся в текущем store
+-- (профиль или команда), а не в control plane: у каждого физического
+-- хранилища свои work_*. События только добавляются; статус/прогресс —
+-- материализованные поля, а version служит оптимистической блокировкой.
+CREATE TABLE IF NOT EXISTS work_project(
+  id INTEGER PRIMARY KEY,
+  key TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived')),
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_work_project_status ON work_project(status, id);
+CREATE TABLE IF NOT EXISTS work_task(
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL,
+  parent_id INTEGER,
+  kind TEXT NOT NULL DEFAULT 'task'
+    CHECK(kind IN ('goal','task','bug','idea')),
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  acceptance TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK(status IN ('pending','active','blocked','paused','done','cancelled')),
+  priority INTEGER NOT NULL DEFAULT 0 CHECK(priority BETWEEN 0 AND 100),
+  stage TEXT NOT NULL DEFAULT '',
+  owner_profile_slug TEXT NOT NULL DEFAULT '',
+  assignee_agent TEXT NOT NULL DEFAULT '',
+  claimed_by TEXT NOT NULL DEFAULT '',
+  claim_expires_at TEXT,
+  progress_current INTEGER NOT NULL DEFAULT 0 CHECK(progress_current >= 0),
+  progress_total INTEGER NOT NULL DEFAULT 0 CHECK(progress_total >= 0),
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  archived_at TEXT,
+  version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1),
+  CHECK(progress_total = 0 OR progress_current <= progress_total),
+  CHECK(progress_total > 0 OR progress_current = 0)
+);
+CREATE INDEX IF NOT EXISTS ix_work_task_project
+  ON work_task(project_id, status, id);
+CREATE INDEX IF NOT EXISTS ix_work_task_parent
+  ON work_task(parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_work_task_assignee
+  ON work_task(assignee_agent, id) WHERE assignee_agent <> '';
+CREATE INDEX IF NOT EXISTS ix_work_task_claimed
+  ON work_task(claimed_by, id) WHERE claimed_by <> '';
+CREATE INDEX IF NOT EXISTS ix_work_task_claim
+  ON work_task(claim_expires_at) WHERE claim_expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_work_task_archived
+  ON work_task(archived_at) WHERE archived_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS work_dependency(
+  task_id INTEGER NOT NULL,
+  depends_on_id INTEGER NOT NULL,
+  relation TEXT NOT NULL DEFAULT 'blocks'
+    CHECK(relation IN ('blocks','relates','duplicates','supersedes')),
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(task_id, depends_on_id, relation),
+  CHECK(task_id <> depends_on_id)
+);
+CREATE INDEX IF NOT EXISTS ix_work_dependency_depends
+  ON work_dependency(depends_on_id, relation, task_id);
+CREATE TABLE IF NOT EXISTS work_session(
+  id INTEGER PRIMARY KEY,
+  episode_id TEXT NOT NULL UNIQUE,
+  agent_id TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK(status IN ('active','paused','ended')),
+  started_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  ended_at TEXT,
+  created_by TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_work_session_agent
+  ON work_session(agent_id, last_seen_at);
+CREATE INDEX IF NOT EXISTS ix_work_session_status
+  ON work_session(status, last_seen_at);
+CREATE TABLE IF NOT EXISTS work_task_session(
+  task_id INTEGER NOT NULL,
+  episode_id TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'primary'
+    CHECK(role IN ('primary','supporting')),
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(task_id, episode_id)
+);
+-- У задачи не больше одной основной сессии; при привязке новой primary
+-- прежняя становится supporting (см. server/work.py).
+CREATE UNIQUE INDEX IF NOT EXISTS ux_work_task_session_primary
+  ON work_task_session(task_id) WHERE role = 'primary';
+CREATE INDEX IF NOT EXISTS ix_work_task_session_episode
+  ON work_task_session(episode_id, task_id);
+CREATE TABLE IF NOT EXISTS work_event(
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER,
+  task_id INTEGER,
+  episode_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  data TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(data)),
+  actor_kind TEXT NOT NULL DEFAULT 'system'
+    CHECK(actor_kind IN ('account','agent','system')),
+  actor_id TEXT NOT NULL DEFAULT '',
+  actor_name TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_work_event_task ON work_event(task_id, id);
+CREATE INDEX IF NOT EXISTS ix_work_event_project ON work_event(project_id, id);
+CREATE INDEX IF NOT EXISTS ix_work_event_episode
+  ON work_event(episode_id, id) WHERE episode_id <> '';
+CREATE INDEX IF NOT EXISTS ix_work_event_kind ON work_event(kind, id);
+CREATE INDEX IF NOT EXISTS ix_work_event_created ON work_event(created_at);
+-- Связь с фактами хранит только id (без дублирования текста); ровно одна
+-- из ссылок task_id/event_id заполнена.
+CREATE TABLE IF NOT EXISTS work_fact_link(
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER,
+  event_id INTEGER,
+  fact_id INTEGER NOT NULL,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  CHECK ((task_id IS NOT NULL AND event_id IS NULL)
+      OR (task_id IS NULL AND event_id IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_work_fact_link_task
+  ON work_fact_link(task_id, fact_id) WHERE task_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_work_fact_link_event
+  ON work_fact_link(event_id, fact_id) WHERE event_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_work_fact_link_fact ON work_fact_link(fact_id);
+-- SQLite не проверяет внешние ключи без PRAGMA, поэтому физическое удаление
+-- факта (/forget, /source/forget, /dedupe) убирает его связи с задачами и
+-- событиями триггером — так же, как ON DELETE CASCADE в PostgreSQL.
+CREATE TRIGGER IF NOT EXISTS facts_work_link_ad AFTER DELETE ON facts BEGIN
+  DELETE FROM work_fact_link WHERE fact_id = old.id;
+END;
 -- Понимание кода: отдельное пространство имён, не смешивается с facts.
 CREATE TABLE IF NOT EXISTS code_repo(
   id INTEGER PRIMARY KEY,
@@ -3800,7 +3942,7 @@ def _platform_identity_for_token(supplied: str) -> Identity | None:
         ident = Identity(
             tenant=str(row["tenant_slug"]), role=role, scopes=scopes,
             token_id=int(row["id"]), is_root=False, legacy=False,
-            token_role=role,
+            token_role=role, token_name=str(row["name"] or ""),
         )
         now = _now()
         last = row["last_used_at"]
@@ -14313,3 +14455,606 @@ def platform_delete_group_map(map_id: int, request: Request):
         return {"ok": True, "deleted": True}
     finally:
         con.close()
+
+
+# ============================================================================
+# Этап 4. Задачи, сессии и журнал процесса: REST /work/*
+# ============================================================================
+# Данные живут в текущем store (профиль/команда) через _conn(); роли и
+# членства проверяет require_token/_required_scope, а владелец/админ — здесь.
+# Маршруты только добавляют ok=True к ответам work.*; ошибки WorkError
+# переводятся в HTTPException с тем же кодом и detail.
+
+
+class WorkInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class WorkProjectIn(WorkInput):
+    key: str = Field(..., min_length=1, max_length=64)
+    name: str = Field("", max_length=200)
+    description: str = Field("", max_length=20000)
+
+
+class WorkProjectPatch(WorkInput):
+    name: str | None = Field(None, max_length=200)
+    description: str | None = Field(None, max_length=20000)
+    status: str | None = Field(None, max_length=16)
+
+
+class WorkTaskIn(WorkInput):
+    project: str = Field("", max_length=64)
+    project_id: int | None = Field(None, ge=1)
+    parent_id: int | None = Field(None, ge=1)
+    kind: str = Field("task", max_length=16)
+    title: str = Field(..., min_length=1, max_length=300)
+    description: str = Field("", max_length=20000)
+    acceptance: str = Field("", max_length=20000)
+    status: str = Field("pending", max_length=16)
+    priority: int = Field(0, ge=0, le=100)
+    stage: str = Field("", max_length=64)
+    owner_profile_slug: str = Field("", max_length=30)
+    assignee_agent: str = Field("", max_length=64)
+    progress_current: int = Field(0, ge=0)
+    progress_total: int = Field(0, ge=0)
+
+
+class WorkTaskPatch(WorkInput):
+    parent_id: int | None = Field(None, ge=1)
+    kind: str | None = Field(None, max_length=16)
+    title: str | None = Field(None, max_length=300)
+    description: str | None = Field(None, max_length=20000)
+    acceptance: str | None = Field(None, max_length=20000)
+    status: str | None = Field(None, max_length=16)
+    priority: int | None = Field(None, ge=0, le=100)
+    stage: str | None = Field(None, max_length=64)
+    owner_profile_slug: str | None = Field(None, max_length=30)
+    assignee_agent: str | None = Field(None, max_length=64)
+    progress_current: int | None = Field(None, ge=0)
+    progress_total: int | None = Field(None, ge=0)
+    version: int | None = Field(None, ge=1)
+
+
+class WorkVersionIn(WorkInput):
+    version: int | None = Field(None, ge=1)
+
+
+class WorkClaimIn(WorkInput):
+    agent: str = Field("", max_length=128)
+    ttl_seconds: int | None = Field(None, ge=30, le=604800)
+    force: bool = False
+    version: int | None = Field(None, ge=1)
+
+
+class WorkReleaseIn(WorkInput):
+    agent: str = Field("", max_length=128)
+    force: bool = False
+    version: int | None = Field(None, ge=1)
+
+
+class WorkEventIn(WorkInput):
+    kind: str = Field(..., min_length=1, max_length=32)
+    body: str = Field("", max_length=50000)
+    data: dict = Field(default_factory=dict)
+    episode_id: str = Field("", max_length=128)
+    version: int | None = Field(None, ge=1)
+
+
+class WorkDependencyIn(WorkInput):
+    depends_on: int | None = Field(None, ge=1)
+    depends_on_id: int | None = Field(None, ge=1)
+    relation: str = Field("blocks", max_length=16)
+
+    @model_validator(mode="after")
+    def _check_target(self):
+        if self.depends_on is None and self.depends_on_id is None:
+            raise ValueError("depends_on or depends_on_id is required")
+        if (self.depends_on is not None and self.depends_on_id is not None
+                and self.depends_on != self.depends_on_id):
+            raise ValueError("depends_on and depends_on_id disagree")
+        return self
+
+
+class WorkSessionIn(WorkInput):
+    episode_id: str = Field(..., min_length=1, max_length=128)
+    agent_id: str = Field("", max_length=64)
+    title: str = Field("", max_length=300)
+    status: str = Field("active", max_length=16)
+
+
+class WorkSessionPatch(WorkInput):
+    agent_id: str | None = Field(None, max_length=64)
+    title: str | None = Field(None, max_length=300)
+    status: str | None = Field(None, max_length=16)
+
+
+class WorkLinkSessionIn(WorkInput):
+    episode_id: str = Field(..., min_length=1, max_length=128)
+    role: str = Field("primary", max_length=16)
+    agent_id: str = Field("", max_length=64)
+    title: str = Field("", max_length=300)
+    version: int | None = Field(None, ge=1)
+
+
+class WorkFactIn(WorkInput):
+    fact_id: int = Field(..., ge=1)
+
+
+@contextmanager
+def _work_store():
+    """Соединение с текущим store; WorkError → HTTPException."""
+    con = _conn()
+    try:
+        yield con
+    except work.WorkError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    finally:
+        con.close()
+
+
+def _work_auth(scope: str) -> tuple[Identity, dict, bool]:
+    ident = _require_identity_scope(scope)
+    return ident, _work_actor(), bool(ident.can("admin"))
+
+
+def _work_actor() -> dict:
+    """Актор для created_by/событий и claim.
+
+    UI-сессия → account:N, platform-токен → token:N (agent),
+    legacy/корневой токен → system. UI-сессия в /work/* сейчас не
+    используется (страницы /ui — этап 5), но резолвер готов к /ui/api.
+    """
+    ident = _IDENTITY.get()
+    if ident is None or ident.role == "anonymous" or not ident.tenant:
+        raise HTTPException(status_code=401, detail="invalid or missing token")
+    session = _UI_SESSION.get()
+    if session and session.get("account_id") is not None:
+        aid = int(session["account_id"])
+        name = str(session.get("username") or "").strip()
+        return {"kind": "account", "id": f"account:{aid}",
+                "name": name or f"account:{aid}"}
+    if ident.legacy:
+        return {"kind": "system", "id": "legacy-token",
+                "name": "legacy-token"}
+    if ident.token_id is not None:
+        tid = int(ident.token_id)
+        name = str(getattr(ident, "token_name", "") or "").strip()
+        return {"kind": "agent", "id": f"token:{tid}",
+                "name": name or f"token:{tid}"}
+    if ident.is_root:
+        return {"kind": "system", "id": "root", "name": "root"}
+    return {"kind": "system", "id": "system", "name": "system"}
+
+
+def _work_version(request: Request,
+                  body_version: int | None = None) -> int | None:
+    """Ожидаемая версия задачи: If-Match (целое, можно в кавычках) или тело."""
+    raw = (request.headers.get("if-match") or "").strip()
+    if not raw:
+        return body_version
+    value = raw
+    if value[:2] in ("W/", "w/"):
+        value = value[2:].strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        value = value[1:-1].strip()
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="If-Match must be a task version (positive integer)") from exc
+    if parsed < 1:
+        raise HTTPException(
+            status_code=400,
+            detail="If-Match must be a task version (positive integer)")
+    if body_version is not None and int(body_version) != parsed:
+        raise HTTPException(status_code=400,
+                            detail="version and If-Match disagree")
+    return parsed
+
+
+# --- проекты ------------------------------------------------------------------
+
+
+@app.get("/work/projects", dependencies=[Depends(require_token)])
+def work_projects(status: str = Query("", max_length=16),
+                  include_archived: bool = False,
+                  limit: int = Query(50, ge=1, le=200),
+                  offset: int = Query(0, ge=0)):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.list_projects(
+            con, status=status, include_archived=include_archived,
+            limit=limit, offset=offset)}
+
+
+@app.post("/work/projects", dependencies=[Depends(require_token)])
+def work_project_create(body: WorkProjectIn):
+    _, actor, _ = _work_auth("write")
+    with _work_store() as con:
+        return {"ok": True, **work.create_project(
+            con, body.model_dump(), actor)}
+
+
+@app.get("/work/projects/{project_key}", dependencies=[Depends(require_token)])
+def work_project_get(project_key: str):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.get_project(con, project_key)}
+
+
+@app.patch("/work/projects/{project_key}",
+           dependencies=[Depends(require_token)])
+def work_project_update(project_key: str, body: WorkProjectPatch):
+    _, actor, admin = _work_auth("write")
+    data = body.model_dump(exclude_unset=True)
+    with _work_store() as con:
+        return {"ok": True, **work.update_project(
+            con, project_key, data, actor, can_admin=admin)}
+
+
+@app.delete("/work/projects/{project_key}",
+            dependencies=[Depends(require_token)])
+def work_project_archive(project_key: str):
+    _, actor, admin = _work_auth("write")
+    with _work_store() as con:
+        return {"ok": True, **work.archive_project(
+            con, project_key, actor, can_admin=admin)}
+
+
+@app.get("/work/projects/{project_key}/events",
+         dependencies=[Depends(require_token)])
+def work_project_events(project_key: str,
+                        kind: str = Query("", max_length=32),
+                        actor_id: str = Query("", max_length=128),
+                        limit: int = Query(100, ge=1, le=500),
+                        before_id: int | None = Query(None, ge=1),
+                        order: str = Query("desc", pattern="^(asc|desc)$")):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.list_events(
+            con, project=project_key, kind=kind, actor_id=actor_id,
+            limit=limit, before_id=before_id, order=order)}
+
+
+# --- задачи -------------------------------------------------------------------
+
+
+@app.get("/work/tasks", dependencies=[Depends(require_token)])
+def work_tasks(project: str = Query("", max_length=64),
+               project_id: int | None = Query(None, ge=1),
+               status: str = Query("", max_length=16),
+               kind: str = Query("", max_length=16),
+               assignee_agent: str = Query("", max_length=64),
+               agent_id: str = Query("", max_length=64),
+               owner_profile_slug: str = Query("", max_length=30),
+               episode_id: str = Query("", max_length=128),
+               parent_id: int | None = Query(None, ge=1),
+               ready: bool | None = None,
+               blocked: bool | None = None,
+               include_archived: bool = False,
+               limit: int = Query(50, ge=1, le=200),
+               offset: int = Query(0, ge=0),
+               order: str = Query("id", pattern="^(id|ready)$")):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.list_tasks(
+            con, project=project, project_id=project_id, status=status,
+            kind=kind, assignee_agent=assignee_agent, agent_id=agent_id,
+            owner_profile_slug=owner_profile_slug, episode_id=episode_id,
+            parent_id=parent_id, ready=ready, blocked=blocked,
+            include_archived=include_archived, limit=limit, offset=offset,
+            order=order)}
+
+
+@app.post("/work/tasks", dependencies=[Depends(require_token)])
+def work_task_create(body: WorkTaskIn):
+    _, actor, _ = _work_auth("write")
+    with _work_store() as con:
+        return {"ok": True, **work.create_task(
+            con, body.model_dump(exclude_unset=True), actor)}
+
+
+@app.get("/work/ready", dependencies=[Depends(require_token)])
+def work_ready(project: str = Query("", max_length=64),
+               kind: str = Query("", max_length=16),
+               assignee_agent: str = Query("", max_length=64),
+               agent_id: str = Query("", max_length=64),
+               owner_profile_slug: str = Query("", max_length=30),
+               episode_id: str = Query("", max_length=128),
+               parent_id: int | None = Query(None, ge=1),
+               limit: int = Query(50, ge=1, le=200),
+               offset: int = Query(0, ge=0)):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.list_tasks(
+            con, project=project, kind=kind, assignee_agent=assignee_agent,
+            agent_id=agent_id, owner_profile_slug=owner_profile_slug,
+            episode_id=episode_id, parent_id=parent_id, ready=True,
+            include_archived=False, limit=limit, offset=offset,
+            order="ready")}
+
+
+@app.get("/work/tasks/{task_id}", dependencies=[Depends(require_token)])
+def work_task_get(task_id: int):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.get_task(con, task_id)}
+
+
+@app.patch("/work/tasks/{task_id}", dependencies=[Depends(require_token)])
+def work_task_update(task_id: int, request: Request, body: WorkTaskPatch):
+    _, actor, _ = _work_auth("write")
+    expected = _work_version(request, body.version)
+    data = body.model_dump(exclude_unset=True, exclude={"version"})
+    with _work_store() as con:
+        return {"ok": True, **work.update_task(
+            con, task_id, data, actor, expected_version=expected)}
+
+
+@app.delete("/work/tasks/{task_id}", dependencies=[Depends(require_token)])
+def work_task_archive(task_id: int, request: Request,
+                      version: int | None = Query(None, ge=1)):
+    _, actor, admin = _work_auth("write")
+    expected = _work_version(request, version)
+    with _work_store() as con:
+        return {"ok": True, **work.archive_task(
+            con, task_id, actor, can_admin=admin,
+            expected_version=expected)}
+
+
+@app.post("/work/tasks/{task_id}/restore",
+          dependencies=[Depends(require_token)])
+def work_task_restore(task_id: int, request: Request,
+                      body: WorkVersionIn | None = None):
+    _, actor, admin = _work_auth("write")
+    expected = _work_version(request, body.version if body else None)
+    with _work_store() as con:
+        return {"ok": True, **work.restore_task(
+            con, task_id, actor, can_admin=admin,
+            expected_version=expected)}
+
+
+@app.post("/work/tasks/{task_id}/claim",
+          dependencies=[Depends(require_token)])
+def work_task_claim(task_id: int, request: Request,
+                    body: WorkClaimIn | None = None):
+    _, actor, admin = _work_auth("write")
+    body = body or WorkClaimIn()
+    expected = _work_version(request, body.version)
+    with _work_store() as con:
+        return {"ok": True, **work.claim_task(
+            con, task_id, actor, agent=body.agent, ttl_seconds=body.ttl_seconds,
+            force=body.force, can_admin=admin, expected_version=expected)}
+
+
+@app.post("/work/tasks/{task_id}/release",
+          dependencies=[Depends(require_token)])
+def work_task_release(task_id: int, request: Request,
+                      body: WorkReleaseIn | None = None):
+    _, actor, admin = _work_auth("write")
+    body = body or WorkReleaseIn()
+    expected = _work_version(request, body.version)
+    with _work_store() as con:
+        return {"ok": True, **work.release_task(
+            con, task_id, actor, agent=body.agent, force=body.force,
+            can_admin=admin, expected_version=expected)}
+
+
+@app.get("/work/tasks/{task_id}/events",
+         dependencies=[Depends(require_token)])
+def work_task_events(task_id: int,
+                     limit: int = Query(100, ge=1, le=500),
+                     before_id: int | None = Query(None, ge=1),
+                     order: str = Query("desc", pattern="^(asc|desc)$"),
+                     kind: str = Query("", max_length=32),
+                     actor_id: str = Query("", max_length=128)):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.list_task_events(
+            con, task_id, limit=limit, before_id=before_id, order=order,
+            kind=kind, actor_id=actor_id)}
+
+
+@app.post("/work/tasks/{task_id}/events",
+          dependencies=[Depends(require_token)])
+def work_task_event_add(task_id: int, request: Request, body: WorkEventIn):
+    _, actor, _ = _work_auth("write")
+    expected = _work_version(request, body.version)
+    data = body.model_dump(exclude_unset=True, exclude={"version"})
+    with _work_store() as con:
+        return {"ok": True, **work.add_event(
+            con, task_id, data, actor, expected_version=expected)}
+
+
+# --- зависимости --------------------------------------------------------------
+
+
+@app.get("/work/tasks/{task_id}/dependencies",
+         dependencies=[Depends(require_token)])
+def work_task_dependencies(task_id: int):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.list_dependencies(con, task_id)}
+
+
+@app.post("/work/tasks/{task_id}/dependencies",
+          dependencies=[Depends(require_token)])
+def work_task_dependency_add(task_id: int, body: WorkDependencyIn):
+    _, actor, _ = _work_auth("write")
+    data = body.model_dump(exclude_none=True)
+    with _work_store() as con:
+        return {"ok": True, **work.add_dependency(con, task_id, data, actor)}
+
+
+@app.delete("/work/tasks/{task_id}/dependencies/{depends_on_id}",
+            dependencies=[Depends(require_token)])
+def work_task_dependency_remove(task_id: int, depends_on_id: int,
+                                relation: str = Query("blocks", max_length=16)):
+    _, actor, _ = _work_auth("write")
+    with _work_store() as con:
+        return {"ok": True, **work.remove_dependency(
+            con, task_id, depends_on_id, relation, actor)}
+
+
+# --- сессии задач -------------------------------------------------------------
+
+
+@app.get("/work/tasks/{task_id}/sessions",
+         dependencies=[Depends(require_token)])
+def work_task_sessions(task_id: int):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.list_task_sessions(con, task_id)}
+
+
+@app.post("/work/tasks/{task_id}/sessions",
+          dependencies=[Depends(require_token)])
+def work_task_session_link(task_id: int, request: Request,
+                           body: WorkLinkSessionIn):
+    _, actor, _ = _work_auth("write")
+    expected = _work_version(request, body.version)
+    data = body.model_dump(exclude_unset=True, exclude={"version"})
+    with _work_store() as con:
+        return {"ok": True, **work.link_session(
+            con, task_id, data, actor, expected_version=expected)}
+
+
+@app.delete("/work/tasks/{task_id}/sessions/{episode_id}",
+            dependencies=[Depends(require_token)])
+def work_task_session_unlink(task_id: int, episode_id: str,
+                             request: Request,
+                             version: int | None = Query(None, ge=1)):
+    _, actor, _ = _work_auth("write")
+    expected = _work_version(request, version)
+    with _work_store() as con:
+        return {"ok": True, **work.unlink_session(
+            con, task_id, episode_id, actor, expected_version=expected)}
+
+
+# --- факты задач --------------------------------------------------------------
+
+
+@app.get("/work/tasks/{task_id}/facts",
+         dependencies=[Depends(require_token)])
+def work_task_facts(task_id: int):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.list_task_facts(con, task_id)}
+
+
+@app.post("/work/tasks/{task_id}/facts",
+          dependencies=[Depends(require_token)])
+def work_task_fact_link(task_id: int, body: WorkFactIn):
+    _, actor, _ = _work_auth("write")
+    with _work_store() as con:
+        return {"ok": True, **work.link_task_fact(
+            con, task_id, {"fact_id": body.fact_id}, actor)}
+
+
+@app.delete("/work/tasks/{task_id}/facts/{fact_id}",
+            dependencies=[Depends(require_token)])
+def work_task_fact_unlink(task_id: int, fact_id: int):
+    _work_auth("write")
+    with _work_store() as con:
+        return {"ok": True, **work.unlink_task_fact(con, task_id, fact_id)}
+
+
+# --- сессии -------------------------------------------------------------------
+
+
+@app.get("/work/sessions", dependencies=[Depends(require_token)])
+def work_sessions(agent_id: str = Query("", max_length=64),
+                  status: str = Query("", max_length=16),
+                  limit: int = Query(50, ge=1, le=200),
+                  offset: int = Query(0, ge=0)):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.list_sessions(
+            con, agent_id=agent_id, status=status, limit=limit, offset=offset)}
+
+
+@app.post("/work/sessions", dependencies=[Depends(require_token)])
+def work_session_create(body: WorkSessionIn):
+    _, actor, _ = _work_auth("write")
+    data = body.model_dump(exclude_unset=True)
+    with _work_store() as con:
+        return {"ok": True, **work.create_session(con, data, actor)}
+
+
+@app.get("/work/sessions/{episode_id}",
+         dependencies=[Depends(require_token)])
+def work_session_get(episode_id: str):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.get_session(con, episode_id)}
+
+
+@app.patch("/work/sessions/{episode_id}",
+           dependencies=[Depends(require_token)])
+def work_session_update(episode_id: str, body: WorkSessionPatch):
+    _, actor, _ = _work_auth("write")
+    data = body.model_dump(exclude_unset=True)
+    with _work_store() as con:
+        return {"ok": True, **work.update_session(
+            con, episode_id, data, actor)}
+
+
+# --- журнал событий и факты событий -------------------------------------------
+
+
+@app.get("/work/events", dependencies=[Depends(require_token)])
+def work_events(task_id: int | None = Query(None, ge=1),
+                project: str = Query("", max_length=64),
+                project_id: int | None = Query(None, ge=1),
+                episode_id: str = Query("", max_length=128),
+                kind: str = Query("", max_length=32),
+                actor_id: str = Query("", max_length=128),
+                limit: int = Query(100, ge=1, le=500),
+                before_id: int | None = Query(None, ge=1),
+                order: str = Query("desc", pattern="^(asc|desc)$")):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.list_events(
+            con, task_id=task_id, project=project, project_id=project_id,
+            episode_id=episode_id, kind=kind, actor_id=actor_id,
+            limit=limit, before_id=before_id, order=order)}
+
+
+@app.get("/work/events/{event_id}", dependencies=[Depends(require_token)])
+def work_event_get(event_id: int):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.get_event(con, event_id)}
+
+
+@app.get("/work/events/{event_id}/facts",
+         dependencies=[Depends(require_token)])
+def work_event_facts(event_id: int):
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.list_event_facts(con, event_id)}
+
+
+@app.post("/work/events/{event_id}/facts",
+          dependencies=[Depends(require_token)])
+def work_event_fact_link(event_id: int, body: WorkFactIn):
+    _, actor, _ = _work_auth("write")
+    with _work_store() as con:
+        return {"ok": True, **work.link_event_fact(
+            con, event_id, {"fact_id": body.fact_id}, actor)}
+
+
+@app.delete("/work/events/{event_id}/facts/{fact_id}",
+            dependencies=[Depends(require_token)])
+def work_event_fact_unlink(event_id: int, fact_id: int):
+    _work_auth("write")
+    with _work_store() as con:
+        return {"ok": True, **work.unlink_event_fact(con, event_id, fact_id)}
+
+
+@app.get("/work/stats", dependencies=[Depends(require_token)])
+def work_stats():
+    _work_auth("read")
+    with _work_store() as con:
+        return {"ok": True, **work.stats(con)}

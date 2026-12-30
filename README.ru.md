@@ -236,7 +236,30 @@ OIDC (Authorization Code + PKCE) для Authentik настраивается п�
 `ANAMNESIS_UI=1` требует хотя бы одного способа входа: локального аккаунта,
 корректного OIDC или `ANAMNESIS_TOKEN` как break-glass. Модель входа — в
 [docs/auth.md](docs/auth.md), эксплуатация — в [docs/ops.md](docs/ops.md),
-порядок обновления схемы v4 — в [docs/update.md](docs/update.md).
+порядок обновления схемы v4/v5 — в [docs/update.md](docs/update.md).
+
+## Задачи и сессии (этап 4)
+
+Этап 4 добавляет лёгкий трекер работы для агентов и людей в тот же store, где
+лежит память: в личный store профиля или в общий store команды, выбранный
+заголовком `X-Context-Team`. Проекты, задачи (`goal`/`task`/`bug`/`idea`,
+статусы `pending`/`active`/`blocked`/`paused`/`done`/`cancelled`, приоритеты,
+прогресс, дерево `parent`), зависимости (`blocks`/`relates`/`duplicates`/
+`supersedes`), аренда задачи агентом (`claim`/`release` с TTL и переменной
+`ANAMNESIS_WORK_CLAIM_TTL`), append-only журнал событий, карточки сессий со
+связями `primary`/`supporting` и связи задач/событий с существующими фактами
+доступны по `/work/*`. У каждого store свои строки и независимые id; `reader`
+читает, `editor` пишет, а владелец записи (`created_by`) или `admin` может
+архивировать/восстановить задачу и сменить статус проекта; `force` в
+claim/release — только для `admin`. Физического удаления задач нет, только
+архивация.
+
+API работает только по токенам (`/work/*`); есть пять MCP-инструментов
+(`work_ready`, `work_create`, `work_update`, `work_checkpoint`,
+`work_link_session`) и методы `work_*` в обоих SDK. HTML/JS-страницы
+запланированы на этап 5; автоматического извлечения задач из чата и
+автоматических summary-фактов нет. Полный контракт, список маршрутов, коды
+ошибок и соответствие SDK/MCP — в [docs/work.md](docs/work.md).
 
 ## Точки входа
 
@@ -286,6 +309,7 @@ print(client.recall("доставка очереди заказов", budget=500
 | `ANAMNESIS_AUTH_COOKIE_SECURE`, `ANAMNESIS_AUTH_SESSION_TTL`, `ANAMNESIS_AUTH_SESSION_IDLE`, `ANAMNESIS_AUTH_MAX_FAILS`, `ANAMNESIS_AUTH_FAIL_WINDOW`, `ANAMNESIS_AUTH_ARGON2_*` | Secure-cookie; `43200`/`7200` с; `10`/`900` с; Argon2id `3`/`65536`/`2` | Настройки входа: безопасность cookie, абсолютный/idle-срок сессии, лимит и окно неудачных попыток, стоимость Argon2id; см. [docs/auth.md](docs/auth.md) и [docs/ops.md](docs/ops.md) |
 | `ANAMNESIS_OIDC_*` | OIDC выключен | Authentik/OIDC: issuer, client id/secret, redirect URI, провайдер, scopes, таймаут, allow-lists автосоздания, привязка по email и TTL потока; см. [docs/auth.md](docs/auth.md) и [docs/ops.md](docs/ops.md) |
 | `ANAMNESIS_TRUSTED_PROXY` | `0` | `1` — доверять левому `X-Forwarded-For` для хэша IP в сессиях/аудите; включайте только за доверенным reverse proxy, который перезаписывает заголовок |
+| `ANAMNESIS_WORK_CLAIM_TTL` | `3600` | TTL аренды задачи (`claim`) по умолчанию в секундах, читается в момент claim; допустимо `30`–`604800` (нечисловое значение трактуется как `3600`). `ttl_seconds` в запросе важнее; см. [docs/work.md](docs/work.md) |
 | `ANAMNESIS_LOG_LEVEL` | `INFO` | Уровень журнала в stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` или `10`–`50`) |
 | `ANAMNESIS_MAX_TEXT_CHARS` | `20000` | Максимальная длина одного `text` в `/remember`, bulk/version-входе и элементах `/ingest` |
 | `ANAMNESIS_MAX_BATCH_ITEMS` | `1000` | Максимум элементов в одном запросе `/remember_bulk`, `/source/version` или `/ingest` |
@@ -365,7 +389,8 @@ LLM-консолидация и dream выключены, пока не зада
 [понимание кода](docs/code.md), [профиль и таймлайн](docs/profile-timeline.md),
 [MemFS](docs/memfs.md), [команды](docs/teamwork.md) и
 [платформа](docs/platform.md), а также [аккаунты и вход](docs/auth.md) —
-локальные аккаунты, сессии и OIDC/Authentik. В повседневной работе пригодятся
+локальные аккаунты, сессии и OIDC/Authentik, и [задачи и сессии](docs/work.md)
+для этапа 4. В повседневной работе пригодятся
 [как писать в память](docs/writing.md),
 [наполнение и интеграция клиента](docs/ingestion.md),
 [эксплуатация](docs/ops.md) и [обновление](docs/update.md).

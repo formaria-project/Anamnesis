@@ -40,6 +40,15 @@ import anamnesis  # noqa: E402
 def _wipe() -> None:
     con = anamnesis._conn()
     try:
+        # Задачи этапа 4 чистятся до facts/platform_*: внешние ключи ссылаются
+        # на проекты, задачи, сессии и факты, а события — на задачи/проекты.
+        con.execute("DELETE FROM work_fact_link")
+        con.execute("DELETE FROM work_event")
+        con.execute("DELETE FROM work_task_session")
+        con.execute("DELETE FROM work_dependency")
+        con.execute("DELETE FROM work_task")
+        con.execute("DELETE FROM work_session")
+        con.execute("DELETE FROM work_project")
         con.execute("DELETE FROM timeline_fact")
         con.execute("DELETE FROM timeline_event")
         con.execute("DELETE FROM profile_slot")

@@ -186,7 +186,8 @@ limit, dry_run, agent_id, episode_id })` — простановка срока. 
 
 `server/anamnesis_mcp.py` — stdio MCP-сервер без сторонних зависимостей. Он
 предоставляет агенту инструменты над памятью: поиск, запись, граф, код,
-профиль, таймлайн, MemFS и платформу. Запуск из корня репозитория:
+профиль, таймлайн, MemFS, платформу и задачи этапа 4. Запуск из корня
+репозитория:
 
 ```json
 {
@@ -218,6 +219,31 @@ limit, dry_run, agent_id, episode_id })` — простановка срока. 
   Областные селекторы сужают удаление внутри выбранного store.
 * `memory_context` не расширялся: whitelisted-фильтры `/recall` в него не
   добавлены.
+
+Инструменты этапа 4 (трекер задач, тот же store и те же права; контракт —
+[work.md](work.md)):
+
+* `work_ready` — готовые задачи (`GET /work/ready`) с фильтрами `project`,
+  `kind`, `assignee_agent`, `agent_id`, `owner_profile_slug`, `episode_id`,
+  `parent_id`, `limit`, `offset`;
+* `work_create` — создать задачу (`POST /work/tasks`): обязателен `title`,
+  остальные поля как у `WorkTaskIn`; создать можно только в
+  `pending`/`active`/`paused` (несмотря на полный enum в схеме);
+* `work_update` — изменить задачу (`PATCH /work/tasks/{id}`) с `task_id`,
+  опциональной `version` и любыми изменяемыми полями; `parent_id: null`
+  отвязывает родителя;
+* `work_checkpoint` — добавить событие `checkpoint`/`progress` с `body`,
+  `data` (объект), `current`/`total` (мержатся в `data`), `episode_id` и
+  `version`;
+* `work_link_session` — привязать `episode_id` к задаче
+  (`POST /work/tasks/{id}/sessions`) с ролью `primary`/`supporting`; карточка
+  сессии создаётся, если её ещё нет.
+
+Других work-инструментов в MCP нет: claim/release, зависимости, архив и связи
+с фактами делаются через REST `/work/*` или SDK. `work_create`/`work_update`
+умеют менять `status`, но не `claimed_by`; `work_link_session` не заменяет
+`memory_timeline` и не создаёт факты. Автоматического извлечения задач из чата
+нет: задачи создаются только явным вызовом `work_create` (или SDK/REST).
 
 ### 2.6. CLI
 

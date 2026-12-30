@@ -23,6 +23,8 @@ import anamnesis  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 TABLES = (
+    "work_fact_link", "work_event", "work_task_session", "work_dependency",
+    "work_task", "work_session", "work_project",
     "timeline_fact", "timeline_event", "profile_slot",
     "memfs_block", "memfs_revision", "memfs_commit", "memfs_doc",
     "code_edge", "code_symbol", "code_file", "code_repo",
@@ -883,7 +885,7 @@ def test_pg_schema_v2_occurred_at_migration(api):
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
         ).fetchone()["value"] == str(pg_store.PG_SCHEMA_VERSION)
-        assert str(pg_store.PG_SCHEMA_VERSION) == "4"
+        assert str(pg_store.PG_SCHEMA_VERSION) == "5"
         assert con.execute(
             "SELECT 1 FROM pg_indexes WHERE schemaname=? "
             "AND indexname='ix_facts_occurred'", (schema,)).fetchone()
@@ -954,7 +956,7 @@ def test_pg_schema_v3_scopes_fact_meta_indexes_and_migration(api):
         assert cols["metadata"] == ("jsonb", "YES")
         assert str(con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"]) == "4" == str(pg_store.PG_SCHEMA_VERSION)
+        ).fetchone()["value"]) == "5" == str(pg_store.PG_SCHEMA_VERSION)
 
         idx = {r["indexname"] for r in con.execute(
             "SELECT indexname FROM pg_indexes WHERE schemaname=?", (schema,))}
@@ -1054,7 +1056,7 @@ def test_pg_schema_v3_scopes_fact_meta_indexes_and_migration(api):
         assert row["agent_id"] is None and row["metadata"] is None
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"] == "4"
+        ).fetchone()["value"] == "5"
         assert con.execute(
             "SELECT count(*) c FROM information_schema.tables "
             "WHERE table_schema=? AND table_name='fact_meta'",
@@ -1293,7 +1295,7 @@ def test_pg_schema_v4_auth_tables_indexes_and_migration(api):
         anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"] == "4" == str(pg_store.PG_SCHEMA_VERSION)
+        ).fetchone()["value"] == "5" == str(pg_store.PG_SCHEMA_VERSION)
         present = {r["table_name"] for r in con.execute(
             "SELECT table_name FROM information_schema.tables WHERE table_schema=?",
             (schema,))}
@@ -1332,6 +1334,379 @@ def test_pg_schema_v4_auth_tables_indexes_and_migration(api):
         assert con.execute(
             f"SELECT count(*) AS c FROM {schema}.platform_session "
             "WHERE token_hash='h-v4'").fetchone()["c"] == 1
+    finally:
+        try:
+            con.execute("SET search_path TO public")
+            con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            con.commit()
+        finally:
+            con.close()
+
+
+def test_pg_schema_v5_work_tables_indexes_and_migration(api):
+    """Схема v5: work_* для трекера задач и миграция v4→v5.
+
+    Свежая схема: 7 таблиц, BIGINT IDENTITY/TIMESTAMPTZ/JSONB, частичные
+    уникальные индексы, CHECK и FK. Миграция только аддитивная: work_* создаются,
+    существующие facts/platform_* и их данные не меняются; повторный запуск
+    идемпотентен.
+    """
+    import pg_store
+
+    schema = "schema_v5_work"
+    con = anamnesis._control_conn()
+    work_tables = (
+        "work_project", "work_task", "work_dependency", "work_session",
+        "work_task_session", "work_event", "work_fact_link",
+    )
+    work_indexes = {
+        "ix_work_project_status", "ix_work_task_project",
+        "ix_work_task_parent", "ix_work_task_assignee",
+        "ix_work_task_claimed", "ix_work_task_claim",
+        "ix_work_task_archived", "ix_work_dependency_depends",
+        "ix_work_session_agent", "ix_work_session_status",
+        "ux_work_task_session_primary", "ix_work_task_session_episode",
+        "ix_work_event_task", "ix_work_event_project",
+        "ix_work_event_episode", "ix_work_event_kind",
+        "ix_work_event_created", "ux_work_fact_link_task",
+        "ux_work_fact_link_event", "ix_work_fact_link_fact",
+    }
+    ts = "2026-12-02T10:00:00+00:00"
+    try:
+        con.execute("SET search_path TO public")
+        con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        con.execute(f"CREATE SCHEMA {schema}")
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+
+        def _columns() -> dict[tuple[str, str], dict]:
+            rows = con.execute(
+                "SELECT table_name, column_name, data_type, is_nullable, "
+                "column_default, is_identity FROM information_schema.columns "
+                "WHERE table_schema=?", (schema,)).fetchall()
+            return {(r["table_name"], r["column_name"]): dict(r) for r in rows}
+
+        cols = _columns()
+        present = {r["table_name"] for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema=?",
+            (schema,))}
+        assert set(work_tables) <= present
+        assert str(con.execute(
+            f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
+        ).fetchone()["value"]) == "5" == str(pg_store.PG_SCHEMA_VERSION)
+
+        # BIGINT IDENTITY у суррогатных ключей.
+        for table in ("work_project", "work_task", "work_session",
+                      "work_event", "work_fact_link"):
+            ident = cols[(table, "id")]
+            assert ident["data_type"] == "bigint", (table, ident)
+            assert ident["is_identity"] == "YES", (table, ident)
+        assert cols[("work_task", "project_id")]["data_type"] == "bigint"
+        assert cols[("work_task", "parent_id")]["data_type"] == "bigint"
+        assert cols[("work_fact_link", "fact_id")]["data_type"] == "bigint"
+
+        timestamptz = (
+            ("work_project", "created_at", "NO"),
+            ("work_project", "updated_at", "NO"),
+            ("work_task", "created_at", "NO"),
+            ("work_task", "updated_at", "NO"),
+            ("work_task", "claim_expires_at", "YES"),
+            ("work_task", "archived_at", "YES"),
+            ("work_dependency", "created_at", "NO"),
+            ("work_session", "started_at", "NO"),
+            ("work_session", "last_seen_at", "NO"),
+            ("work_session", "ended_at", "YES"),
+            ("work_task_session", "created_at", "NO"),
+            ("work_event", "created_at", "NO"),
+            ("work_fact_link", "created_at", "NO"),
+        )
+        for table, column, nullable in timestamptz:
+            info = cols[(table, column)]
+            assert info["data_type"] == "timestamp with time zone", (table, column, info)
+            assert info["is_nullable"] == nullable, (table, column, info)
+        assert cols[("work_event", "data")]["data_type"] == "jsonb"
+        assert cols[("work_event", "data")]["is_nullable"] == "NO"
+        assert "{}" in (cols[("work_event", "data")]["column_default"] or "")
+        assert cols[("work_task", "version")]["data_type"] == "integer"
+        assert "1" in (cols[("work_task", "version")]["column_default"] or "")
+        assert cols[("work_task", "priority")]["data_type"] == "integer"
+
+        idx = {r["indexname"] for r in con.execute(
+            "SELECT indexname FROM pg_indexes WHERE schemaname=?", (schema,))}
+        assert work_indexes <= idx, work_indexes - idx
+        for name, where_col in (
+                ("ux_work_task_session_primary", "role"),
+                ("ux_work_fact_link_task", "task_id"),
+                ("ux_work_fact_link_event", "event_id"),
+                ("ix_work_task_claim", "claim_expires_at"),
+                ("ix_work_task_archived", "archived_at")):
+            definition = con.execute(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname=? AND indexname=?",
+                (schema, name)).fetchone()["indexdef"]
+            assert "WHERE" in definition and where_col in definition, (name, definition)
+        primary_idx = con.execute(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname=? "
+            "AND indexname='ux_work_task_session_primary'",
+            (schema,)).fetchone()["indexdef"]
+        assert "UNIQUE INDEX" in primary_idx
+
+        # Ограничения и FK: имена и действия ON DELETE.
+        constraints = {
+            r["conname"]: (r["contype"], r["confdeltype"])
+            for r in con.execute(
+                "SELECT c.conname, c.contype, c.confdeltype "
+                "FROM pg_constraint c JOIN pg_class r ON r.oid=c.conrelid "
+                "JOIN pg_namespace n ON n.oid=r.relnamespace "
+                "WHERE n.nspname=? AND r.relname LIKE 'work_%'", (schema,))}
+        for name in ("work_task_project_fk", "work_task_parent_fk",
+                     "work_dependency_task_fk", "work_dependency_depends_fk",
+                     "work_task_session_task_fk", "work_task_session_session_fk",
+                     "work_event_project_fk", "work_event_task_fk",
+                     "work_fact_link_task_fk", "work_fact_link_event_fk",
+                     "work_fact_link_fact_fk"):
+            assert name in constraints and constraints[name][0] == "f", (name, constraints)
+        assert constraints["work_task_project_fk"][1] == "r"      # RESTRICT
+        assert constraints["work_task_parent_fk"][1] == "n"       # SET NULL
+        assert constraints["work_dependency_task_fk"][1] == "c"   # CASCADE
+        assert constraints["work_event_task_fk"][1] == "n"        # SET NULL
+        assert constraints["work_fact_link_fact_fk"][1] == "c"    # CASCADE
+
+        # --- значения по умолчанию, JSONB, CHECK, уникальность и FK ---
+        pid = con.execute(
+            f"INSERT INTO {schema}.work_project(key, name, created_at, updated_at) "
+            "VALUES('alpha', 'Alpha', ?, ?) RETURNING id", (ts, ts)).fetchone()["id"]
+        assert isinstance(pid, int)
+        proj = con.execute(
+            f"SELECT * FROM {schema}.work_project WHERE id=?", (pid,)).fetchone()
+        assert proj["status"] == "active" and proj["description"] == ""
+        assert isinstance(proj["created_at"], str)
+        assert proj["created_at"].startswith("2026-12-02T10:00:00")
+        assert proj["created_at"].endswith("+00:00")
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_project(key, name, created_at, updated_at) "
+                "VALUES('alpha', 'dup', ?, ?)", (ts, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_project(key, name, status, created_at, "
+                "updated_at) VALUES('bad', 'Bad', 'broken', ?, ?)", (ts, ts))
+
+        tid = con.execute(
+            f"INSERT INTO {schema}.work_task(project_id, title, created_at, updated_at) "
+            "VALUES(?, 'Задача', ?, ?) RETURNING id", (pid, ts, ts)).fetchone()["id"]
+        task = con.execute(
+            f"SELECT * FROM {schema}.work_task WHERE id=?", (tid,)).fetchone()
+        assert task["status"] == "pending" and task["kind"] == "task"
+        assert task["priority"] == 0 and task["version"] == 1
+        assert task["progress_current"] == 0 and task["progress_total"] == 0
+        assert task["claim_expires_at"] is None and task["archived_at"] is None
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_task(project_id, title, status, "
+                "created_at, updated_at) VALUES(?, 'x', 'bad', ?, ?)", (pid, ts, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_task(project_id, title, priority, "
+                "created_at, updated_at) VALUES(?, 'x', 101, ?, ?)", (pid, ts, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_task(project_id, title, progress_current, "
+                "progress_total, created_at, updated_at) VALUES(?, 'x', 5, 2, ?, ?)",
+                (pid, ts, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_task(project_id, title, version, "
+                "created_at, updated_at) VALUES(?, 'x', 0, ?, ?)", (pid, ts, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_task(project_id, title, created_at, "
+                "updated_at) VALUES(999999, 'x', ?, ?)", (ts, ts))
+
+        # события: JSONB по умолчанию, CHECK на actor_kind, FK task/project
+        ev_id = con.execute(
+            f"INSERT INTO {schema}.work_event(project_id, task_id, kind, created_at) "
+            "VALUES(?, ?, 'created', ?) RETURNING id", (pid, tid, ts)).fetchone()["id"]
+        ev = con.execute(
+            f"SELECT * FROM {schema}.work_event WHERE id=?", (ev_id,)).fetchone()
+        assert ev["data"] == {} and ev["actor_kind"] == "system"
+        assert ev["episode_id"] == "" and ev["body"] == ""
+        assert isinstance(ev["created_at"], str)
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_event(kind, actor_kind, created_at) "
+                "VALUES('created', 'broken', ?)", (ts,))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_event(project_id, kind, created_at) "
+                "VALUES(999999, 'created', ?)", (ts,))
+        # факт для FK ссылок
+        fid = con.execute(
+            f"INSERT INTO {schema}.facts(topic, kind, text, created_at, updated_at) "
+            "VALUES('m', 'fact', 'v5-legacy-fact', ?, ?) RETURNING id",
+            (ts, ts)).fetchone()["id"]
+
+        # зависимость: PK и CHECK на self/relation; FK CASCADE
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_dependency(task_id, depends_on_id, "
+                "created_at) VALUES(?, ?, ?)", (tid, tid, ts))
+        tid2 = con.execute(
+            f"INSERT INTO {schema}.work_task(project_id, title, created_at, updated_at) "
+            "VALUES(?, 'Вторая', ?, ?) RETURNING id", (pid, ts, ts)).fetchone()["id"]
+        con.execute(
+            f"INSERT INTO {schema}.work_dependency(task_id, depends_on_id, created_at) "
+            "VALUES(?, ?, ?)", (tid2, tid, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_dependency(task_id, depends_on_id, "
+                "created_at) VALUES(?, ?, ?)", (tid2, tid, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_dependency(task_id, depends_on_id, "
+                "created_at) VALUES(?, ?, ?)", (tid, tid, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_dependency(task_id, depends_on_id, "
+                "relation, created_at) VALUES(?, ?, 'nope', ?)", (tid2, tid, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_dependency(task_id, depends_on_id, "
+                "created_at) VALUES(?, 999999, ?)", (tid2, ts))
+        con.commit()
+
+        # сессия и связь задача↔сессия: уникальность episode_id и одна primary
+        con.execute(
+            f"INSERT INTO {schema}.work_session(episode_id, started_at, last_seen_at) "
+            "VALUES('s1', ?, ?)", (ts, ts))
+        con.execute(
+            f"INSERT INTO {schema}.work_session(episode_id, started_at, last_seen_at) "
+            "VALUES('s2', ?, ?)", (ts, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_session(episode_id, started_at, "
+                "last_seen_at) VALUES('s1', ?, ?)", (ts, ts))
+        con.execute(
+            f"INSERT INTO {schema}.work_task_session(task_id, episode_id, role, "
+            "created_at) VALUES(?, 's1', 'primary', ?)", (tid, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_task_session(task_id, episode_id, role, "
+                "created_at) VALUES(?, 's2', 'primary', ?)", (tid, ts))
+        con.execute(
+            f"INSERT INTO {schema}.work_task_session(task_id, episode_id, role, "
+            "created_at) VALUES(?, 's2', 'supporting', ?)", (tid, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_task_session(task_id, episode_id, role, "
+                "created_at) VALUES(?, 's1', 'supporting', ?)", (tid, ts))
+        con.commit()
+
+        # связи с фактами: ровно один из task_id/event_id, уникальность, FK
+        con.execute(
+            f"INSERT INTO {schema}.work_fact_link(task_id, fact_id, created_at) "
+            "VALUES(?, ?, ?)", (tid, fid, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_fact_link(task_id, fact_id, created_at) "
+                "VALUES(?, ?, ?)", (tid, fid, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_fact_link(fact_id, created_at) "
+                "VALUES(?, ?)", (fid, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_fact_link(task_id, event_id, fact_id, "
+                "created_at) VALUES(?, ?, ?, ?)", (tid, ev_id, fid, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.work_fact_link(event_id, fact_id, created_at) "
+                "VALUES(?, 999999, ?)", (ev_id, ts))
+        con.execute(
+            f"INSERT INTO {schema}.work_fact_link(event_id, fact_id, created_at) "
+            "VALUES(?, ?, ?)", (ev_id, fid, ts))
+        con.commit()
+        # ON DELETE CASCADE у задач: зависимости/связи удаляются вместе с задачей
+        con.execute(f"DELETE FROM {schema}.work_task WHERE id=?", (tid2,))
+        con.commit()
+        assert con.execute(
+            f"SELECT count(*) AS c FROM {schema}.work_dependency "
+            "WHERE task_id=?", (tid2,)).fetchone()["c"] == 0
+        con.execute(f"DELETE FROM {schema}.work_task WHERE id=?", (tid,))
+        con.commit()
+        assert con.execute(
+            f"SELECT count(*) AS c FROM {schema}.work_fact_link "
+            "WHERE task_id=?", (tid,)).fetchone()["c"] == 0
+        assert con.execute(
+            f"SELECT count(*) AS c FROM {schema}.work_event "
+            "WHERE id=?", (ev_id,)).fetchone()["c"] == 1
+        assert con.execute(
+            f"SELECT task_id FROM {schema}.work_event WHERE id=?", (ev_id,)
+        ).fetchone()["task_id"] is None  # ON DELETE SET NULL
+
+        # --- миграция v4→v5: work_* отсутствуют, версия 4, старые данные целы ---
+        con.execute(
+            f"INSERT INTO {schema}.platform_account(username, email, profile_slug, "
+            "created_at, updated_at) VALUES('v4user', 'v4@example.com', 'v4user', ?, ?)",
+            (ts, ts))
+        con.execute(
+            f"INSERT INTO {schema}.work_project(key, name, created_at, updated_at) "
+            "VALUES('keepme', 'Keep', ?, ?)", (ts, ts))
+        con.commit()
+        con.execute(
+            f"DROP TABLE {schema}.work_fact_link, {schema}.work_event, "
+            f"{schema}.work_task_session, {schema}.work_dependency, "
+            f"{schema}.work_task, {schema}.work_session, "
+            f"{schema}.work_project CASCADE")
+        con.execute(
+            f"UPDATE {schema}.meta SET value='4' WHERE key='pg_schema_version'")
+        con.commit()
+        before = {r["table_name"] for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema=?",
+            (schema,))}
+        assert not (set(work_tables) & before)
+        assert "platform_account" in before and "facts" in before
+        assert con.execute(
+            f"SELECT count(*) AS c FROM {schema}.platform_account "
+            "WHERE username='v4user'").fetchone()["c"] == 1
+        assert con.execute(
+            f"SELECT count(*) AS c FROM {schema}.facts "
+            "WHERE text='v5-legacy-fact'").fetchone()["c"] == 1
+
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+        assert con.execute(
+            f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
+        ).fetchone()["value"] == "5" == str(pg_store.PG_SCHEMA_VERSION)
+        after = {r["table_name"] for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema=?",
+            (schema,))}
+        assert set(work_tables) <= after
+        assert set(work_tables) <= after  # повторный init идемпотентен
+        # платформенные/фактовые данные сохранены
+        assert con.execute(
+            f"SELECT count(*) AS c FROM {schema}.platform_account "
+            "WHERE username='v4user'").fetchone()["c"] == 1
+        assert con.execute(
+            f"SELECT count(*) AS c FROM {schema}.facts "
+            "WHERE text='v5-legacy-fact'").fetchone()["c"] == 1
+        idx = {r["indexname"] for r in con.execute(
+            "SELECT indexname FROM pg_indexes WHERE schemaname=?", (schema,))}
+        assert work_indexes <= idx, work_indexes - idx
+        # после миграции таблицы снова принимают данные (IDENTITY/TIMESTAMPTZ)
+        new_pid = con.execute(
+            f"INSERT INTO {schema}.work_project(key, name, created_at, updated_at) "
+            "VALUES('after-v5', 'After', ?, ?) RETURNING id", (ts, ts)).fetchone()["id"]
+        assert isinstance(new_pid, int)
+        new_tid = con.execute(
+            f"INSERT INTO {schema}.work_task(project_id, title, created_at, updated_at) "
+            "VALUES(?, 'После миграции', ?, ?) RETURNING id",
+            (new_pid, ts, ts)).fetchone()["id"]
+        con.execute(
+            f"INSERT INTO {schema}.work_fact_link(task_id, fact_id, created_at) "
+            "VALUES(?, ?, ?)", (new_tid, fid, ts))
+        con.commit()
+        assert con.execute(
+            f"SELECT count(*) AS c FROM {schema}.work_task WHERE id=?",
+            (new_tid,)).fetchone()["c"] == 1
     finally:
         try:
             con.execute("SET search_path TO public")

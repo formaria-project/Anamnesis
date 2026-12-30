@@ -307,6 +307,145 @@ TOOLS = [
         "description": "Show the tenant, profile, team, role, scopes and auth mode of the configured token (ANAMNESIS_TEAM selects the team).",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "work_ready",
+        "description": (
+            "List ready work tasks: pending/active, in an active project, "
+            "not archived, unblocked and without an active claim; highest "
+            "priority first, then oldest. Works in the current profile or "
+            "team store (ANAMNESIS_TEAM). Returns tasks and total count."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Project key"},
+                "kind": {"type": "string",
+                         "enum": ["goal", "task", "bug", "idea"]},
+                "assignee_agent": {"type": "string"},
+                "agent_id": {"type": "string",
+                             "description": "Assignee, claimant or session agent"},
+                "owner_profile_slug": {"type": "string"},
+                "episode_id": {"type": "string",
+                               "description": "Tasks linked to this session"},
+                "parent_id": {"type": "integer"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+        },
+    },
+    {
+        "name": "work_create",
+        "description": (
+            "Create a tracked task in the current work store. title is "
+            "required; project (key) or project_id selects the board. kind: "
+            "goal|task|bug|idea; status: pending|active|blocked|paused|done|"
+            "cancelled; priority 0..100. Returns the task with version and "
+            "journal event."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "project": {"type": "string", "description": "Project key"},
+                "project_id": {"type": "integer"},
+                "parent_id": {"type": "integer"},
+                "kind": {"type": "string",
+                         "enum": ["goal", "task", "bug", "idea"]},
+                "description": {"type": "string"},
+                "acceptance": {"type": "string"},
+                "status": {"type": "string",
+                           "enum": ["pending", "active", "blocked", "paused",
+                                    "done", "cancelled"]},
+                "priority": {"type": "integer", "minimum": 0, "maximum": 100},
+                "stage": {"type": "string"},
+                "owner_profile_slug": {"type": "string"},
+                "assignee_agent": {"type": "string"},
+                "progress_current": {"type": "integer", "minimum": 0},
+                "progress_total": {"type": "integer", "minimum": 0},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "work_update",
+        "description": (
+            "Update only the supplied fields of a tracked task. Pass version "
+            "to guard against concurrent edits (409 on mismatch); parent_id "
+            "null detaches the task from its parent. Changing status writes "
+            "a journal event. For progress notes use work_checkpoint."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer"},
+                "version": {"type": "integer", "minimum": 1},
+                "parent_id": {"type": ["integer", "null"]},
+                "kind": {"type": "string",
+                         "enum": ["goal", "task", "bug", "idea"]},
+                "title": {"type": "string"},
+                "description": {"type": "string"},
+                "acceptance": {"type": "string"},
+                "status": {"type": "string",
+                           "enum": ["pending", "active", "blocked", "paused",
+                                    "done", "cancelled"]},
+                "priority": {"type": "integer", "minimum": 0, "maximum": 100},
+                "stage": {"type": "string"},
+                "owner_profile_slug": {"type": "string"},
+                "assignee_agent": {"type": "string"},
+                "progress_current": {"type": "integer", "minimum": 0},
+                "progress_total": {"type": "integer", "minimum": 0},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "work_checkpoint",
+        "description": (
+            "Append a checkpoint (or progress) journal event to a task: body "
+            "text and/or data, optionally with current/total counters that "
+            "also update task progress. Optional episode_id links the event "
+            "to a session; version guards concurrency. Returns task and event."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer"},
+                "kind": {"type": "string",
+                         "enum": ["checkpoint", "progress"],
+                         "description": "Default checkpoint"},
+                "body": {"type": "string"},
+                "data": {"type": "object"},
+                "current": {"type": "integer", "minimum": 0},
+                "total": {"type": "integer", "minimum": 0},
+                "episode_id": {"type": "string"},
+                "version": {"type": "integer", "minimum": 1},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "work_link_session",
+        "description": (
+            "Link an episode/session to a task (role primary or supporting), "
+            "creating the work_session card if it does not exist yet. A new "
+            "primary session replaces the previous primary; repeated links "
+            "are idempotent. Returns task, session and link details."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer"},
+                "episode_id": {"type": "string"},
+                "role": {"type": "string", "enum": ["primary", "supporting"]},
+                "agent_id": {"type": "string",
+                             "description": "Session agent for a new card"},
+                "title": {"type": "string",
+                          "description": "Session title for a new card"},
+                "version": {"type": "integer", "minimum": 1},
+            },
+            "required": ["task_id", "episode_id"],
+        },
+    },
 ]
 
 
@@ -677,6 +816,86 @@ def _dispatch(name: str, args: dict) -> str:
     if name == "platform_whoami":
         return json.dumps(_call("GET", "/platform/whoami"),
                           ensure_ascii=False, separators=(",", ":"))
+    if name == "work_ready":
+        params = {}
+        for key in ("project", "kind", "assignee_agent", "agent_id",
+                    "owner_profile_slug", "episode_id"):
+            value = args.get(key)
+            if value not in (None, ""):
+                params[key] = value
+        for key in ("parent_id", "limit", "offset"):
+            value = args.get(key)
+            if value is not None:
+                params[key] = int(value)
+        res = _call("GET", "/work/ready", params=params or None)
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+    if name == "work_create":
+        body = {}
+        for key in ("project", "project_id", "parent_id", "kind", "title",
+                    "description", "acceptance", "status", "priority", "stage",
+                    "owner_profile_slug", "assignee_agent",
+                    "progress_current", "progress_total"):
+            value = args.get(key)
+            if value is not None:
+                body[key] = value
+        if not body.get("title"):
+            raise ValueError("work_create: title is required")
+        res = _call("POST", "/work/tasks", body=body)
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+    if name == "work_update":
+        task_id = args.get("task_id")
+        if task_id is None:
+            raise ValueError("work_update: task_id is required")
+        body = {}
+        for key in ("parent_id", "kind", "title", "description", "acceptance",
+                    "status", "priority", "stage", "owner_profile_slug",
+                    "assignee_agent", "progress_current", "progress_total",
+                    "version"):
+            if key in args and (args[key] is not None or key == "parent_id"):
+                body[key] = args[key]
+        if not body:
+            raise ValueError("work_update: no fields to update")
+        res = _call("PATCH", f"/work/tasks/{int(task_id)}", body=body)
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+    if name == "work_checkpoint":
+        task_id = args.get("task_id")
+        if task_id is None:
+            raise ValueError("work_checkpoint: task_id is required")
+        data = args.get("data")
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError("work_checkpoint: data must be an object")
+        payload = dict(data)
+        for key in ("current", "total"):
+            if args.get(key) is not None:
+                payload[key] = int(args[key])
+        body = {"kind": args.get("kind") or "checkpoint"}
+        if args.get("body") not in (None, ""):
+            body["body"] = str(args["body"])
+        if payload:
+            body["data"] = payload
+        if args.get("episode_id"):
+            body["episode_id"] = str(args["episode_id"])
+        if args.get("version") is not None:
+            body["version"] = int(args["version"])
+        res = _call("POST", f"/work/tasks/{int(task_id)}/events", body=body)
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+    if name == "work_link_session":
+        task_id = args.get("task_id")
+        episode_id = args.get("episode_id")
+        if task_id is None or not episode_id:
+            raise ValueError(
+                "work_link_session: task_id and episode_id are required")
+        body = {"episode_id": str(episode_id),
+                "role": args.get("role") or "primary"}
+        for key in ("agent_id", "title"):
+            if args.get(key) not in (None, ""):
+                body[key] = str(args[key])
+        if args.get("version") is not None:
+            body["version"] = int(args["version"])
+        res = _call("POST", f"/work/tasks/{int(task_id)}/sessions", body=body)
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
     raise ValueError(f"unknown tool: {name}")
 
 

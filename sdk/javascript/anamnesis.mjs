@@ -1331,6 +1331,475 @@ export class AnamnesisClient {
       "DELETE",
       `/platform/teams/${encodeURIComponent(String(team))}/members/${encodeURIComponent(String(profile))}`);
   }
+
+  // --- задачи, сессии и журнал процесса (этап 4) ---------------------------
+
+  /** GET /work/stats — сводка проектов, задач, сессий и событий. */
+  async workStats() {
+    return this.#request("GET", "/work/stats");
+  }
+
+  /** GET /work/projects. options: { status?, includeArchived?, limit?, offset? }. */
+  async workProjects(options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const params = {
+      limit: opts.limit === undefined ? 50 : opts.limit,
+      offset: opts.offset === undefined ? 0 : opts.offset,
+    };
+    if (opts.status) params.status = opts.status;
+    const archived = opts.includeArchived !== undefined
+      ? opts.includeArchived : opts.include_archived;
+    if (archived) params.include_archived = true;
+    return this.#request("GET", "/work/projects", { params });
+  }
+
+  /** POST /work/projects { key, name?, description? }. */
+  async workProjectCreate(key, name = "", description = "") {
+    const body = { key };
+    if (name) body.name = name;
+    if (description) body.description = description;
+    return this.#request("POST", "/work/projects", { body });
+  }
+
+  /** GET /work/projects/{key}. */
+  async workProject(key) {
+    return this.#request(
+      "GET", `/work/projects/${encodeURIComponent(String(key))}`);
+  }
+
+  /** PATCH /work/projects/{key} — только переданные поля. */
+  async workProjectUpdate(key, fields = {}) {
+    const f = fields && typeof fields === "object" ? fields : {};
+    const body = {};
+    for (const name of ["name", "description", "status"]) {
+      if (f[name] !== undefined && f[name] !== null) body[name] = f[name];
+    }
+    return this.#request(
+      "PATCH", `/work/projects/${encodeURIComponent(String(key))}`, { body });
+  }
+
+  /** DELETE /work/projects/{key} — архивировать проект. */
+  async workProjectArchive(key) {
+    return this.#request(
+      "DELETE", `/work/projects/${encodeURIComponent(String(key))}`);
+  }
+
+  /** GET /work/projects/{key}/events. options: { kind?, actorId?, limit?, beforeId?, order? }. */
+  async workProjectEvents(key, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const params = {
+      limit: opts.limit === undefined ? 100 : opts.limit,
+      order: opts.order || "desc",
+    };
+    if (opts.kind) params.kind = opts.kind;
+    const actorId = opts.actorId !== undefined ? opts.actorId : opts.actor_id;
+    if (actorId) params.actor_id = actorId;
+    const beforeId = opts.beforeId !== undefined ? opts.beforeId : opts.before_id;
+    if (beforeId !== undefined && beforeId !== null) params.before_id = beforeId;
+    return this.#request(
+      "GET", `/work/projects/${encodeURIComponent(String(key))}/events`,
+      { params });
+  }
+
+  /**
+   * GET /work/ready — готовые задачи по убыванию приоритета.
+   * options: { project?, kind?, assigneeAgent?, agentId?, ownerProfileSlug?,
+   * episodeId?, parentId?, limit?, offset? }.
+   */
+  async workReady(options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const params = {
+      limit: opts.limit === undefined ? 50 : opts.limit,
+      offset: opts.offset === undefined ? 0 : opts.offset,
+    };
+    for (const name of ["project", "kind"]) {
+      if (opts[name]) params[name] = opts[name];
+    }
+    for (const [camel, snake] of [
+      ["assigneeAgent", "assignee_agent"], ["agentId", "agent_id"],
+      ["ownerProfileSlug", "owner_profile_slug"], ["episodeId", "episode_id"],
+    ]) {
+      const value = opts[camel] !== undefined ? opts[camel] : opts[snake];
+      if (value) params[snake] = value;
+    }
+    const parentId = opts.parentId !== undefined ? opts.parentId : opts.parent_id;
+    if (parentId !== undefined && parentId !== null) params.parent_id = parentId;
+    return this.#request("GET", "/work/ready", { params });
+  }
+
+  /**
+   * GET /work/tasks. options: { project?, projectId?, status?, kind?, ready?,
+   * blocked?, assigneeAgent?, agentId?, ownerProfileSlug?, episodeId?,
+   * parentId?, includeArchived?, limit?, offset?, order? }.
+   */
+  async workTasks(options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const params = {
+      limit: opts.limit === undefined ? 50 : opts.limit,
+      offset: opts.offset === undefined ? 0 : opts.offset,
+      order: opts.order || "id",
+    };
+    for (const name of ["project", "status", "kind"]) {
+      if (opts[name]) params[name] = opts[name];
+    }
+    for (const name of ["ready", "blocked"]) {
+      if (opts[name] !== undefined && opts[name] !== null) params[name] = opts[name];
+    }
+    for (const [camel, snake] of [
+      ["assigneeAgent", "assignee_agent"], ["agentId", "agent_id"],
+      ["ownerProfileSlug", "owner_profile_slug"], ["episodeId", "episode_id"],
+    ]) {
+      const value = opts[camel] !== undefined ? opts[camel] : opts[snake];
+      if (value) params[snake] = value;
+    }
+    for (const [camel, snake] of [
+      ["parentId", "parent_id"], ["projectId", "project_id"],
+    ]) {
+      const value = opts[camel] !== undefined ? opts[camel] : opts[snake];
+      if (value !== undefined && value !== null) params[snake] = value;
+    }
+    const archived = opts.includeArchived !== undefined
+      ? opts.includeArchived : opts.include_archived;
+    if (archived) params.include_archived = true;
+    return this.#request("GET", "/work/tasks", { params });
+  }
+
+  /**
+   * POST /work/tasks — создать задачу.
+   * input: { title (required), project?, projectId?, parentId?, kind?,
+   * description?, acceptance?, status?, priority?, stage?, ownerProfileSlug?,
+   * assigneeAgent?, progressCurrent?, progressTotal? } (snake_case тоже).
+   */
+  async workTaskCreate(input = {}) {
+    const opts = input && typeof input === "object" ? input : {};
+    if (!opts.title) throw new TypeError("workTaskCreate: title is required");
+    const body = { title: opts.title };
+    for (const name of ["project", "kind", "description", "acceptance",
+      "status", "priority", "stage"]) {
+      if (opts[name] !== undefined && opts[name] !== null) body[name] = opts[name];
+    }
+    for (const [camel, snake] of [
+      ["projectId", "project_id"], ["parentId", "parent_id"],
+      ["ownerProfileSlug", "owner_profile_slug"],
+      ["assigneeAgent", "assignee_agent"],
+      ["progressCurrent", "progress_current"],
+      ["progressTotal", "progress_total"],
+    ]) {
+      const value = opts[camel] !== undefined ? opts[camel] : opts[snake];
+      if (value !== undefined && value !== null) body[snake] = value;
+    }
+    return this.#request("POST", "/work/tasks", { body });
+  }
+
+  /** GET /work/tasks/{id} — задача, сессии, факты и зависимости. */
+  async workTask(taskId) {
+    return this.#request(
+      "GET", `/work/tasks/${encodeURIComponent(String(taskId))}`);
+  }
+
+  /**
+   * PATCH /work/tasks/{id} — только переданные поля.
+   * fields: { title?, description?, acceptance?, kind?, status?, priority?,
+   * stage?, ownerProfileSlug?, assigneeAgent?, parentId? (null очищает),
+   * progressCurrent?, progressTotal?, version? } (snake_case тоже).
+   */
+  async workTaskUpdate(taskId, fields = {}) {
+    const f = fields && typeof fields === "object" ? fields : {};
+    const body = {};
+    for (const name of ["kind", "title", "description", "acceptance",
+      "status", "priority", "stage", "version"]) {
+      if (f[name] !== undefined) body[name] = f[name];
+    }
+    for (const [camel, snake] of [
+      ["parentId", "parent_id"], ["ownerProfileSlug", "owner_profile_slug"],
+      ["assigneeAgent", "assignee_agent"],
+      ["progressCurrent", "progress_current"],
+      ["progressTotal", "progress_total"],
+    ]) {
+      const value = f[camel] !== undefined ? f[camel] : f[snake];
+      if (value !== undefined) body[snake] = value;
+    }
+    return this.#request(
+      "PATCH", `/work/tasks/${encodeURIComponent(String(taskId))}`, { body });
+  }
+
+  /** DELETE /work/tasks/{id} — архивировать задачу. */
+  async workTaskArchive(taskId, version = null) {
+    const params = version !== null && version !== undefined ? { version } : null;
+    return this.#request(
+      "DELETE", `/work/tasks/${encodeURIComponent(String(taskId))}`, { params });
+  }
+
+  /** POST /work/tasks/{id}/restore — вернуть задачу из архива. */
+  async workTaskRestore(taskId, version = null) {
+    const options = version !== null && version !== undefined
+      ? { body: { version } } : {};
+    return this.#request(
+      "POST", `/work/tasks/${encodeURIComponent(String(taskId))}/restore`,
+      options);
+  }
+
+  /**
+   * POST /work/tasks/{id}/claim — взять или продлить lease.
+   * options: { agent?, ttlSeconds?/ttl_seconds?, force?, version? }.
+   */
+  async workClaim(taskId, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const body = { agent: opts.agent || "", force: Boolean(opts.force) };
+    const ttl = opts.ttlSeconds !== undefined ? opts.ttlSeconds : opts.ttl_seconds;
+    if (ttl !== undefined && ttl !== null) body.ttl_seconds = ttl;
+    if (opts.version !== undefined && opts.version !== null) {
+      body.version = opts.version;
+    }
+    return this.#request(
+      "POST", `/work/tasks/${encodeURIComponent(String(taskId))}/claim`,
+      { body });
+  }
+
+  /**
+   * POST /work/tasks/{id}/release — освободить lease.
+   * options: { agent?, force?, version? }.
+   */
+  async workRelease(taskId, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const body = { agent: opts.agent || "", force: Boolean(opts.force) };
+    if (opts.version !== undefined && opts.version !== null) {
+      body.version = opts.version;
+    }
+    return this.#request(
+      "POST", `/work/tasks/${encodeURIComponent(String(taskId))}/release`,
+      { body });
+  }
+
+  /**
+   * GET /work/events. options: { taskId?, project?, projectId?, episodeId?,
+   * kind?, actorId?, limit?, beforeId?, order? }.
+   */
+  async workEvents(options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const params = {
+      limit: opts.limit === undefined ? 100 : opts.limit,
+      order: opts.order || "desc",
+    };
+    for (const [camel, snake] of [
+      ["taskId", "task_id"], ["projectId", "project_id"],
+    ]) {
+      const value = opts[camel] !== undefined ? opts[camel] : opts[snake];
+      if (value !== undefined && value !== null) params[snake] = value;
+    }
+    for (const name of ["project", "kind"]) {
+      if (opts[name]) params[name] = opts[name];
+    }
+    for (const [camel, snake] of [
+      ["episodeId", "episode_id"], ["actorId", "actor_id"],
+    ]) {
+      const value = opts[camel] !== undefined ? opts[camel] : opts[snake];
+      if (value) params[snake] = value;
+    }
+    const beforeId = opts.beforeId !== undefined ? opts.beforeId : opts.before_id;
+    if (beforeId !== undefined && beforeId !== null) params.before_id = beforeId;
+    return this.#request("GET", "/work/events", { params });
+  }
+
+  /** GET /work/events/{id} — одно событие журнала. */
+  async workEvent(eventId) {
+    return this.#request(
+      "GET", `/work/events/${encodeURIComponent(String(eventId))}`);
+  }
+
+  /** GET /work/tasks/{id}/events. options: { kind?, actorId?, limit?, beforeId?, order? }. */
+  async workTaskEvents(taskId, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const params = {
+      limit: opts.limit === undefined ? 100 : opts.limit,
+      order: opts.order || "desc",
+    };
+    if (opts.kind) params.kind = opts.kind;
+    const actorId = opts.actorId !== undefined ? opts.actorId : opts.actor_id;
+    if (actorId) params.actor_id = actorId;
+    const beforeId = opts.beforeId !== undefined ? opts.beforeId : opts.before_id;
+    if (beforeId !== undefined && beforeId !== null) params.before_id = beforeId;
+    return this.#request(
+      "GET", `/work/tasks/${encodeURIComponent(String(taskId))}/events`,
+      { params });
+  }
+
+  /**
+   * POST /work/tasks/{id}/events — добавить событие в журнал.
+   * Вызов: workTaskEventAdd(taskId, kind, { body?, data?, episodeId?, version? })
+   * или workTaskEventAdd(taskId, { kind, ... }).
+   */
+  async workTaskEventAdd(taskId, kindOrEvent, options = {}) {
+    const opts = typeof kindOrEvent === "string"
+      ? { ...(options && typeof options === "object" ? options : {}), kind: kindOrEvent }
+      : (kindOrEvent && typeof kindOrEvent === "object" ? kindOrEvent : {});
+    if (!opts.kind) throw new TypeError("workTaskEventAdd: kind is required");
+    const body = { kind: opts.kind };
+    if (opts.body !== undefined && opts.body !== null && opts.body !== "") {
+      body.body = String(opts.body);
+    }
+    if (opts.data !== undefined && opts.data !== null) body.data = opts.data;
+    const episodeId = opts.episodeId !== undefined ? opts.episodeId : opts.episode_id;
+    if (episodeId) body.episode_id = episodeId;
+    if (opts.version !== undefined && opts.version !== null) {
+      body.version = opts.version;
+    }
+    return this.#request(
+      "POST", `/work/tasks/${encodeURIComponent(String(taskId))}/events`,
+      { body });
+  }
+
+  /**
+   * Чекпоинт задачи (kind=checkpoint|progress).
+   * options: { kind?, body?, data?, episodeId?, version? }.
+   */
+  async workCheckpoint(taskId, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    return this.workTaskEventAdd(taskId, {
+      kind: opts.kind || "checkpoint",
+      body: opts.body,
+      data: opts.data,
+      episodeId: opts.episodeId !== undefined ? opts.episodeId : opts.episode_id,
+      version: opts.version,
+    });
+  }
+
+  /** GET /work/tasks/{id}/dependencies — рёбра зависимостей. */
+  async workDependencies(taskId) {
+    return this.#request(
+      "GET", `/work/tasks/${encodeURIComponent(String(taskId))}/dependencies`);
+  }
+
+  /** POST /work/tasks/{id}/dependencies — добавить связь. */
+  async workDependencyAdd(taskId, dependsOn, relation = "blocks") {
+    return this.#request(
+      "POST", `/work/tasks/${encodeURIComponent(String(taskId))}/dependencies`,
+      { body: { depends_on: dependsOn, relation } });
+  }
+
+  /** DELETE /work/tasks/{id}/dependencies/{dependsOnId}?relation=. */
+  async workDependencyRemove(taskId, dependsOnId, relation = "blocks") {
+    return this.#request(
+      "DELETE",
+      `/work/tasks/${encodeURIComponent(String(taskId))}/dependencies/${encodeURIComponent(String(dependsOnId))}`,
+      { params: { relation } });
+  }
+
+  /** GET /work/tasks/{id}/sessions — сессии задачи. */
+  async workTaskSessions(taskId) {
+    return this.#request(
+      "GET", `/work/tasks/${encodeURIComponent(String(taskId))}/sessions`);
+  }
+
+  /**
+   * POST /work/tasks/{id}/sessions — связать сессию с задачей.
+   * options: { role?, agentId?, title?, version? }.
+   */
+  async workLinkSession(taskId, episodeId, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const body = { episode_id: episodeId, role: opts.role || "primary" };
+    const agentId = opts.agentId !== undefined ? opts.agentId : opts.agent_id;
+    if (agentId) body.agent_id = agentId;
+    if (opts.title) body.title = opts.title;
+    if (opts.version !== undefined && opts.version !== null) {
+      body.version = opts.version;
+    }
+    return this.#request(
+      "POST", `/work/tasks/${encodeURIComponent(String(taskId))}/sessions`,
+      { body });
+  }
+
+  /** DELETE /work/tasks/{id}/sessions/{episodeId}. */
+  async workUnlinkSession(taskId, episodeId, version = null) {
+    const params = version !== null && version !== undefined ? { version } : null;
+    return this.#request(
+      "DELETE",
+      `/work/tasks/${encodeURIComponent(String(taskId))}/sessions/${encodeURIComponent(String(episodeId))}`,
+      { params });
+  }
+
+  /** GET /work/tasks/{id}/facts — связанные факты. */
+  async workTaskFacts(taskId) {
+    return this.#request(
+      "GET", `/work/tasks/${encodeURIComponent(String(taskId))}/facts`);
+  }
+
+  /** POST /work/tasks/{id}/facts — связать факт с задачей. */
+  async workTaskFactLink(taskId, factId) {
+    return this.#request(
+      "POST", `/work/tasks/${encodeURIComponent(String(taskId))}/facts`,
+      { body: { fact_id: factId } });
+  }
+
+  /** DELETE /work/tasks/{id}/facts/{factId}. */
+  async workTaskFactUnlink(taskId, factId) {
+    return this.#request(
+      "DELETE",
+      `/work/tasks/${encodeURIComponent(String(taskId))}/facts/${encodeURIComponent(String(factId))}`);
+  }
+
+  /** GET /work/sessions. options: { agentId?, status?, limit?, offset? }. */
+  async workSessions(options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const params = {
+      limit: opts.limit === undefined ? 50 : opts.limit,
+      offset: opts.offset === undefined ? 0 : opts.offset,
+    };
+    const agentId = opts.agentId !== undefined ? opts.agentId : opts.agent_id;
+    if (agentId) params.agent_id = agentId;
+    if (opts.status) params.status = opts.status;
+    return this.#request("GET", "/work/sessions", { params });
+  }
+
+  /** POST /work/sessions — создать карточку сессии. options: { agentId?, title?, status? }. */
+  async workSessionCreate(episodeId, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const body = { episode_id: episodeId, status: opts.status || "active" };
+    const agentId = opts.agentId !== undefined ? opts.agentId : opts.agent_id;
+    if (agentId) body.agent_id = agentId;
+    if (opts.title) body.title = opts.title;
+    return this.#request("POST", "/work/sessions", { body });
+  }
+
+  /** GET /work/sessions/{episodeId}. */
+  async workSession(episodeId) {
+    return this.#request(
+      "GET", `/work/sessions/${encodeURIComponent(String(episodeId))}`);
+  }
+
+  /** PATCH /work/sessions/{episodeId} — agentId, title, status. */
+  async workSessionUpdate(episodeId, fields = {}) {
+    const f = fields && typeof fields === "object" ? fields : {};
+    const body = {};
+    const agentId = f.agentId !== undefined ? f.agentId : f.agent_id;
+    if (agentId !== undefined && agentId !== null) body.agent_id = agentId;
+    for (const name of ["title", "status"]) {
+      if (f[name] !== undefined && f[name] !== null) body[name] = f[name];
+    }
+    return this.#request(
+      "PATCH", `/work/sessions/${encodeURIComponent(String(episodeId))}`,
+      { body });
+  }
+
+  /** GET /work/events/{id}/facts — факты, связанные с событием. */
+  async workEventFacts(eventId) {
+    return this.#request(
+      "GET", `/work/events/${encodeURIComponent(String(eventId))}/facts`);
+  }
+
+  /** POST /work/events/{id}/facts — связать факт с событием. */
+  async workEventFactLink(eventId, factId) {
+    return this.#request(
+      "POST", `/work/events/${encodeURIComponent(String(eventId))}/facts`,
+      { body: { fact_id: factId } });
+  }
+
+  /** DELETE /work/events/{id}/facts/{factId}. */
+  async workEventFactUnlink(eventId, factId) {
+    return this.#request(
+      "DELETE",
+      `/work/events/${encodeURIComponent(String(eventId))}/facts/${encodeURIComponent(String(factId))}`);
+  }
 }
 
 // snake_case-алиасы, совпадающие с именами методов Python SDK.
@@ -1393,6 +1862,43 @@ const SNAKE_ALIASES = {
   add_team_member: "addTeamMember",
   update_team_member: "updateTeamMember",
   remove_team_member: "removeTeamMember",
+  work_stats: "workStats",
+  work_projects: "workProjects",
+  work_project_create: "workProjectCreate",
+  work_project: "workProject",
+  work_project_update: "workProjectUpdate",
+  work_project_archive: "workProjectArchive",
+  work_project_events: "workProjectEvents",
+  work_ready: "workReady",
+  work_tasks: "workTasks",
+  work_task_create: "workTaskCreate",
+  work_task: "workTask",
+  work_task_update: "workTaskUpdate",
+  work_task_archive: "workTaskArchive",
+  work_task_restore: "workTaskRestore",
+  work_claim: "workClaim",
+  work_release: "workRelease",
+  work_events: "workEvents",
+  work_event: "workEvent",
+  work_task_events: "workTaskEvents",
+  work_task_event_add: "workTaskEventAdd",
+  work_checkpoint: "workCheckpoint",
+  work_dependencies: "workDependencies",
+  work_dependency_add: "workDependencyAdd",
+  work_dependency_remove: "workDependencyRemove",
+  work_task_sessions: "workTaskSessions",
+  work_link_session: "workLinkSession",
+  work_unlink_session: "workUnlinkSession",
+  work_task_facts: "workTaskFacts",
+  work_task_fact_link: "workTaskFactLink",
+  work_task_fact_unlink: "workTaskFactUnlink",
+  work_sessions: "workSessions",
+  work_session_create: "workSessionCreate",
+  work_session: "workSession",
+  work_session_update: "workSessionUpdate",
+  work_event_facts: "workEventFacts",
+  work_event_fact_link: "workEventFactLink",
+  work_event_fact_unlink: "workEventFactUnlink",
 };
 
 for (const [snake, camel] of Object.entries(SNAKE_ALIASES)) {

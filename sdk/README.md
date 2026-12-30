@@ -227,6 +227,9 @@ try {
 | `memfs_export(format="json", scope="docs")` | `memfsExport(format = "json", scope = "docs")` | `GET /memfs/export` |
 | `memfs_import(files, mode="merge", base_commit=None, force=False, dry_run=False, message=None)` | `memfsImport(files, options = {})` или `memfsImport({ files, ... })` | `POST /memfs/import` |
 
+Методы этапа 4 (`work_*` / `work*`) собраны в подразделе «Задачи и сессии
+(этап 4)» ниже; они требуют сервер этапа 4.
+
 `remember(..., **extra)` / `remember(text, { ...extra })` пробрасывают
 дополнительные поля `RememberIn`: `priority`, `ttl_days`, `expires_at`,
 `source_path`, `source_line`, `episode_id`, `occurred_at` и др. (значения
@@ -302,6 +305,99 @@ if (page.next_cursor) {
 const preview = await client.forget({ agent_id: "planner", dry_run: true });
 const plan = await client.expire({ agent_id: "planner", dry_run: true });
 ```
+
+### Задачи и сессии (этап 4)
+
+Полный контракт, статусы, коды ошибок и точные ответы — в
+[docs/work.md](../docs/work.md). Методы — тонкие обёртки над `/work/*`: тот же
+токен, тот же `team`/`X-Context-Team` и та же изоляция store; данные хранятся
+в текущем store профиля/команды, `reader` читает, `editor` пишет, владелец
+записи или `admin` архивирует задачи и меняет статус проекта, `force` в
+claim/release — только `admin`. Сервер должен быть этапа 4: на старом сервере
+вызовы вернут `404`/ошибку `AnamnesisError`.
+
+| Python | JavaScript | HTTP |
+|---|---|---|
+| `work_stats()` | `workStats()` | `GET /work/stats` |
+| `work_projects(status="", include_archived=False, limit=50, offset=0)` | `workProjects(options = {})` | `GET /work/projects` |
+| `work_project_create(key, name="", description="")` | `workProjectCreate(key, name = "", description = "")` | `POST /work/projects` |
+| `work_project(key)` | `workProject(key)` | `GET /work/projects/{key}` |
+| `work_project_update(key, **fields)` | `workProjectUpdate(key, fields)` | `PATCH /work/projects/{key}` |
+| `work_project_archive(key)` | `workProjectArchive(key)` | `DELETE /work/projects/{key}` |
+| `work_project_events(key, kind="", actor_id="", limit=100, before_id=None, order="desc")` | `workProjectEvents(key, options = {})` | `GET /work/projects/{key}/events` |
+| `work_ready(project="", kind="", assignee_agent="", agent_id="", owner_profile_slug="", episode_id="", parent_id=None, limit=50, offset=0)` | `workReady(options = {})` | `GET /work/ready` |
+| `work_tasks(project="", status="", kind="", ready=None, blocked=None, assignee_agent="", agent_id="", owner_profile_slug="", episode_id="", parent_id=None, project_id=None, include_archived=False, limit=50, offset=0, order="id")` | `workTasks(options = {})` | `GET /work/tasks` |
+| `work_task_create(title, project="", *, project_id=None, **fields)` | `workTaskCreate({ title, ... })` | `POST /work/tasks` |
+| `work_task(task_id)` | `workTask(taskId)` | `GET /work/tasks/{id}` |
+| `work_task_update(task_id, **fields)` | `workTaskUpdate(taskId, fields)` | `PATCH /work/tasks/{id}` |
+| `work_task_archive(task_id, version=None)` | `workTaskArchive(taskId, version = null)` | `DELETE /work/tasks/{id}?version=` |
+| `work_task_restore(task_id, version=None)` | `workTaskRestore(taskId, version = null)` | `POST /work/tasks/{id}/restore` |
+| `work_claim(task_id, agent="", ttl_seconds=None, force=False, version=None)` | `workClaim(taskId, options = {})` | `POST /work/tasks/{id}/claim` |
+| `work_release(task_id, agent="", force=False, version=None)` | `workRelease(taskId, options = {})` | `POST /work/tasks/{id}/release` |
+| `work_events(task_id=None, project="", project_id=None, episode_id="", kind="", actor_id="", limit=100, before_id=None, order="desc")` | `workEvents(options = {})` | `GET /work/events` |
+| `work_event(event_id)` | `workEvent(eventId)` | `GET /work/events/{id}` |
+| `work_task_events(task_id, kind="", actor_id="", limit=100, before_id=None, order="desc")` | `workTaskEvents(taskId, options = {})` | `GET /work/tasks/{id}/events` |
+| `work_task_event_add(task_id, kind, body="", data=None, episode_id="", version=None)` | `workTaskEventAdd(taskId, kind, options)` или `workTaskEventAdd(taskId, { kind, ... })` | `POST /work/tasks/{id}/events` |
+| `work_checkpoint(task_id, kind="checkpoint", body="", data=None, episode_id="", version=None)` | `workCheckpoint(taskId, options = {})` | то же событие `checkpoint`/`progress` |
+| `work_dependencies(task_id)` | `workDependencies(taskId)` | `GET /work/tasks/{id}/dependencies` |
+| `work_dependency_add(task_id, depends_on, relation="blocks")` | `workDependencyAdd(taskId, dependsOn, relation = "blocks")` | `POST /work/tasks/{id}/dependencies` |
+| `work_dependency_remove(task_id, depends_on_id, relation="blocks")` | `workDependencyRemove(taskId, dependsOnId, relation = "blocks")` | `DELETE /work/tasks/{id}/dependencies/{depends_on_id}?relation=` |
+| `work_task_sessions(task_id)` | `workTaskSessions(taskId)` | `GET /work/tasks/{id}/sessions` |
+| `work_link_session(task_id, episode_id, role="primary", agent_id="", title="", version=None)` | `workLinkSession(taskId, episodeId, options = {})` | `POST /work/tasks/{id}/sessions` |
+| `work_unlink_session(task_id, episode_id, version=None)` | `workUnlinkSession(taskId, episodeId, version = null)` | `DELETE /work/tasks/{id}/sessions/{episode_id}` |
+| `work_task_facts(task_id)` | `workTaskFacts(taskId)` | `GET /work/tasks/{id}/facts` |
+| `work_task_fact_link(task_id, fact_id)` | `workTaskFactLink(taskId, factId)` | `POST /work/tasks/{id}/facts` |
+| `work_task_fact_unlink(task_id, fact_id)` | `workTaskFactUnlink(taskId, factId)` | `DELETE /work/tasks/{id}/facts/{fact_id}` |
+| `work_sessions(agent_id="", status="", limit=50, offset=0)` | `workSessions(options = {})` | `GET /work/sessions` |
+| `work_session_create(episode_id, agent_id="", title="", status="active")` | `workSessionCreate(episodeId, options = {})` | `POST /work/sessions` |
+| `work_session(episode_id)` | `workSession(episodeId)` | `GET /work/sessions/{episode_id}` |
+| `work_session_update(episode_id, **fields)` | `workSessionUpdate(episodeId, fields)` | `PATCH /work/sessions/{episode_id}` |
+| `work_event_facts(event_id)` | `workEventFacts(eventId)` | `GET /work/events/{id}/facts` |
+| `work_event_fact_link(event_id, fact_id)` | `workEventFactLink(eventId, factId)` | `POST /work/events/{id}/facts` |
+| `work_event_fact_unlink(event_id, fact_id)` | `workEventFactUnlink(eventId, factId)` | `DELETE /work/events/{id}/facts/{fact_id}` |
+
+В JavaScript у всех 37 методов есть `snake_case`-алиасы (`work_stats` →
+`workStats` и т. п.); аргументы-опции принимают `camelCase` (`projectId`,
+`assigneeAgent`, `ttlSeconds`, `beforeId`, `includeArchived`, `episodeId`, …)
+и `snake_case`. `workTaskCreate` требует `title` и без него бросает
+`TypeError`; `workTaskEventAdd` требует `kind`; `workCheckpoint` — тонкая
+обёртка над `workTaskEventAdd` с `kind` по умолчанию `checkpoint`. В Python
+`work_task_create` принимает `title` первым позиционным аргументом, остальные
+поля — именованно; `work_project_update`, `work_task_update` и
+`work_session_update` отправляют только переданные поля.
+
+```python
+proj = client.work_project_create("release", "Релиз")
+task = client.work_task_create("Проверить миграцию v5", project="release")["task"]
+client.work_claim(task["id"], agent="worker-1", ttl_seconds=3600)
+client.work_checkpoint(task["id"], kind="progress",
+                       data={"current": 1, "total": 2})
+client.work_task_fact_link(task["id"], 42)
+print(client.work_ready(project="release"))
+print(client.work_events(project="release", order="asc"))
+```
+
+```js
+const proj = await client.workProjectCreate("release", "Релиз");
+const task = (await client.workTaskCreate({
+  title: "Проверить миграцию v5", project: "release",
+})).task;
+await client.workClaim(task.id, { agent: "worker-1", ttlSeconds: 3600 });
+await client.workCheckpoint(task.id, {
+  kind: "progress", data: { current: 1, total: 2 },
+});
+await client.workTaskFactLink(task.id, 42);
+console.log(await client.workReady({ project: "release" }));
+console.log(await client.workEvents({ project: "release", order: "asc" }));
+```
+
+MCP-инструменты этапа 4 (тот же `ANAMNESIS_URL`/`ANAMNESIS_TOKEN` и при
+необходимости `ANAMNESIS_TEAM`): `work_ready` (список готовых задач),
+`work_create` (создать задачу), `work_update` (изменить задачу),
+`work_checkpoint` (добавить `checkpoint`/`progress`-событие; `current`/`total`
+мержатся в `data`) и `work_link_session` (привязать сессию к задаче). Это все
+work-инструменты MCP: claim/release, зависимости, архив и связи с фактами
+доступны через REST или SDK. Полные параметры — в [docs/work.md](../docs/work.md).
 
 ### Профиль, таймлайн, MemFS
 
@@ -612,6 +708,11 @@ console.log(await docs.sync());
   `.md`/`.txt` не берутся.
 * Разделы «код» и «платформа» требуют соответствующей версии сервера;
   SDK не проверяет версию и не эмулирует отсутствующие эндпоинты.
+* Методы `work_*`/`work*` требуют сервер этапа 4 (REST `/work/*`, схема
+  v5/таблицы `work_*`); MCP-покрытие ограничено пятью инструментами
+  (`work_ready`, `work_create`, `work_update`, `work_checkpoint`,
+  `work_link_session`). SDK не создаёт задачи/факты автоматически и не
+  проверяет роли локально — права и изоляция store остаются на сервере.
 * В браузере для `anamnesis.mjs` нужен CORS на сервере Anamnesis;
   коннекторы к файловой системе — только Node.
 

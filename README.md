@@ -235,7 +235,29 @@ auto-provisioning and group-to-team/root mapping). Startup with
 `ANAMNESIS_UI=1` requires at least one sign-in method: a local account, valid
 OIDC, or `ANAMNESIS_TOKEN` as break-glass. See [docs/auth.md](docs/auth.md) for
 the sign-in model, [docs/ops.md](docs/ops.md) for operating it, and
-[docs/update.md](docs/update.md) for the schema v4 upgrade steps.
+[docs/update.md](docs/update.md) for the schema v4/v5 upgrade steps.
+
+## Tasks and sessions (stage 4)
+
+Stage 4 adds a small work tracker for agents and people, stored in the same
+store as memory: your personal profile store, or the shared team store selected
+with `X-Context-Team`. Projects, tasks (`goal`/`task`/`bug`/`idea`, statuses
+`pending`/`active`/`blocked`/`paused`/`done`/`cancelled`, priorities, progress,
+parent trees), dependencies (`blocks`/`relates`/`duplicates`/`supersedes`),
+agent `claim`/`release` leases with a TTL (`ANAMNESIS_WORK_CLAIM_TTL`), an
+append-only event journal, session cards with `primary`/`supporting` task links,
+and links from tasks or events to existing facts live under `/work/*`. Each
+store keeps its own rows and independent ids; `reader` can read, `editor` can
+write, and an owner (`created_by`) or an `admin` can archive/restore a task or
+change a project's status; `force` claim/release is admin-only. Tasks are never
+deleted physically — they are archived.
+
+The API is token-only (`/work/*`), with five MCP tools (`work_ready`,
+`work_create`, `work_update`, `work_checkpoint`, `work_link_session`) and
+`work_*` methods in both SDKs. The HTML/JS pages are planned for stage 5, and
+there is no automatic task extraction from chats or automatic summary facts.
+The full contract, route list, error codes and SDK/MCP mapping are in
+[docs/work.md](docs/work.md).
 
 ## Entry points
 
@@ -285,6 +307,7 @@ The main environment variables:
 | `ANAMNESIS_AUTH_COOKIE_SECURE`, `ANAMNESIS_AUTH_SESSION_TTL`, `ANAMNESIS_AUTH_SESSION_IDLE`, `ANAMNESIS_AUTH_MAX_FAILS`, `ANAMNESIS_AUTH_FAIL_WINDOW`, `ANAMNESIS_AUTH_ARGON2_*` | secure cookies; `43200`/`7200` s; `10`/`900` s; Argon2id `3`/`65536`/`2` | Browser sign-in settings: cookie security, absolute/idle session lifetime, failed-login limit and window, Argon2id cost; see [docs/auth.md](docs/auth.md) and [docs/ops.md](docs/ops.md) |
 | `ANAMNESIS_OIDC_*` | OIDC off | Authentik/OIDC issuer, client id/secret, redirect URI, provider, scopes, timeout, auto-provisioning allow-lists, email linking and flow TTL; see [docs/auth.md](docs/auth.md) and [docs/ops.md](docs/ops.md) |
 | `ANAMNESIS_TRUSTED_PROXY` | `0` | `1` trusts the leftmost `X-Forwarded-For` for the audit/session IP hash; enable only behind a trusted reverse proxy that overwrites the header |
+| `ANAMNESIS_WORK_CLAIM_TTL` | `3600` | Default task-claim lease in seconds, read at claim time; allowed range `30`–`604800` (a non-numeric value falls back to `3600`). Per-task `ttl_seconds` overrides it; see [docs/work.md](docs/work.md) |
 | `ANAMNESIS_LOG_LEVEL` | `INFO` | stderr log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`, or `10`–`50`) |
 | `ANAMNESIS_MAX_TEXT_CHARS` | `20000` | Maximum length of one `text` value in `/remember`, bulk/version input and `/ingest` items |
 | `ANAMNESIS_MAX_BATCH_ITEMS` | `1000` | Maximum number of items per `/remember_bulk`, `/source/version` or `/ingest` request |
@@ -362,7 +385,8 @@ The rest of the guides cover [graph and LLM consolidation](docs/graph-llm.md),
 [code understanding](docs/code.md), [profiles and timeline](docs/profile-timeline.md),
 [MemFS](docs/memfs.md), [teams](docs/teamwork.md) and
 [platform](docs/platform.md), plus [accounts and sign-in](docs/auth.md) for
-local accounts, sessions and OIDC/Authentik. For day-to-day work, see
+local accounts, sessions and OIDC/Authentik, and [tasks and sessions](docs/work.md)
+for stage 4. For day-to-day work, see
 [writing memory](docs/writing.md), [ingestion and client integration](docs/ingestion.md),
 [operations](docs/ops.md) and [updating](docs/update.md).
 

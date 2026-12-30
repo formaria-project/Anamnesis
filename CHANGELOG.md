@@ -162,6 +162,37 @@
   including the partial unique `ux_platform_account_email`, and
   `platform_member.source`; it is idempotent and preserves existing data with
   old memberships marked `'manual'`.
+- Stage 4 work tracker: REST `/work/*` for projects, tasks (`goal`/`task`/`bug`/
+  `idea`, six statuses, parent trees, priorities, progress), dependencies
+  (`blocks`/`relates`/`duplicates`/`supersedes`), agent `claim`/`release`
+  leases with a TTL (`ANAMNESIS_WORK_CLAIM_TTL`, default `3600`, 30…604800, read
+  at claim time and lazily expired), an append-only event journal with
+  `before_id` pagination and idempotent `completed`/`cancelled`/`blocked`
+  events, session cards and `primary`/`supporting` task links, and links from
+  tasks or events to existing facts without copying text. Tasks carry an
+  optimistic `version` (`If-Match` is accepted on task mutations); archive and
+  restore replace physical deletion; `owner_profile_slug` is a label, while
+  ownership is the creator (`created_by`) and `admin` can force claim/release
+  and archive any task. All `work_*` live in the current profile/team store and
+  are isolated like other data (`X-Context-Team`).
+- Stage 4 storage: SQLite adds `work_project`, `work_task`, `work_dependency`,
+  `work_session`, `work_task_session`, `work_event` and `work_fact_link` plus
+  20 `ix_work_*`/`ux_work_*` indexes and a `facts_work_link_ad` trigger that
+  removes fact links when a fact is physically deleted; existing SQLite stores
+  get them from `SCHEMA` at start. PostgreSQL raises `PG_SCHEMA_VERSION` to `5`: additive,
+  idempotent migration v5 creates the same seven tables and 20 indexes in
+  `public` and every `tenant_*` schema with `BIGINT IDENTITY`, `TIMESTAMPTZ`,
+  `JSONB` and FK/CHECK constraints. The schema v5 migration is covered by
+  `tests/test_postgres_backend.py::test_pg_schema_v5_work_tables_indexes_and_migration`;
+  SQLite behaviour is covered by `tests/test_work.py` (13 tests).
+- Stage 4 client surfaces: MCP tools `work_ready`, `work_create`, `work_update`,
+  `work_checkpoint` and `work_link_session`; 37 work methods in the Python SDK
+  (`work_stats`, `work_projects`, `work_tasks`, `work_ready`, `work_claim`,
+  `work_events`, `work_link_session`, …) and JavaScript SDK (`workStats`, …,
+  with snake_case aliases), all with the same auth/store rules and SDK error
+  handling as memory methods. HTML/JS `/ui` pages for the tracker are planned
+  for stage 5; automatic task extraction from chat and automatic summary facts
+  are not included.
 
 ### Changed
 - Empty `ANAMNESIS_TOKEN` now requires an explicit
@@ -194,6 +225,12 @@
   v4. With `ANAMNESIS_UI=1`, an empty `ANAMNESIS_TOKEN` is accepted when a local
   account or OIDC is configured; the token remains the root/break-glass token
   and public data API authentication is still required.
+- New `docs/work.md` (stage 4 contract) and updates to `docs/api.md`,
+  `docs/storage.md`, `docs/postgres.md`, `docs/teamwork.md`, `docs/ops.md`,
+  `docs/update.md`, `docs/platform.md`, `docs/ingestion.md`,
+  `docs/architecture.md`, `README.md`, `README.ru.md` and `sdk/README.md`
+  describe `/work/*`, `work_*` storage and schema v5, roles/isolation, MCP/SDK
+  methods, operations and the stage-4 upgrade.
 
 ## 0.2.0 — 2026-12-29
 

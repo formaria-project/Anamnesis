@@ -241,6 +241,33 @@ GET /memfs/export ──► json/tar/tar.gz/zip/git-bare-tar (stdlib, детер
 ревизия и пересчёт facts в той же транзакции. Нет файлового watcher: сервер не
 читает и не пишет диск, обмен — только API/архивы. Подробно — [memfs.md](memfs.md).
 
+### 10. Задачи, сессии и журнал процесса (этап 4)
+
+```
+GET /work/ready ──► work_task + work_dependency(blocks) + вычисляемые blocked/ready
+POST /work/tasks ──► work_task + work_event(created) в одном store
+POST .../claim ──► claimed_by/claim_expires_at + version+1 + work_event(claimed)
+POST .../events ──► work_event(append-only) + материализованные status/progress/stage
+                    └─ _propagate_dependents: auto blocked/unblocked для blocks
+GET /work/events ──► лента по id с before_id-пагинацией и фильтрами
+```
+
+Трекер (`server/work.py`) — структурные данные в том же store и той же
+транзакционной БД, что и память: `work_project`, `work_task`,
+`work_dependency`, `work_session`, `work_task_session`, `work_event`,
+`work_fact_link`. Это не факты и не провенанс: они не индексируются в
+FTS/векторы/граф, не участвуют в `/recall`, `/context`, TTL и LLM-консолидации;
+чтение и запись идут чистым SQL. `work_task.status` — материализованное поле,
+`blocked`/`ready` — вычисляемые по графу зависимостей и активному claim,
+`version` — оптимистическая блокировка, `work_event` — append-only журнал.
+TTL claim ленивый (фонового снятия нет). Сессии — карточки с `episode_id`;
+связи задача↔сессия и задача/событие↔факт хранят только ссылки (факты не
+копируются). Права и изоляция — общие для store (токен, роль участника,
+`X-Context-Team`), плюс владелец записи/`admin` для архива и статуса проекта,
+`admin` для `force`; MCP и SDK — тонкие обёртки `/work/*`. HTML/JS-страницы
+`/ui` появятся на этапе 5; автоматического извлечения задач из чата нет.
+Контракт — [work.md](work.md).
+
 ## Почему именно так
 
 | Решение | Причина |
@@ -253,3 +280,4 @@ GET /memfs/export ──► json/tar/tar.gz/zip/git-bare-tar (stdlib, детер
 | Хук на сервере | клиент остаётся тонким: тюнинг выдачи не требует обновлять агента |
 | MemFS в БД, а не в файлах | транзакция markdown + ревизия + факты + FTS/эмбеддинги; API один для агентов и тенантов, git-экспорт воспроизводим |
 | Профиль/таймлайн без эмбеддингов | структурные данные читаются SQL; recall не смешивает их с фактами и не тратит бюджет на профиль |
+| Трекер в том же store, отдельные таблицы | нет второго сервиса/хранилища; изоляция store и бэкап наследуются, а задачи/журнал не смешиваются с памятью и её поиском |

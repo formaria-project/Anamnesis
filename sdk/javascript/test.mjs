@@ -1674,6 +1674,263 @@ test("MemoryDirectoryConnector: source_path is truncated to 512 chars", async ()
   assert.equal(items[0].text, "deep note");
 });
 
+test("work task tracker methods and snake_case aliases", async () => {
+  const responses = Array.from({ length: 80 }, () => ({ json: { ok: true } }));
+  const { client, calls } = makeClient(...responses);
+  const last = () => calls[calls.length - 1];
+
+  await client.workStats();
+  assert.equal(last().method, "GET");
+  assert.equal(pathOf(last().url), "/work/stats");
+
+  await client.workProjects({ status: "active", includeArchived: true, limit: 7, offset: 3 });
+  assert.equal(last().method, "GET");
+  assert.equal(pathOf(last().url), "/work/projects");
+  assert.deepEqual(queryOf(last().url), {
+    status: "active", include_archived: "true", limit: "7", offset: "3",
+  });
+
+  await client.workProjectCreate("alpha", "Alpha", "Desc");
+  assert.deepEqual(last().body, { key: "alpha", name: "Alpha", description: "Desc" });
+  assert.equal(pathOf(last().url), "/work/projects");
+
+  await client.workProject("my key");
+  assert.equal(last().method, "GET");
+  assert.equal(pathOf(last().url), "/work/projects/my%20key");
+
+  await client.workProjectUpdate("alpha", { name: "New", status: undefined });
+  assert.equal(last().method, "PATCH");
+  assert.deepEqual(last().body, { name: "New" });
+
+  await client.workProjectArchive("alpha");
+  assert.equal(last().method, "DELETE");
+  assert.equal(pathOf(last().url), "/work/projects/alpha");
+
+  await client.workProjectEvents("alpha", {
+    kind: "created", actorId: "account:1", limit: 5, beforeId: 9, order: "asc",
+  });
+  assert.equal(pathOf(last().url), "/work/projects/alpha/events");
+  assert.deepEqual(queryOf(last().url), {
+    kind: "created", actor_id: "account:1", limit: "5", before_id: "9", order: "asc",
+  });
+
+  await client.workReady({
+    project: "alpha", kind: "task", assigneeAgent: "bot", agent_id: "agent:1",
+    ownerProfileSlug: "ed", episodeId: "ep-1", parentId: 4, limit: 5, offset: 2,
+  });
+  assert.equal(last().method, "GET");
+  assert.equal(pathOf(last().url), "/work/ready");
+  assert.deepEqual(queryOf(last().url), {
+    project: "alpha", kind: "task", assignee_agent: "bot", agent_id: "agent:1",
+    owner_profile_slug: "ed", episode_id: "ep-1", parent_id: "4",
+    limit: "5", offset: "2",
+  });
+
+  await client.workTasks({
+    project: "alpha", status: "pending", kind: "bug", ready: true, blocked: false,
+    assignee_agent: "bot", agentId: "agent:1", ownerProfileSlug: "ed",
+    episode_id: "ep-1", parentId: 4, projectId: 2, includeArchived: true,
+    limit: 5, offset: 2, order: "ready",
+  });
+  assert.equal(pathOf(last().url), "/work/tasks");
+  assert.deepEqual(queryOf(last().url), {
+    project: "alpha", status: "pending", kind: "bug", ready: "true", blocked: "false",
+    assignee_agent: "bot", agent_id: "agent:1", owner_profile_slug: "ed",
+    episode_id: "ep-1", parent_id: "4", project_id: "2",
+    include_archived: "true", limit: "5", offset: "2", order: "ready",
+  });
+
+  await client.workTaskCreate({
+    title: "Fix", project: "alpha", project_id: 2, kind: "bug", priority: 5,
+    parentId: null,
+  });
+  assert.equal(last().method, "POST");
+  assert.deepEqual(last().body, {
+    title: "Fix", project: "alpha", project_id: 2, kind: "bug", priority: 5,
+  });
+  await assert.rejects(async () => client.workTaskCreate({}), TypeError);
+
+  await client.workTask(3);
+  assert.equal(pathOf(last().url), "/work/tasks/3");
+
+  await client.workTaskUpdate(3, {
+    title: "New", status: "active", parentId: null, version: 2,
+  });
+  assert.equal(last().method, "PATCH");
+  assert.deepEqual(last().body, {
+    title: "New", status: "active", parent_id: null, version: 2,
+  });
+
+  await client.workTaskArchive(3, 2);
+  assert.equal(last().method, "DELETE");
+  assert.deepEqual(queryOf(last().url), { version: "2" });
+  await client.workTaskArchive(3);
+  assert.deepEqual(queryOf(last().url), {});
+
+  await client.workTaskRestore(3, 4);
+  assert.equal(last().method, "POST");
+  assert.equal(pathOf(last().url), "/work/tasks/3/restore");
+  assert.deepEqual(last().body, { version: 4 });
+  await client.workTaskRestore(3);
+  assert.equal(last().rawBody, undefined);
+
+  await client.workClaim(3, { agent: "agent-1", ttlSeconds: 120, force: true, version: 2 });
+  assert.equal(pathOf(last().url), "/work/tasks/3/claim");
+  assert.deepEqual(last().body, {
+    agent: "agent-1", force: true, ttl_seconds: 120, version: 2,
+  });
+  await client.workRelease(3, { agent: "agent-1", version: 2 });
+  assert.equal(pathOf(last().url), "/work/tasks/3/release");
+  assert.deepEqual(last().body, { agent: "agent-1", force: false, version: 2 });
+
+  await client.workEvents({
+    taskId: 3, project: "alpha", project_id: 2, episodeId: "ep-1",
+    kind: "progress", actorId: "agent:1", limit: 10, beforeId: 11, order: "asc",
+  });
+  assert.equal(pathOf(last().url), "/work/events");
+  assert.deepEqual(queryOf(last().url), {
+    task_id: "3", project: "alpha", project_id: "2", episode_id: "ep-1",
+    kind: "progress", actor_id: "agent:1", limit: "10", before_id: "11",
+    order: "asc",
+  });
+
+  await client.workEvent(8);
+  assert.equal(pathOf(last().url), "/work/events/8");
+
+  await client.workTaskEvents(3, {
+    kind: "checkpoint", actor_id: "agent:1", limit: 5, beforeId: 7, order: "asc",
+  });
+  assert.equal(pathOf(last().url), "/work/tasks/3/events");
+  assert.deepEqual(queryOf(last().url), {
+    kind: "checkpoint", actor_id: "agent:1", limit: "5", before_id: "7",
+    order: "asc",
+  });
+
+  await client.workTaskEventAdd(3, "checkpoint", {
+    body: "Done", data: { current: 1, total: 2 }, episodeId: "ep-1", version: 2,
+  });
+  assert.equal(last().method, "POST");
+  assert.equal(pathOf(last().url), "/work/tasks/3/events");
+  assert.deepEqual(last().body, {
+    kind: "checkpoint", body: "Done", data: { current: 1, total: 2 },
+    episode_id: "ep-1", version: 2,
+  });
+  await client.workCheckpoint(3, { body: "p", data: { note: "x" } });
+  assert.deepEqual(last().body, {
+    kind: "checkpoint", body: "p", data: { note: "x" },
+  });
+  await client.workTaskEventAdd(3, { kind: "progress", data: { current: 1, total: 3 } });
+  assert.deepEqual(last().body, {
+    kind: "progress", data: { current: 1, total: 3 },
+  });
+  await client.workTaskEventAdd(3, "blocked");
+  assert.deepEqual(last().body, { kind: "blocked" });
+
+  await client.workDependencies(3);
+  assert.equal(pathOf(last().url), "/work/tasks/3/dependencies");
+  await client.workDependencyAdd(3, 4, "relates");
+  assert.equal(last().method, "POST");
+  assert.deepEqual(last().body, { depends_on: 4, relation: "relates" });
+  await client.workDependencyRemove(3, 4, "relates");
+  assert.equal(last().method, "DELETE");
+  assert.equal(pathOf(last().url), "/work/tasks/3/dependencies/4");
+  assert.deepEqual(queryOf(last().url), { relation: "relates" });
+
+  await client.workTaskSessions(3);
+  assert.equal(pathOf(last().url), "/work/tasks/3/sessions");
+  await client.workLinkSession(3, "ep-1", {
+    role: "supporting", agentId: "a", title: "T", version: 2,
+  });
+  assert.equal(last().method, "POST");
+  assert.deepEqual(last().body, {
+    episode_id: "ep-1", role: "supporting", agent_id: "a", title: "T", version: 2,
+  });
+  await client.workUnlinkSession(3, "ep-1", 2);
+  assert.equal(last().method, "DELETE");
+  assert.equal(pathOf(last().url), "/work/tasks/3/sessions/ep-1");
+  assert.deepEqual(queryOf(last().url), { version: "2" });
+  await client.workTaskFacts(3);
+  assert.equal(pathOf(last().url), "/work/tasks/3/facts");
+  await client.workTaskFactLink(3, 7);
+  assert.deepEqual(last().body, { fact_id: 7 });
+  await client.workTaskFactUnlink(3, 7);
+  assert.equal(pathOf(last().url), "/work/tasks/3/facts/7");
+
+  await client.workSessions({ agentId: "a", status: "active", limit: 5, offset: 1 });
+  assert.deepEqual(queryOf(last().url), {
+    agent_id: "a", status: "active", limit: "5", offset: "1",
+  });
+  await client.workSessionCreate("ep-1", { agentId: "a", title: "T", status: "ended" });
+  assert.equal(pathOf(last().url), "/work/sessions");
+  assert.deepEqual(last().body, {
+    episode_id: "ep-1", status: "ended", agent_id: "a", title: "T",
+  });
+  await client.workSessionCreate("ep-1");
+  assert.deepEqual(last().body, { episode_id: "ep-1", status: "active" });
+  await client.workSession("ep-1");
+  assert.equal(pathOf(last().url), "/work/sessions/ep-1");
+  await client.workSessionUpdate("ep-1", { title: "New", status: "ended", agent_id: "b" });
+  assert.equal(last().method, "PATCH");
+  assert.deepEqual(last().body, { agent_id: "b", title: "New", status: "ended" });
+
+  await client.workEventFacts(8);
+  assert.equal(pathOf(last().url), "/work/events/8/facts");
+  await client.workEventFactLink(8, 7);
+  assert.equal(last().method, "POST");
+  assert.deepEqual(last().body, { fact_id: 7 });
+  await client.workEventFactUnlink(8, 7);
+  assert.equal(last().method, "DELETE");
+  assert.equal(pathOf(last().url), "/work/events/8/facts/7");
+
+  // snake_case-алиасы совпадают с методами Python SDK.
+  for (const [snake, camel] of Object.entries({
+    work_stats: "workStats",
+    work_projects: "workProjects",
+    work_project_create: "workProjectCreate",
+    work_project: "workProject",
+    work_project_update: "workProjectUpdate",
+    work_project_archive: "workProjectArchive",
+    work_project_events: "workProjectEvents",
+    work_ready: "workReady",
+    work_tasks: "workTasks",
+    work_task_create: "workTaskCreate",
+    work_task: "workTask",
+    work_task_update: "workTaskUpdate",
+    work_task_archive: "workTaskArchive",
+    work_task_restore: "workTaskRestore",
+    work_claim: "workClaim",
+    work_release: "workRelease",
+    work_events: "workEvents",
+    work_event: "workEvent",
+    work_task_events: "workTaskEvents",
+    work_task_event_add: "workTaskEventAdd",
+    work_checkpoint: "workCheckpoint",
+    work_dependencies: "workDependencies",
+    work_dependency_add: "workDependencyAdd",
+    work_dependency_remove: "workDependencyRemove",
+    work_task_sessions: "workTaskSessions",
+    work_link_session: "workLinkSession",
+    work_unlink_session: "workUnlinkSession",
+    work_task_facts: "workTaskFacts",
+    work_task_fact_link: "workTaskFactLink",
+    work_task_fact_unlink: "workTaskFactUnlink",
+    work_sessions: "workSessions",
+    work_session_create: "workSessionCreate",
+    work_session: "workSession",
+    work_session_update: "workSessionUpdate",
+    work_event_facts: "workEventFacts",
+    work_event_fact_link: "workEventFactLink",
+    work_event_fact_unlink: "workEventFactUnlink",
+  })) {
+    assert.equal(client[snake], client[camel], `${snake} -> ${camel}`);
+  }
+  await client.work_stats();
+  assert.equal(pathOf(last().url), "/work/stats");
+  await client.work_checkpoint(3, { body: "alias" });
+  assert.equal(pathOf(last().url), "/work/tasks/3/events");
+  assert.deepEqual(last().body, { kind: "checkpoint", body: "alias" });
+});
+
 // --- запуск -----------------------------------------------------------------
 
 async function main() {

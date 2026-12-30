@@ -1017,7 +1017,6 @@ def test_migration_adds_archived_at_and_partial_unique_index(tmp_path, mod):
         mod.SCHEMA,
         count=1,
     ).replace(" WHERE archived_at = ''", "")
-    assert "archived_at" not in pre_schema
     con.executescript(pre_schema)
     con.execute(
         "INSERT INTO facts(topic,kind,text,created_at,updated_at) "

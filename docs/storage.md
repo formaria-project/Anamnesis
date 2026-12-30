@@ -414,15 +414,20 @@ CHECK `jsonb_typeof(metadata) = 'object'` или `NULL`, таблицу `fact_me
 `ADD COLUMN IF NOT EXISTS`, `CREATE TABLE/INDEX IF NOT EXISTS`, а CHECK
 добавляются `NOT VALID` и затем `VALIDATE`. Старые записи на обеих СУБД
 получают `NULL`; backfill не выполняется. Миграция 4
-(`_pg_migrate_schema_v4`, текущая `PG_SCHEMA_VERSION = 4`, этап 3) добавляет
+(`_pg_migrate_schema_v4`, этап 3) добавляет
 `platform_member.source` (`ADD COLUMN IF NOT EXISTS ... NOT NULL DEFAULT
 'manual'`), шесть таблиц входа/аудита из `_PG_AUTH_TABLES` и 11 индексов из
 `_PG_AUTH_INDEXES`; она тоже идемпотентна и не переписывает данные — старые
-членства получают `'manual'`. Подробности — в
+членства получают `'manual'`. Миграция 5 (`_pg_migrate_schema_v5`, текущая
+`PG_SCHEMA_VERSION = 5`, этап 4) создаёт `work_*` из `_PG_WORK_TABLES` и
+`_PG_WORK_INDEXES`; она аддитивна, данные не меняет, а таблицы/индексы
+создаются через `IF NOT EXISTS`. Подробности — в
 [postgres.md](postgres.md) и [ops.md](ops.md). SQLite добавляет
 `occurred_at`, `agent_id` и `metadata` в `_migrate()` (`ALTER TABLE` +
 `CREATE INDEX IF NOT EXISTS`); этап 3 добавляет туда же
-`platform_member.source` (только если колонки ещё нет). Все миграции обязаны оставаться
+`platform_member.source` (только если колонки ещё нет); таблицы `work_*`
+этапа 4 попадают в SQLite из `SCHEMA` при `init_db()`, без шагов в
+`_migrate()`. Все миграции обязаны оставаться
 идемпотентными: SQLite
 проверяет колонки и индексы, PostgreSQL — фактический тип, наличие
 ограничений и запись версии.
@@ -650,6 +655,63 @@ store. В `_migrate()` колонка `platform_member.source` проверяе�
 затем коммит и запись в журнал. Старые назначения получают `'manual'`, новые
 строки без явного `source` — тоже `'manual'`. Повторный старт ничего не меняет;
 данные аккаунтов, identity и сессий не бэкфиллятся.
+
+## Задачи, сессии и журнал процесса (этап 4)
+
+В отличие от `platform_*`, таблицы трекера живут **в каждом store** (личном
+профиле, команде, именованном тенанте и `default`): у каждого SQLite-файла или
+PG-схемы свои `work_*` и независимые id. В SQLite они создаются из `SCHEMA`
+через `CREATE TABLE/INDEX IF NOT EXISTS` при `init_db()`/инициализации store;
+в PostgreSQL входят в `_PG_WORK_TABLES`/`_PG_WORK_INDEXES` и в миграцию v5.
+Контракт — [work.md](work.md).
+
+| Таблица | Назначение | Ключевые поля и инварианты |
+|---|---|---|
+| `work_project` | проект/доска store | `key UNIQUE` (slug), `name`, `description`, `status` (`active`/`archived`), `created_by`, `created_at`, `updated_at` |
+| `work_task` | задача/цель/идея | `project_id`, `parent_id`, `kind`, `title`, `description`, `acceptance`, `status` (`pending`/`active`/`blocked`/`paused`/`done`/`cancelled`), `priority` 0…100, `stage`, `owner_profile_slug`, `assignee_agent`, `claimed_by`, `claim_expires_at`, `progress_current`/`progress_total`, `version` ≥ 1, `archived_at`; CHECK прогресса (либо `0/0`, либо `total>0` и `current<=total`) |
+| `work_dependency` | рёбра между задачами | `task_id`, `depends_on_id`, `relation` (`blocks`/`relates`/`duplicates`/`supersedes`), `PRIMARY KEY(task_id, depends_on_id, relation)`, `CHECK(task_id <> depends_on_id)` |
+| `work_session` | карточка сессии | `episode_id UNIQUE`, `agent_id`, `title`, `status` (`active`/`paused`/`ended`), `started_at`, `last_seen_at`, `ended_at`, `created_by` |
+| `work_task_session` | связь задача↔сессия | `task_id`, `episode_id`, `role` (`primary`/`supporting`), `PRIMARY KEY(task_id, episode_id)`; частичный уникальный индекс не даёт двух `primary` у задачи |
+| `work_event` | append-only журнал | `project_id`, `task_id` (nullable), `episode_id`, `kind`, `body`, `data` (JSON-объект; SQLite `CHECK(json_valid(data))`, PostgreSQL `JSONB`), `actor_kind`, `actor_id`, `actor_name`, `created_at`; API не меняет и не удаляет строки |
+| `work_fact_link` | связь задачи или события с фактом | `task_id` **или** `event_id` (ровно одно; CHECK), `fact_id`, `created_by`, `created_at`; частичные уникальные индексы по `(task_id, fact_id)` и `(event_id, fact_id)` |
+
+Всего 20 индексов `ix_work_*`/`ux_work_*`: `ix_work_project_status`,
+`ix_work_task_project`, `ix_work_task_parent` (partial по `parent_id`),
+`ix_work_task_assignee` (partial `assignee_agent <> ''`),
+`ix_work_task_claimed` (partial `claimed_by <> ''`),
+`ix_work_task_claim` (partial `claim_expires_at IS NOT NULL`),
+`ix_work_task_archived`, `ix_work_dependency_depends`,
+`ix_work_session_agent`, `ix_work_session_status`,
+`ux_work_task_session_primary` (partial unique `WHERE role='primary'`),
+`ix_work_task_session_episode`, `ix_work_event_task`, `ix_work_event_project`,
+`ix_work_event_episode` (partial `episode_id <> ''`), `ix_work_event_kind`,
+`ix_work_event_created`, `ux_work_fact_link_task`,
+`ux_work_fact_link_event`, `ix_work_fact_link_fact`.
+
+**Связи и различия СУБД.** В SQLite внешние ключи у `work_*` не объявлены:
+ссылочная целостность поддерживается логикой API. В PostgreSQL v5 заданы FK:
+`work_task.project_id → work_project(id) ON DELETE RESTRICT`,
+`work_task.parent_id → work_task(id) ON DELETE SET NULL`,
+`work_dependency.task_id/depends_on_id → work_task(id) ON DELETE CASCADE`,
+`work_task_session.task_id → work_task(id)` и `episode_id →
+work_session(episode_id)` (оба `ON DELETE CASCADE`),
+`work_event.project_id → work_project(id) ON DELETE SET NULL`,
+`work_event.task_id → work_task(id) ON DELETE SET NULL`,
+`work_fact_link.task_id → work_task(id)`, `event_id → work_event(id)` и
+`fact_id → facts(id)` (все `ON DELETE CASCADE`). Поэтому физическое удаление
+факта через `/forget`, `/source/forget` или `/dedupe` в PostgreSQL уносит и
+его `work_fact_link`. В SQLite внешние ключи у `work_*` не объявлены: связи
+задач и событий с фактом удаляет триггер `facts_work_link_ad` (`AFTER DELETE
+ON facts`), а остальные ссылки целостны, пока API не удаляет задачи, сессии и
+события физически. Выдача связей по задаче/событию в обоих случаях делает
+JOIN с `facts` и показывает только живые строки фактов.
+
+**Бэкап и миграция.** Отдельных таблиц/схем для трекера нет: он попадает в тот
+же файл SQLite или `pg_dump` всех схем, что и остальные данные store. Для
+SQLite старые базы получают `work_*` из `SCHEMA` при следующем старте, без
+изменения существующих таблиц; для PostgreSQL миграция v5 аддитивна и
+идемпотентна (см. [postgres.md](postgres.md)). События не переписываются;
+`work_task.version` — оптимистическая блокировка задачи.
 
 ## MemFS: markdown-документы в БД
 

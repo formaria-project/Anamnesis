@@ -945,3 +945,346 @@ class AnamnesisClient:
         return self._request(
             "DELETE",
             f"/platform/teams/{_quote_segment(team)}/members/{_quote_segment(profile)}")
+
+    # --- задачи, сессии и журнал процесса (этап 4) ---------------------------
+
+    def work_stats(self) -> Any:
+        """GET /work/stats — сводка проектов, задач, сессий и событий."""
+        return self._request("GET", "/work/stats")
+
+    def work_projects(self, status: str = "", include_archived: bool = False,
+                      limit: int = 50, offset: int = 0) -> Any:
+        """GET /work/projects — проекты текущего store."""
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if status:
+            params["status"] = status
+        if include_archived:
+            params["include_archived"] = True
+        return self._request("GET", "/work/projects", params=params)
+
+    def work_project_create(self, key: str, name: str = "",
+                            description: str = "") -> Any:
+        """POST /work/projects — создать проект."""
+        body: dict[str, Any] = {"key": key}
+        if name:
+            body["name"] = name
+        if description:
+            body["description"] = description
+        return self._request("POST", "/work/projects", body=body)
+
+    def work_project(self, key: str) -> Any:
+        """GET /work/projects/{key} — проект, счётчики и активные задачи."""
+        return self._request(
+            "GET", f"/work/projects/{_quote_segment(key)}")
+
+    def work_project_update(self, key: str, **fields: Any) -> Any:
+        """PATCH /work/projects/{key} — только переданные поля."""
+        body = {name: value for name, value in fields.items()
+                if value is not _NOTHING}
+        return self._request(
+            "PATCH", f"/work/projects/{_quote_segment(key)}", body=body)
+
+    def work_project_archive(self, key: str) -> Any:
+        """DELETE /work/projects/{key} — архивировать проект."""
+        return self._request(
+            "DELETE", f"/work/projects/{_quote_segment(key)}")
+
+    def work_project_events(self, key: str, kind: str = "",
+                            actor_id: str = "", limit: int = 100,
+                            before_id: Optional[int] = None,
+                            order: str = "desc") -> Any:
+        """GET /work/projects/{key}/events — журнал проекта."""
+        params: dict[str, Any] = {"limit": limit, "order": order}
+        if kind:
+            params["kind"] = kind
+        if actor_id:
+            params["actor_id"] = actor_id
+        if before_id is not None:
+            params["before_id"] = before_id
+        return self._request(
+            "GET", f"/work/projects/{_quote_segment(key)}/events",
+            params=params)
+
+    def work_ready(self, project: str = "", kind: str = "",
+                   assignee_agent: str = "", agent_id: str = "",
+                   owner_profile_slug: str = "", episode_id: str = "",
+                   parent_id: Optional[int] = None, limit: int = 50,
+                   offset: int = 0) -> Any:
+        """GET /work/ready — готовые задачи по убыванию приоритета."""
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        for name, value in (("project", project), ("kind", kind),
+                            ("assignee_agent", assignee_agent),
+                            ("agent_id", agent_id),
+                            ("owner_profile_slug", owner_profile_slug),
+                            ("episode_id", episode_id)):
+            if value:
+                params[name] = value
+        if parent_id is not None:
+            params["parent_id"] = parent_id
+        return self._request("GET", "/work/ready", params=params)
+
+    def work_tasks(self, project: str = "", status: str = "",
+                   kind: str = "", ready: Optional[bool] = None,
+                   blocked: Optional[bool] = None, assignee_agent: str = "",
+                   agent_id: str = "", owner_profile_slug: str = "",
+                   episode_id: str = "", parent_id: Optional[int] = None,
+                   project_id: Optional[int] = None,
+                   include_archived: bool = False, limit: int = 50,
+                   offset: int = 0, order: str = "id") -> Any:
+        """GET /work/tasks — фильтры, сортировка id|ready и пагинация."""
+        params: dict[str, Any] = {"limit": limit, "offset": offset,
+                                  "order": order}
+        for name, value in (("project", project), ("status", status),
+                            ("kind", kind),
+                            ("assignee_agent", assignee_agent),
+                            ("agent_id", agent_id),
+                            ("owner_profile_slug", owner_profile_slug),
+                            ("episode_id", episode_id)):
+            if value:
+                params[name] = value
+        for name, value in (("ready", ready), ("blocked", blocked),
+                            ("parent_id", parent_id),
+                            ("project_id", project_id)):
+            if value is not None:
+                params[name] = value
+        if include_archived:
+            params["include_archived"] = True
+        return self._request("GET", "/work/tasks", params=params)
+
+    def work_task_create(self, title: str, project: str = "", *,
+                         project_id: Optional[int] = None,
+                         **fields: Any) -> Any:
+        """POST /work/tasks — создать задачу; fields — поля work.tasks."""
+        body: dict[str, Any] = {"title": title}
+        if project:
+            body["project"] = project
+        if project_id is not None:
+            body["project_id"] = project_id
+        for name, value in fields.items():
+            if value is not None:
+                body[name] = value
+        return self._request("POST", "/work/tasks", body=body)
+
+    def work_task(self, task_id: int) -> Any:
+        """GET /work/tasks/{id} — задача, сессии, факты, зависимости."""
+        return self._request("GET", f"/work/tasks/{int(task_id)}")
+
+    def work_task_update(self, task_id: int, **fields: Any) -> Any:
+        """PATCH /work/tasks/{id} — только переданные поля и version."""
+        body = {name: value for name, value in fields.items()
+                if value is not _NOTHING}
+        return self._request(
+            "PATCH", f"/work/tasks/{int(task_id)}", body=body)
+
+    def work_task_archive(self, task_id: int,
+                          version: Optional[int] = None) -> Any:
+        """DELETE /work/tasks/{id} — архивировать задачу."""
+        params = {"version": version} if version is not None else None
+        return self._request(
+            "DELETE", f"/work/tasks/{int(task_id)}", params=params)
+
+    def work_task_restore(self, task_id: int,
+                          version: Optional[int] = None) -> Any:
+        """POST /work/tasks/{id}/restore — вернуть задачу из архива."""
+        body = {"version": version} if version is not None else None
+        return self._request(
+            "POST", f"/work/tasks/{int(task_id)}/restore", body=body)
+
+    def work_claim(self, task_id: int, agent: str = "",
+                   ttl_seconds: Optional[int] = None, force: bool = False,
+                   version: Optional[int] = None) -> Any:
+        """POST /work/tasks/{id}/claim — взять или продлить lease."""
+        body: dict[str, Any] = {"agent": agent, "force": bool(force)}
+        if ttl_seconds is not None:
+            body["ttl_seconds"] = ttl_seconds
+        if version is not None:
+            body["version"] = version
+        return self._request(
+            "POST", f"/work/tasks/{int(task_id)}/claim", body=body)
+
+    def work_release(self, task_id: int, agent: str = "",
+                     force: bool = False,
+                     version: Optional[int] = None) -> Any:
+        """POST /work/tasks/{id}/release — освободить lease."""
+        body: dict[str, Any] = {"agent": agent, "force": bool(force)}
+        if version is not None:
+            body["version"] = version
+        return self._request(
+            "POST", f"/work/tasks/{int(task_id)}/release", body=body)
+
+    def work_events(self, task_id: Optional[int] = None,
+                    project: str = "", project_id: Optional[int] = None,
+                    episode_id: str = "", kind: str = "",
+                    actor_id: str = "", limit: int = 100,
+                    before_id: Optional[int] = None,
+                    order: str = "desc") -> Any:
+        """GET /work/events — журнал store с фильтрами и пагинацией."""
+        params: dict[str, Any] = {"limit": limit, "order": order}
+        for name, value in (("task_id", task_id),
+                            ("project", project or None),
+                            ("project_id", project_id),
+                            ("episode_id", episode_id or None),
+                            ("kind", kind or None),
+                            ("actor_id", actor_id or None),
+                            ("before_id", before_id)):
+            if value is not None:
+                params[name] = value
+        return self._request("GET", "/work/events", params=params)
+
+    def work_event(self, event_id: int) -> Any:
+        """GET /work/events/{id} — одно событие журнала."""
+        return self._request("GET", f"/work/events/{int(event_id)}")
+
+    def work_task_events(self, task_id: int, kind: str = "",
+                         actor_id: str = "", limit: int = 100,
+                         before_id: Optional[int] = None,
+                         order: str = "desc") -> Any:
+        """GET /work/tasks/{id}/events — журнал задачи."""
+        params: dict[str, Any] = {"limit": limit, "order": order}
+        if kind:
+            params["kind"] = kind
+        if actor_id:
+            params["actor_id"] = actor_id
+        if before_id is not None:
+            params["before_id"] = before_id
+        return self._request(
+            "GET", f"/work/tasks/{int(task_id)}/events", params=params)
+
+    def work_task_event_add(self, task_id: int, kind: str, body: str = "",
+                            data: Optional[Mapping[str, Any]] = None,
+                            episode_id: str = "",
+                            version: Optional[int] = None) -> Any:
+        """POST /work/tasks/{id}/events — добавить событие в журнал."""
+        payload: dict[str, Any] = {"kind": kind}
+        if body:
+            payload["body"] = body
+        if data is not None:
+            payload["data"] = dict(data)
+        if episode_id:
+            payload["episode_id"] = episode_id
+        if version is not None:
+            payload["version"] = version
+        return self._request(
+            "POST", f"/work/tasks/{int(task_id)}/events", body=payload)
+
+    def work_checkpoint(self, task_id: int, kind: str = "checkpoint",
+                        body: str = "",
+                        data: Optional[Mapping[str, Any]] = None,
+                        episode_id: str = "",
+                        version: Optional[int] = None) -> Any:
+        """Чекпоинт/progress задачи: kind=checkpoint|progress."""
+        return self.work_task_event_add(
+            task_id, kind, body=body, data=data, episode_id=episode_id,
+            version=version)
+
+    def work_dependencies(self, task_id: int) -> Any:
+        """GET /work/tasks/{id}/dependencies — рёбра зависимостей."""
+        return self._request(
+            "GET", f"/work/tasks/{int(task_id)}/dependencies")
+
+    def work_dependency_add(self, task_id: int, depends_on: int,
+                            relation: str = "blocks") -> Any:
+        """POST /work/tasks/{id}/dependencies — добавить связь."""
+        return self._request(
+            "POST", f"/work/tasks/{int(task_id)}/dependencies",
+            body={"depends_on": depends_on, "relation": relation})
+
+    def work_dependency_remove(self, task_id: int, depends_on_id: int,
+                               relation: str = "blocks") -> Any:
+        """DELETE /work/tasks/{id}/dependencies/{depends_on_id}."""
+        return self._request(
+            "DELETE",
+            f"/work/tasks/{int(task_id)}/dependencies/{int(depends_on_id)}",
+            params={"relation": relation})
+
+    def work_task_sessions(self, task_id: int) -> Any:
+        """GET /work/tasks/{id}/sessions — сессии задачи."""
+        return self._request(
+            "GET", f"/work/tasks/{int(task_id)}/sessions")
+
+    def work_link_session(self, task_id: int, episode_id: str,
+                          role: str = "primary", agent_id: str = "",
+                          title: str = "",
+                          version: Optional[int] = None) -> Any:
+        """POST /work/tasks/{id}/sessions — связать сессию с задачей."""
+        body: dict[str, Any] = {"episode_id": episode_id, "role": role}
+        if agent_id:
+            body["agent_id"] = agent_id
+        if title:
+            body["title"] = title
+        if version is not None:
+            body["version"] = version
+        return self._request(
+            "POST", f"/work/tasks/{int(task_id)}/sessions", body=body)
+
+    def work_unlink_session(self, task_id: int, episode_id: str,
+                            version: Optional[int] = None) -> Any:
+        """DELETE /work/tasks/{id}/sessions/{episode_id}."""
+        params = {"version": version} if version is not None else None
+        return self._request(
+            "DELETE",
+            f"/work/tasks/{int(task_id)}/sessions/{_quote_segment(episode_id)}",
+            params=params)
+
+    def work_task_facts(self, task_id: int) -> Any:
+        """GET /work/tasks/{id}/facts — связанные факты."""
+        return self._request("GET", f"/work/tasks/{int(task_id)}/facts")
+
+    def work_task_fact_link(self, task_id: int, fact_id: int) -> Any:
+        """POST /work/tasks/{id}/facts — связать факт с задачей."""
+        return self._request(
+            "POST", f"/work/tasks/{int(task_id)}/facts",
+            body={"fact_id": int(fact_id)})
+
+    def work_task_fact_unlink(self, task_id: int, fact_id: int) -> Any:
+        """DELETE /work/tasks/{id}/facts/{fact_id}."""
+        return self._request(
+            "DELETE", f"/work/tasks/{int(task_id)}/facts/{int(fact_id)}")
+
+    def work_sessions(self, agent_id: str = "", status: str = "",
+                      limit: int = 50, offset: int = 0) -> Any:
+        """GET /work/sessions — карточки сессий store."""
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if agent_id:
+            params["agent_id"] = agent_id
+        if status:
+            params["status"] = status
+        return self._request("GET", "/work/sessions", params=params)
+
+    def work_session_create(self, episode_id: str, agent_id: str = "",
+                            title: str = "", status: str = "active") -> Any:
+        """POST /work/sessions — создать или обновить карточку сессии."""
+        body: dict[str, Any] = {"episode_id": episode_id, "status": status}
+        if agent_id:
+            body["agent_id"] = agent_id
+        if title:
+            body["title"] = title
+        return self._request("POST", "/work/sessions", body=body)
+
+    def work_session(self, episode_id: str) -> Any:
+        """GET /work/sessions/{episode_id} — карточка и связанные задачи."""
+        return self._request(
+            "GET", f"/work/sessions/{_quote_segment(episode_id)}")
+
+    def work_session_update(self, episode_id: str, **fields: Any) -> Any:
+        """PATCH /work/sessions/{episode_id} — agent_id, title, status."""
+        body = {name: value for name, value in fields.items()
+                if value is not _NOTHING}
+        return self._request(
+            "PATCH", f"/work/sessions/{_quote_segment(episode_id)}",
+            body=body)
+
+    def work_event_facts(self, event_id: int) -> Any:
+        """GET /work/events/{id}/facts — факты, связанные с событием."""
+        return self._request("GET", f"/work/events/{int(event_id)}/facts")
+
+    def work_event_fact_link(self, event_id: int, fact_id: int) -> Any:
+        """POST /work/events/{id}/facts — связать факт с событием."""
+        return self._request(
+            "POST", f"/work/events/{int(event_id)}/facts",
+            body={"fact_id": int(fact_id)})
+
+    def work_event_fact_unlink(self, event_id: int, fact_id: int) -> Any:
+        """DELETE /work/events/{id}/facts/{fact_id}."""
+        return self._request(
+            "DELETE", f"/work/events/{int(event_id)}/facts/{int(fact_id)}")

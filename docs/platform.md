@@ -235,6 +235,13 @@ OIDC/Authentik, кодам ошибок, админ-API и CLI `scripts/auth_adm
 - Административные операции — `admin`: `/reindex`, `/dedupe`, `/doctor`,
   `/maintenance/run`, `/source/forget`, `/llm/consolidate`, `/llm/dream`,
   `/memfs/import`, все `/platform/*` кроме `whoami`.
+- `/work/*` этапа 4: `GET` — `read`, изменяющие `POST`/`PATCH`/`DELETE` —
+  `write`; в команде действует то же пересечение с ролью участника.
+  Дополнительно владелец записи (`created_by`) или `admin` нужен для смены
+  статуса/архивации проекта и архивации/восстановления задачи, а `force` в
+  `claim`/`release` — только `admin`. `work_*` хранятся в каждом store
+  (личном/командном/тенанте/`default`) и изолированы так же, как факты; см.
+  [work.md](work.md).
 - В выбранной команде (`X-Context-Team`) к этому добавляется роль участника:
   `reader` — только `read`; `editor` — `read`, `write`; `admin` — `read`,
   `write`, `admin`. Если токен уже сужен, остаётся пересечение. Для управления
@@ -329,6 +336,12 @@ Python SDK предоставляет методы `whoami()`, `list_tenants()`,
   аудита/групп и колонку `platform_member.source` (SQLite миграция
   идемпотентна, PostgreSQL схема v4); см. [storage.md](storage.md) и
   [postgres.md](postgres.md).
+- Этап 4 добавляет в каждый store 7 таблиц `work_*` и 20 индексов (SQLite —
+  из `SCHEMA` при старте, PostgreSQL — схема v5, аддитивная и идемпотентная).
+  Это данные store, а не control plane: задачи/сессии/события одного
+  профиля/команды не видны другим, id независимы. `platform_*` и авторство
+  `created_by` связаны только логически; FK между ними нет. См.
+  [storage.md](storage.md), [postgres.md](postgres.md) и [work.md](work.md).
 - **Нет переноса существующих данных в нового тенанта** автоматически. Чтобы
   завести отдельного тенанта для старой инсталляции, сделайте новый экземпляр
   с его БД/схемой default либо перенесите данные отдельным скриптом. Создание
@@ -367,3 +380,8 @@ Python SDK предоставляет методы `whoami()`, `list_tenants()`,
 (одноразовая БД PostgreSQL). Этап 3 проверяется в `tests/test_auth.py`
 (локальные аккаунты, сессии, админ-API, CLI), `tests/test_auth_oidc.py`
 (OIDC-клиент) и `tests/test_auth_oidc_flow.py` (сквозной OIDC и группы).
+Этап 4 проверяется в `tests/test_work.py` (13 тестов: проекты, задачи,
+зависимости, claim/TTL, журнал, сессии, факты, изоляция store и роли,
+SQLite-миграция), `tests/test_postgres_backend.py::test_pg_schema_v5_work_tables_indexes_and_migration`
+(одноразовая БД PostgreSQL), а также в тестах MCP и SDK
+(`tests/test_mcp_new_tools.py`, `tests/test_sdk.py`, `sdk/javascript/test.mjs`).

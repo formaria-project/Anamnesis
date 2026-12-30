@@ -54,7 +54,7 @@ mkdir -p "$CODE_BACKUP"
 for f in /opt/anamnesis/anamnesis.py /opt/anamnesis/anamnesis_mcp.py \
          /opt/anamnesis/pg_store.py /opt/anamnesis/session_ingest.py \
          /opt/anamnesis/code_understanding.py /opt/anamnesis/llm_consolidator.py \
-         /opt/anamnesis/memfs.py /opt/anamnesis/auth.py \
+         /opt/anamnesis/memfs.py /opt/anamnesis/auth.py /opt/anamnesis/work.py \
          /opt/anamnesis/auth_oidc.py; do
   [ -f "$f" ] && cp -p "$f" "$CODE_BACKUP/"
 done
@@ -73,7 +73,9 @@ cmp /opt/anamnesis/anamnesis.py "$PWD/server/anamnesis.py"
 Почему копируются все `server/*.py`: служба запускается с
 `WorkingDirectory=/opt/anamnesis` и импортирует `pg_store`, `code_understanding`,
 `llm_consolidator`, `memfs`, `session_ingest`, `auth` и `auth_oidc` как соседние
-модули. Одной подмены `anamnesis.py` недостаточно. Скопируйте и
+модули, а `anamnesis.py` этапа 4 дополнительно импортирует `work` (REST
+`/work/*` и логика трекера). Одной подмены `anamnesis.py` недостаточно.
+Скопируйте и
 `anamnesis_mcp.py`, если на сервере используется MCP-сервер.
 
 Для локального входа этапа 3 установите зависимость в venv службы (она уже
@@ -151,7 +153,7 @@ curl -s -G -H "X-Context-Token: $TOKEN" \
 | `/platform/whoami` | прежние поля плюс `profile`, `team`, `space`, `store`, `token_role`, `teams` |
 | `/platform/teams` | `ok: true`, список команд (для root допустим пустой список) |
 | `/recall` | HTTP 200, есть `items` и `context` |
-| PostgreSQL | есть `platform_team`, `platform_profile`, `platform_member` (с `source`), `profile_slot`, `timeline_event`, `memfs_doc`, `fact_meta`, `platform_account`, `platform_identity`, `platform_session`, `platform_auth_event`, `platform_auth_flow`, `platform_group_map`; `SELECT value FROM meta WHERE key='pg_search_schema'` = `4`; `SELECT value FROM meta WHERE key='pg_schema_version'` = `4` |
+| PostgreSQL | есть `platform_team`, `platform_profile`, `platform_member` (с `source`), `profile_slot`, `timeline_event`, `memfs_doc`, `fact_meta`, `platform_account`, `platform_identity`, `platform_session`, `platform_auth_event`, `platform_auth_flow`, `platform_group_map`, `work_project`, `work_task`, `work_dependency`, `work_session`, `work_task_session`, `work_event`, `work_fact_link`; `SELECT value FROM meta WHERE key='pg_search_schema'` = `4`; `SELECT value FROM meta WHERE key='pg_schema_version'` = `5` (на этапе 3 было `4`) |
 
 Полезные SQL-проверки для PostgreSQL:
 
@@ -263,7 +265,7 @@ docker exec -i anamnesis-pg pg_restore -U anamnesis -d anamnesis --clean --if-ex
 SQLite: при старте `init_db()`/`_migrate()` создаёт таблицы входа из `SCHEMA`
 (`IF NOT EXISTS`) и добавляет `platform_member.source`, если колонки ещё нет.
 Отдельная команда миграции не нужна. PostgreSQL: `init_pg` применяет миграцию
-v4 (`PG_SCHEMA_VERSION = 4`) к `public` при старте; схемы `tenant_*` получают её
+v4 (на этапе 3 `PG_SCHEMA_VERSION = 4`; текущая — 5, см. раздел 9) к `public` при старте; схемы `tenant_*` получают её
 при первом обращении к store. Миграция идемпотентна и сохраняет данные; старые
 членства получают `source='manual'`. Сделайте `pg_dump`/`.backup` (раздел 1) до
 старта нового кода. Подробности — [postgres.md](postgres.md) и
@@ -336,8 +338,9 @@ ANAMNESIS_OIDC_REDIRECT_URI=https://anamnesis.example.com/ui/auth/oidc/callback
    поставляются — они запланированы на этап 5. Публичный API (факты, recall и
    т. д.) по-прежнему требует токен, а не сессию.
 4. Для PostgreSQL убедитесь, что в `public` (и в схемах `tenant_*` после первого
-   обращения) `SELECT value FROM meta WHERE key='pg_schema_version'` равен `'4'`,
-   а `platform_account` и остальные таблицы входа существуют. Миграцию и
+   обращения) `SELECT value FROM meta WHERE key='pg_schema_version'` равен `'4'`
+   (для базы, обновлённой только до этапа 3; после этапа 4 ожидайте `'5'`, см.
+   раздел 9), а `platform_account` и остальные таблицы входа существуют. Миграцию и
    индексы проверяет тест
    `tests/test_postgres_backend.py::test_pg_schema_v4_auth_tables_indexes_and_migration`
    на отдельной одноразовой базе (`ANAMNESIS_BACKEND=postgres`,
@@ -349,3 +352,72 @@ ANAMNESIS_OIDC_REDIRECT_URI=https://anamnesis.example.com/ui/auth/oidc/callback
 Откат кода описан в разделе 5; аккаунты и сессии при откате кода остаются в
 базе, а старый код просто не обслуживает `/ui`. Для полного отката схемы
 восстановите дамп, снятый в разделе 1.
+
+## 9. Этап 4: задачи, сессии и журнал процесса и схема v5
+
+Порядок обновления кода и схемы (разделы 1–5). Новых зависимостей и
+обязательных переменных окружения нет; необязательная
+`ANAMNESIS_WORK_CLAIM_TTL` (по умолчанию `3600`, 30…604800) описана в
+[ops.md](ops.md). Контракт и проверки — [work.md](work.md).
+
+### 9.1. Код
+
+1. Скопируйте `server/*.py` штатным циклом из раздела 2: нужны как минимум
+   обновлённые `anamnesis.py`, `work.py` (новый модуль), `pg_store.py` и
+   `anamnesis_mcp.py` (если используется MCP). `anamnesis.py` импортирует
+   `work.py` как соседний модуль; без него сервис не стартует. SDK
+   (`sdk/python`, `sdk/javascript`) обновляются на клиентах независимо.
+2. Проверьте `py_compile` и что `work.py` установлен рядом с `anamnesis.py`
+   (например, `ls /opt/anamnesis/work.py`).
+3. Перезапустите службу (раздел 3).
+
+### 9.2. Схема
+
+**SQLite.** При старте `init_db()`/инициализации store таблицы `work_project`,
+`work_task`, `work_dependency`, `work_session`, `work_task_session`,
+`work_event`, `work_fact_link`, 20 индексов и триггер `facts_work_link_ad`
+(чистит связи факта при его физическом удалении) создаются из `SCHEMA` через
+`CREATE TABLE/INDEX/TRIGGER IF NOT EXISTS`. Шагов в `_migrate()` нет; старые файлы
+`context.db` и `u_*.db`/`t_*.db` получают таблицы при первом открытии. Данные
+не меняются, бэкап — раздел 1. Если сервис не стартовал, проверьте, что в
+`server/` есть `work.py` (без него `import work` в `anamnesis.py` упадёт).
+
+**PostgreSQL.** `init_pg` применяет `_pg_migrate_schema_v5` к `public` при
+старте и к каждой схеме `tenant_*` при первом обращении к store. Миграция
+создаёт 7 таблиц `work_*` и 20 индексов, аддитивна и идемпотентна; существующие
+таблицы/данные не меняет. После успеха `meta.pg_schema_version = '5'`. Перед
+обновлением обязательно сделайте `pg_dump` (раздел 1): дамп включает и
+будущие схемы `tenant_*`.
+
+### 9.3. Проверка
+
+1. `curl -s localhost:8090/health` — служба поднялась, бэкенд прежний.
+2. `curl -s -H "X-Context-Token: $TOKEN" localhost:8090/work/stats` — `ok:true`
+   и нулевые/фактические счётчики. Создайте тестовый проект и задачу в тестовом
+   store (или тестовом тенанте):
+
+   ```bash
+   curl -s -H "X-Context-Token: $TOKEN" -H 'Content-Type: application/json' \
+     -X POST localhost:8090/work/projects -d '{"key":"smoke","name":"Smoke"}'
+   curl -s -H "X-Context-Token: $TOKEN" -H 'Content-Type: application/json' \
+     -X POST localhost:8090/work/tasks \
+     -d '{"project":"smoke","title":"Проверка этапа 4"}'
+   ```
+
+   Проверьте `/work/ready`, `claim`/`release` и `GET /work/events?project=smoke`.
+   Не создавайте тестовые данные в рабочем store без необходимости; удалить
+   проект/задачу физически нельзя, только архивировать.
+3. PostgreSQL: `SELECT value FROM meta WHERE key='pg_schema_version'` = `'5'` и
+   наличие 7 таблиц `work_*` в `public` (и в `tenant_*` после обращения);
+   подробный SQL — в [ops.md](ops.md) и [postgres.md](postgres.md). Тест
+   миграции — `tests/test_postgres_backend.py::test_pg_schema_v5_work_tables_indexes_and_migration`
+   на одноразовой БД (`ANAMNESIS_BACKEND=postgres`, `ANAMNESIS_TEST_PG_DSN`);
+   рабочую базу для него не используйте.
+
+### 9.4. Откат
+
+Верните сохранённые `.py` из `CODE_BACKUP` (раздел 2/5) и перезапустите службу:
+старый код не обслуживает `/work/*`, а таблицы `work_*` в базе остаются.
+Миграция v5 аддитивна, поэтому откат кода безопасен; полный откат схемы —
+восстановление дампа, снятого до обновления. Отдельного отката «только схемы
+work_*» нет. Подробнее — [postgres.md](postgres.md) и [ops.md](ops.md).
