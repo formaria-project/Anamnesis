@@ -857,3 +857,73 @@ def test_pg_hnsw_settings_and_optional_metric(api, monkeypatch):
             pg_store.pg_apply_hnsw_search(con)
         finally:
             con.close()
+
+
+def test_pg_schema_v2_occurred_at_migration(api):
+    """Схема v2: occurred_at timestamptz nullable, миграция v1→v2 без backfill."""
+    import pg_store
+
+    schema = "schema_v2_occurred"
+    con = anamnesis._control_conn()
+    try:
+        con.execute("SET search_path TO public")
+        con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        con.execute(f"CREATE SCHEMA {schema}")
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+
+        col = con.execute(
+            "SELECT data_type, is_nullable FROM information_schema.columns "
+            "WHERE table_schema = ? AND table_name = 'facts' "
+            "AND column_name = 'occurred_at'", (schema,)).fetchone()
+        assert col["data_type"] == "timestamp with time zone"
+        assert col["is_nullable"] == "YES"
+        assert con.execute(
+            f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
+        ).fetchone()["value"] == str(pg_store.PG_SCHEMA_VERSION)
+        assert str(pg_store.PG_SCHEMA_VERSION) == "2"
+        assert con.execute(
+            "SELECT 1 FROM pg_indexes WHERE schemaname=? "
+            "AND indexname='ix_facts_occurred'", (schema,)).fetchone()
+
+        ts = "2026-03-05T00:00:00+00:00"
+        con.execute(
+            f"INSERT INTO {schema}.facts(topic,kind,text,created_at,updated_at,"
+            "occurred_at) VALUES('m','fact','v2-event-ledger',?,?,?)",
+            (ts, ts, "2026-01-02T00:00:00+00:00"))
+        # Откатываем схему к v1: колонки нет, версия в meta старая.
+        con.execute(f"ALTER TABLE {schema}.facts DROP COLUMN occurred_at")
+        con.execute(
+            f"UPDATE {schema}.meta SET value='1' WHERE key='pg_schema_version'")
+        con.commit()
+
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+
+        row = con.execute(
+            f"SELECT occurred_at, created_at FROM {schema}.facts "
+            "WHERE text='v2-event-ledger'").fetchone()
+        assert row["occurred_at"] is None  # миграция не выдумывает дату события
+        assert row["created_at"] == ts
+        assert con.execute(
+            f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
+        ).fetchone()["value"] == str(pg_store.PG_SCHEMA_VERSION)
+        col = con.execute(
+            "SELECT data_type, is_nullable FROM information_schema.columns "
+            "WHERE table_schema = ? AND table_name = 'facts' "
+            "AND column_name = 'occurred_at'", (schema,)).fetchone()
+        assert col["data_type"] == "timestamp with time zone"
+        assert col["is_nullable"] == "YES"
+        assert con.execute(
+            "SELECT 1 FROM pg_indexes WHERE schemaname=? "
+            "AND indexname='ix_facts_occurred'", (schema,)).fetchone()
+        # повторный init идемпотентен
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+        assert con.execute(
+            f"SELECT COUNT(*) c FROM {schema}.facts "
+            "WHERE text='v2-event-ledger'").fetchone()["c"] == 1
+    finally:
+        try:
+            con.execute("SET search_path TO public")
+            con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            con.commit()
+        finally:
+            con.close()

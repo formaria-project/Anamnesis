@@ -44,6 +44,11 @@ backend comparison see [postgres.md](docs/postgres.md).
   graph channels with Reciprocal Rank Fusion, then applies per-topic caps,
   near-duplicate removal and the `budget`. The response reports `tokens_est`,
   `budget` and `dropped`.
+- **Event time as well as write time.** An optional `occurred_at` records when
+  the event happened, separately from when the fact was stored. `/recall`
+  supports `time_basis=occurred`, a `reference_date` for freshness and an
+  explicit `occurred_from`/`occurred_to` range; default ranking is unchanged
+  (`time_basis=created`). See [docs/api.md](docs/api.md) for the contract.
 - **Memory without prompt-cache invalidation.** The `pre_llm_call` hook inserts
   retrieved memory into the user message, not into the system prompt.
 - **Works without an LLM.** `ANAMNESIS_LLM_URL` and `ANAMNESIS_LLM_MODEL` are

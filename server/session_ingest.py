@@ -30,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 ENV_FILE = os.environ.get("INGEST_ENV", "/etc/anamnesis/ingest.env")
 if os.path.exists(ENV_FILE):
@@ -75,8 +76,78 @@ def _http(method: str, url: str, body=None, headers=None, timeout=60):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def read_transcript(path: str | None) -> str:
-    raw = sys.stdin.read() if path is None else open(path, encoding="utf-8", errors="replace").read()
+_EVENT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_EVENT_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"
+    r"(?::\d{2}(?:\.\d{1,6})?)?"
+    r"(?:Z|[+-]\d{2}:?\d{2})$"
+)
+
+# Явные поля метаданных JSON-транскрипта, которые считаются временем события
+# всего транскрипта. created_at сюда не входит: это время создания файла/
+# экспорта, а не события. Если поля нет — occurred_at не передаётся.
+TRANSCRIPT_TIME_KEYS = ("occurred_at", "started_at", "timestamp", "date", "time")
+
+
+def _format_occurred_at(value) -> str | None:
+    """Дата из метаданных → канонический UTC ISO; битое/пустое → None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            # epoch: большие значения — миллисекунды, иначе секунды
+            seconds = float(value) / 1000.0 if abs(float(value)) > 1e11 else float(value)
+            return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        if _EVENT_DATE_RE.fullmatch(raw):
+            dt = datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        elif _EVENT_TS_RE.fullmatch(raw):
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                return None
+            dt = dt.astimezone(timezone.utc)
+        else:
+            return None
+        return dt.isoformat()
+    except ValueError:
+        return None
+
+
+def read_raw(path: str | None) -> str:
+    return sys.stdin.read() if path is None else open(path, encoding="utf-8", errors="replace").read()
+
+
+def transcript_occurred_at(raw: str) -> str | None:
+    """Время события из метаданных транскрипта, только если оно явно есть.
+
+    Понимается JSON-объект с одним из полей ``TRANSCRIPT_TIME_KEYS`` на
+    верхнем уровне (occurred_at, started_at, timestamp, date, time). Это
+    время относится ко всему транскрипту: отдельные сообщения не разбираются,
+    поэтому дата не выдумывается для «голого» текста или Markdown.
+    """
+    stripped = (raw or "").lstrip()
+    if not (stripped.startswith("{") or stripped.startswith("[")):
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in TRANSCRIPT_TIME_KEYS:
+        if key in data:
+            value = _format_occurred_at(data.get(key))
+            if value:
+                return value
+    return None
+
+
+def _transcript_text(raw: str) -> str:
     raw = raw.strip()
     if not raw:
         return ""
@@ -102,6 +173,10 @@ def read_transcript(path: str | None) -> str:
                     parts.append(f"{role}: {content}")
             return "\n".join(parts)[:MAX_CHARS]
     return raw[:MAX_CHARS]
+
+
+def read_transcript(path: str | None) -> str:
+    return _transcript_text(read_raw(path))
 
 
 def extract_with_llm(text: str) -> list[dict]:
@@ -147,21 +222,23 @@ def extract_heuristic(text: str) -> list[dict]:
     return out
 
 
-def store(items: list[dict], dry: bool) -> int:
+def store(items: list[dict], dry: bool, occurred_at: str | None = None) -> int:
     if not items:
         return 0
-    payload = {
-        "items": [
-            {
-                "text": i["text"],
-                "topic": i.get("topic") or "session/auto",
-                "kind": i.get("kind") or "fact",
-                "tags": i.get("tags") or "",
-                "source": "session",
-            }
-            for i in items
-        ]
-    }
+    payload_items = []
+    for i in items:
+        item = {
+            "text": i["text"],
+            "topic": i.get("topic") or "session/auto",
+            "kind": i.get("kind") or "fact",
+            "tags": i.get("tags") or "",
+            "source": "session",
+        }
+        # Время транскрипта передаём, только если оно было в метаданных.
+        if occurred_at:
+            item["occurred_at"] = occurred_at
+        payload_items.append(item)
+    payload = {"items": payload_items}
     if dry:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return len(items)
@@ -170,7 +247,8 @@ def store(items: list[dict], dry: bool) -> int:
     return res.get("count", 0)
 
 
-def process(text: str, dry: bool, allow_heuristic: bool) -> int:
+def process(text: str, dry: bool, allow_heuristic: bool,
+            occurred_at: str | None = None) -> int:
     try:
         items = extract_with_llm(text)
         mode = "llm"
@@ -181,7 +259,7 @@ def process(text: str, dry: bool, allow_heuristic: bool) -> int:
         print(f"ingest: llm unavailable ({exc}); using heuristic", file=sys.stderr)
         items = extract_heuristic(text)
         mode = "heuristic"
-    n = store(items, dry)
+    n = store(items, dry, occurred_at=occurred_at)
     print(f"ingest: {n} fact(s) via {mode}", file=sys.stderr)
     return n
 
@@ -203,11 +281,14 @@ def main() -> int:
     total = 0
 
     if args.stdin:
-        return 0 if process(read_transcript(None), args.dry_run, allow_heuristic) >= 0 else 1
+        raw = read_raw(None)
+        return 0 if process(_transcript_text(raw), args.dry_run, allow_heuristic,
+                            transcript_occurred_at(raw)) >= 0 else 1
 
     if args.file:
-        text = read_transcript(args.file)
-        total += process(text, args.dry_run, allow_heuristic)
+        raw = read_raw(args.file)
+        total += process(_transcript_text(raw), args.dry_run, allow_heuristic,
+                         transcript_occurred_at(raw))
         return 0
 
     os.makedirs(DONE, exist_ok=True)
@@ -216,10 +297,12 @@ def main() -> int:
         path = os.path.join(INBOX, name)
         if not os.path.isfile(path) or name.startswith("."):
             continue
-        text = read_transcript(path)
+        raw = read_raw(path)
+        text = _transcript_text(raw)
         ok = 0
         if text.strip():
-            ok = process(text, args.dry_run, allow_heuristic)
+            ok = process(text, args.dry_run, allow_heuristic,
+                         transcript_occurred_at(raw))
             total += max(ok, 0)
         if not args.dry_run and ok >= 0:
             stamp = time.strftime("%Y%m%d-%H%M%S")

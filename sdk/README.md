@@ -227,9 +227,14 @@ try {
 
 `remember(..., **extra)` / `remember(text, { ...extra })` пробрасывают
 дополнительные поля `RememberIn`: `priority`, `ttl_days`, `expires_at`,
-`source_path`, `source_line`, `episode_id` и др. (значения `None`/`null`
-опускаются). `remember_bulk` принимает готовый список словарей и не
-дополняет их значениями по умолчанию — это делает сервер.
+`source_path`, `source_line`, `episode_id`, `occurred_at` и др. (значения
+`None`/`null` опускаются). `remember_bulk` принимает готовый список словарей и
+не дополняет их значениями по умолчанию — это делает сервер.
+
+`recall(..., **params)` / `recall(query, { ...params })` передают параметры
+`/recall` как есть, включая временную основу `time_basis`, опорную дату
+`reference_date` и фильтр `occurred_from`/`occurred_to` (см.
+[docs/api.md](../docs/api.md)).
 
 ### Профиль, таймлайн, MemFS
 

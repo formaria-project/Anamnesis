@@ -32,7 +32,7 @@ from typing import NamedTuple
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from llm_consolidator import (
     ChatClient as LLMChatClient,
@@ -237,6 +237,9 @@ CREATE TABLE IF NOT EXISTS facts(
   priority INTEGER NOT NULL DEFAULT 50,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  -- Когда произошло событие, о котором запись (nullable, UTC ISO-8601).
+  -- Пусто = «неизвестно»; created_at — когда запись появилась в памяти.
+  occurred_at TEXT,
   hits INTEGER NOT NULL DEFAULT 0,
   valid_from TEXT NOT NULL DEFAULT '',
   invalid_at TEXT,
@@ -271,6 +274,7 @@ CREATE TABLE IF NOT EXISTS facts(
 CREATE UNIQUE INDEX IF NOT EXISTS ux_facts
   ON facts(topic, kind, text, source_path) WHERE archived_at = '';
 CREATE INDEX IF NOT EXISTS ix_facts_topic ON facts(topic);
+CREATE INDEX IF NOT EXISTS ix_facts_occurred ON facts(occurred_at);
 CREATE TABLE IF NOT EXISTS fact_keys(
   fact_id INTEGER PRIMARY KEY,
   nkey TEXT NOT NULL,
@@ -693,6 +697,78 @@ CREATE INDEX IF NOT EXISTS ix_memfs_block_fact ON memfs_block(fact_id);
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# --- время события (occurred_at) ----------------------------------------------
+# occurred_at — когда произошло событие. Это не created_at (когда запись
+# появилась в памяти) и не reference_date (дата, относительно которой считается
+# свежесть выдачи). Внутри — UTC: в SQLite канонический ISO-текст с +00:00, в
+# PostgreSQL timestamptz. Пустое значение/NULL = «неизвестно».
+
+_EVENT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_EVENT_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"
+    r"(?::\d{2}(?:\.\d{1,6})?)?"
+    r"(?:Z|[+-]\d{2}:?\d{2})$"
+)
+
+
+class EventTimeError(ValueError):
+    """Строка не является допустимой датой события."""
+
+
+def _parse_event_time(value, field: str = "occurred_at") -> datetime | None:
+    """Строгий разбор даты события в aware UTC.
+
+    ``YYYY-MM-DD`` — полночь UTC. Timestamp обязан иметь ``Z`` или смещение;
+    наивный timestamp отклоняется (нельзя угадывать зону). Пусто/NULL — None.
+    Смещение и время нормализуются в UTC. Исключение — EventTimeError.
+    """
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        if _EVENT_DATE_RE.fullmatch(raw):
+            return datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        if not _EVENT_TS_RE.fullmatch(raw):
+            raise ValueError("format")
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise EventTimeError(
+            f"{field}: нужна дата YYYY-MM-DD или ISO-8601 со смещением/Z"
+        ) from exc
+    if dt.tzinfo is None:
+        raise EventTimeError(
+            f"{field}: timestamp без часового пояса запрещён; укажите Z или смещение"
+        )
+    return dt.astimezone(timezone.utc)
+
+
+def _normalize_event_time(value, field: str = "occurred_at") -> str | None:
+    dt = _parse_event_time(value, field)
+    return dt.isoformat() if dt is not None else None
+
+
+def _event_time_arg(value, field: str, *, end_of_day: bool = False
+                    ) -> tuple[datetime | None, bool]:
+    """Разобрать параметр запроса /recall.
+
+    Возвращает ``(dt, exclusive_upper)``. Для ``occurred_to`` дата без времени
+    означает конец дня: ``YYYY-MM-DD`` → следующий день 00:00 UTC исключительно.
+    Для точного timestamp верхняя граница включительная (``<=``).
+    """
+    raw = "" if value is None else str(value).strip()
+    try:
+        dt = _parse_event_time(raw, field)
+    except EventTimeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if dt is None:
+        return None, False
+    if end_of_day and raw and _EVENT_DATE_RE.fullmatch(raw):
+        return dt + timedelta(days=1), True
+    return dt, False
 
 
 # --- профиль и таймлайн: время, курсоры, представление -------------------------
@@ -1793,25 +1869,37 @@ def backfill_entities(batch: int = 500, max_batches: int = 0) -> dict:
     return {"indexed": n, "batches": batches, "left": left}
 
 
-def _age_days(fact: dict) -> float:
-    """Возраст записи в днях по `valid_from` — когда факт стал правдой.
+def _age_days(fact: dict, time_basis: str = "created",
+              ref_dt: datetime | None = None) -> float:
+    """Возраст записи в днях по выбранной основе времени.
 
-    `created_at` — когда он попал в память; это разные вещи: перенесённый из
-    старой базы факт 2020 года сегодня имеет created_at сегодняшний, и по нему
-    он попадал в L1 «свежая рабочая память». Битые даты считаем свежими.
+    ``created`` (по умолчанию) — как раньше: ``valid_from`` (когда факт стал
+    правдой), иначе ``created_at``/``updated_at``. Перенесённый из старой базы
+    факт 2020 года сегодня имеет created_at сегодняшний, и по нему он попадал
+    в L1 «свежая рабочая память».
+    ``occurred`` — ``occurred_at``, а для записей без даты события fallback на
+    ``created_at`` (``valid_from`` не используется — это не время события).
+    ``ref_dt`` — опорная дата (reference_date); без неё — текущий UTC.
+    Битые даты считаем свежими.
     """
-    ts = fact.get("valid_from") or fact.get("created_at") or fact.get("updated_at") or ""
+    if time_basis == "occurred":
+        ts = fact.get("occurred_at") or fact.get("created_at") or ""
+    else:
+        ts = (fact.get("valid_from") or fact.get("created_at")
+              or fact.get("updated_at") or "")
     try:
         dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0)
+        now = ref_dt or datetime.now(timezone.utc)
+        return max(0.0, (now - dt).total_seconds() / 86400.0)
     except Exception as exc:
         LOG.debug("не разобрана дата %r при расчёте возраста (%s)", ts, exc)
         return 0.0
 
 
-def _temporal_ts(fact: dict) -> float:
+def _temporal_ts(fact: dict, time_basis: str = "created",
+                 ref_dt: datetime | None = None) -> float:
     """Свежесть записи в нормированных единицах: 1.00 новая → 0.05 самая старая.
 
     Возраст считается от `valid_from` (когда это стало правдой), а не от
@@ -1821,12 +1909,16 @@ def _temporal_ts(fact: dict) -> float:
     Бакеты по 0.05, а не непрерывная функция: разница «на час свежее» не должна
     двигать выдачу. Шаг бакета = 0.15 % base = 0.12 позиции ранга.
     """
-    ts = fact.get("valid_from") or fact.get("created_at") or ""
+    if time_basis == "occurred":
+        ts = fact.get("occurred_at") or fact.get("created_at") or ""
+    else:
+        ts = fact.get("valid_from") or fact.get("created_at") or ""
     try:
         dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        age = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0)
+        now = ref_dt or datetime.now(timezone.utc)
+        age = max(0.0, (now - dt).total_seconds() / 86400.0)
     except Exception as exc:
         LOG.debug("не разобрана дата %r при расчёте свежести (%s)", ts, exc)
         age = 0.0
@@ -1841,7 +1933,8 @@ def _temporal_ts(fact: dict) -> float:
 def _final_score(pair: tuple[dict, float], recency_w: float | None = None,
                  days: float | None = None, chat_w: float = 1.0,
                  temporal_w: float = 0.0, max_rrf: float = 0.0,
-                 prio_w: float = 1.0) -> float:
+                 prio_w: float = 1.0, time_basis: str = "created",
+                 ref_dt: datetime | None = None) -> float:
     """RRF, взвешенный приоритетом.
 
     `prio_w` — амплитуда веса по kind: 1.0 даёт привычные 0.5–1.5, 0 — выключает
@@ -1871,13 +1964,15 @@ def _final_score(pair: tuple[dict, float], recency_w: float | None = None,
     w = RECENCY_W if recency_w is None else recency_w
     if w > 0:
         hl = RECENCY_DAYS if days is None else days
-        weight *= 1.0 + w * math.exp(-_age_days(fact) / max(1.0, hl))
+        weight *= 1.0 + w * math.exp(
+            -_age_days(fact, time_basis, ref_dt) / max(1.0, hl))
     if temporal_w > 0 and max_rrf > 0:
         # Спека требует base = rrf/max_rrf и final = w*(base + TW*ts). Умножать
         # score на 1/max_rrf нельзя: порог хука и UI ожидают сырые единицы RRF.
         # Поэтому надбавка переводится обратно в сырые:
         # TW*max_rrf*ts — те же 3 % от лучшего совпадения, тот же порядок.
-        rrf = rrf + temporal_w * max_rrf * _temporal_ts(fact)
+        rrf = rrf + temporal_w * max_rrf * _temporal_ts(
+            fact, time_basis, ref_dt)
     return rrf * weight
 
 
@@ -1933,6 +2028,14 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("UPDATE facts SET valid_from=created_at WHERE valid_from=''")
         con.commit()
         LOG.info("миграция — окна валидности (valid_from)")
+    # Время события. Не выдумываем его для старых записей: NULL = «неизвестно»,
+    # backfill не делается (даже created_at не подставляем — это другая величина).
+    if "occurred_at" not in cols:
+        con.execute("ALTER TABLE facts ADD COLUMN occurred_at TEXT")
+        con.commit()
+        cols.add("occurred_at")
+        LOG.info("миграция — facts.occurred_at (время события)")
+    con.execute("CREATE INDEX IF NOT EXISTS ix_facts_occurred ON facts(occurred_at)")
     # Каждую колонку проверяем отдельно. Проверка «по первой колонке группы»
     # ломается на частично мигрированной базе: valid_from есть, invalid_at нет —
     # ветка пропускается, и приложение падает на «no such column: invalid_at».
@@ -3211,6 +3314,17 @@ class RememberIn(BaseModel):
     source_line: int = Field(0, ge=0)          # строка начала чанка, 1-based
     episode_id: str = Field("", max_length=128)  # сессия или документ целиком
     source_hash: str = Field("", max_length=128)  # версия файла-источника
+    # Время события (когда оно произошло), необязательно. Дата YYYY-MM-DD —
+    # полночь UTC; timestamp — только со смещением/Z. Пусто/null = неизвестно.
+    occurred_at: str | None = None
+
+    @field_validator("occurred_at", mode="before")
+    @classmethod
+    def _check_occurred_at(cls, value):
+        try:
+            return _normalize_event_time(value, "occurred_at")
+        except EventTimeError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class BulkIn(BaseModel):
@@ -3744,6 +3858,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
     prio = _priority_for(kind, item.pinned)
     if item.priority is not None:
         prio = max(PRIORITY_MIN, min(PRIORITY_MAX, int(item.priority)))
+    # Время события: NULL = неизвестно (никогда не подставляем _now()).
+    occurred_at = item.occurred_at or None
 
     # strict=False — для следов хода: обрывок мысли и короткий вывод тула
     # для них норма, а не брак.
@@ -3778,6 +3894,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
     ins_source_line = int(item.source_line or 0)
     ins_episode_id = item.episode_id or ""
     ins_source_hash = item.source_hash or ""
+    ins_occurred_at = occurred_at
     try:
         # 0. точный повтор по содержимому (sha256): один и тот же файл, команда,
         # кусок рассуждения может прийти из разных сессий.
@@ -3803,8 +3920,10 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                 # того же текста уходит именно сюда (sha-duplicate).
                 con.execute(
                     "UPDATE facts SET verified_at=?, "
-                    "review_after=COALESCE(NULLIF(?,''), review_after) WHERE id=?",
-                    (ts, review_after or _review_reset(kind, ts), hit["fact_id"]))
+                    "review_after=COALESCE(NULLIF(?,''), review_after), "
+                    "occurred_at=COALESCE(occurred_at, ?) WHERE id=?",
+                    (ts, review_after or _review_reset(kind, ts), occurred_at,
+                     hit["fact_id"]))
                 con.execute(
                     "UPDATE facts SET invalid_at=NULL, superseded_by=NULL, "
                     "valid_from=?, revision_count=revision_count+1 "
@@ -3846,9 +3965,10 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "priority=CASE WHEN ? > priority THEN ? ELSE priority END, "
                     "duplicate_count=duplicate_count+1, "
                     "expires_at=COALESCE(NULLIF(?,''), expires_at), "
-                    "review_after=COALESCE(NULLIF(?,''), review_after) WHERE id=?",
+                    "review_after=COALESCE(NULLIF(?,''), review_after), "
+                    "occurred_at=COALESCE(occurred_at, ?) WHERE id=?",
                     (ts, ts, tags, 1 if item.pinned else 0, 1 if item.pinned else 0,
-                     prio, prio, expires_at, review_after, fid),
+                     prio, prio, expires_at, review_after, occurred_at, fid),
                 )
                 # Вернувшийся текст — снова правда: при откате версии или
                 # повторной публикации того же содержимого чанк обязан стать
@@ -3878,10 +3998,12 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                         "duplicate_count=duplicate_count+1, "
                         "pinned=CASE WHEN ? > pinned THEN ? ELSE pinned END, "
                         "priority=CASE WHEN ? > priority THEN ? ELSE priority END, "
-                        "review_after=COALESCE(NULLIF(?,''), review_after) WHERE id=?",
+                        "review_after=COALESCE(NULLIF(?,''), review_after), "
+                        "occurred_at=COALESCE(occurred_at, ?) WHERE id=?",
                         (ts, ts, 1 if item.pinned else 0, 1 if item.pinned else 0,
                          prio, prio,
-                         review_after or _review_reset(kind, ts), old_id))
+                         review_after or _review_reset(kind, ts), occurred_at,
+                         old_id))
                     _fill_provenance(con, old_id, item)
                     _log_consolidation(con, "semantic-duplicate", old_id, old_id,
                                        semantic["score"],
@@ -3919,10 +4041,12 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                             "UPDATE facts SET tags=?, updated_at=?, verified_at=?, "
                             "duplicate_count=duplicate_count+1, "
                             "pinned=CASE WHEN ? > pinned THEN ? ELSE pinned END, "
-                            "priority=CASE WHEN ? > priority THEN ? ELSE priority END "
+                            "priority=CASE WHEN ? > priority THEN ? ELSE priority END, "
+                            "occurred_at=COALESCE(occurred_at, ?) "
                             "WHERE id=?",
                             (merged_tags, ts, ts, 1 if item.pinned else 0,
-                             1 if item.pinned else 0, prio, prio, old_id),
+                             1 if item.pinned else 0, prio, prio, occurred_at,
+                             old_id),
                         )
                         con.execute(
                             "UPDATE facts SET invalid_at=NULL, superseded_by=NULL, "
@@ -3944,6 +4068,13 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     ins_source_line = ins_source_line or int(old["source_line"] or 0)
                     ins_episode_id = ins_episode_id or (old["episode_id"] or "")
                     ins_source_hash = ins_source_hash or (old["source_hash"] or "")
+                    # Расширение того же утверждения: если у новой записи нет
+                    # своей даты события, сохраняем дату исходной версии.
+                    if not ins_occurred_at:
+                        try:
+                            ins_occurred_at = old["occurred_at"] or None
+                        except (KeyError, IndexError):
+                            ins_occurred_at = None
                     supersede = old_id
                 elif (old["topic"] or "") == topic and kind in SUPERSEDE_KINDS:
                     supersede = old_id
@@ -3962,9 +4093,10 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                 )
                 cur = con.execute(
                     "INSERT INTO facts(topic,kind,text,tags,source,pinned,priority,"
-                    "created_at,updated_at,valid_from,expires_at,review_after,verified_at,"
+                    "created_at,updated_at,occurred_at,valid_from,expires_at,"
+                    "review_after,verified_at,"
                     "source_path,source_line,episode_id,source_hash) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     f"ON CONFLICT{conflict_target} DO UPDATE SET "
                     "tags=excluded.tags, source=excluded.source, "
                     "pinned=CASE WHEN excluded.pinned > facts.pinned "
@@ -3972,6 +4104,9 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "priority=CASE WHEN excluded.priority > facts.priority "
                     "THEN excluded.priority ELSE facts.priority END, "
                     "updated_at=excluded.updated_at, "
+                    # Всегда сохраняем уже известную дату события: повтор не
+                    # переписывает историю, а лишь дозаполняет пустое значение.
+                    "occurred_at=COALESCE(facts.occurred_at, excluded.occurred_at), "
                     "expires_at=COALESCE(excluded.expires_at, facts.expires_at), "
                     "review_after=COALESCE(excluded.review_after, facts.review_after), "
                     # Запись пришла снова — она подтверждена заново, таймер ревью
@@ -3992,7 +4127,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "THEN excluded.source_hash ELSE facts.source_hash END "
                     "RETURNING id, (created_at = ?) AS created",
                     (topic, kind, text, tags, ins_source, 1 if ins_pinned else 0,
-                     prio, ts, ts, ts, expires_at or None, review_after or None, ts,
+                     prio, ts, ts, ins_occurred_at, ts, expires_at or None,
+                     review_after or None, ts,
                      ins_source_path, ins_source_line,
                      ins_episode_id, ins_source_hash, ts),
                 )
@@ -4095,7 +4231,7 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str, topic: str,
             rows = con.execute(
                 "SELECT f.id, f.text, f.tags, f.topic, f.priority, f.pinned, "
                 "f.source, f.source_path, f.source_line, f.episode_id, "
-                "f.source_hash, f.duplicate_count "
+                "f.source_hash, f.duplicate_count, f.occurred_at "
                 "FROM fact_search fs "
                 "JOIN facts f ON f.id = fs.fact_id "
                 "WHERE fs.document @@ to_tsquery('simple', ?) AND f.kind = ? "
@@ -4110,7 +4246,7 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str, topic: str,
             rows = con.execute(
                 "SELECT f.id, f.text, f.tags, f.topic, f.priority, f.pinned, "
                 "f.source, f.source_path, f.source_line, f.episode_id, "
-                "f.source_hash, f.duplicate_count "
+                "f.source_hash, f.duplicate_count, f.occurred_at "
                 "FROM facts_fts "
                 "JOIN facts f ON f.id = facts_fts.rowid "
                 "WHERE facts_fts MATCH ? AND f.kind = ? AND f.topic = ? "
@@ -5759,7 +5895,8 @@ async def remember_bulk(body: BulkIn):
 # возвращаются в 'new' в _migrate(), порядок — по prio (важное раньше).
 
 PAYLOAD_KEYS = ("text", "topic", "kind", "tags", "source", "pinned", "priority",
-                "embed", "source_path", "source_line", "episode_id", "source_hash")
+                "embed", "source_path", "source_line", "episode_id", "source_hash",
+                "occurred_at")
 
 
 class IngestItem(BaseModel):
@@ -5775,6 +5912,15 @@ class IngestItem(BaseModel):
     source_line: int = Field(0, ge=0)
     episode_id: str = Field("", max_length=128)
     source_hash: str = Field("", max_length=128)
+    occurred_at: str | None = None
+
+    @field_validator("occurred_at", mode="before")
+    @classmethod
+    def _check_occurred_at(cls, value):
+        try:
+            return _normalize_event_time(value, "occurred_at")
+        except EventTimeError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class IngestIn(BaseModel):
@@ -5983,7 +6129,7 @@ async def ingest(body: IngestIn):
              "source": it.source, "sha": item_sha, "priority": prio,
              "embed": bool(it.embed), "source_path": it.source_path,
              "source_line": it.source_line, "episode_id": it.episode_id,
-             "source_hash": it.source_hash},
+             "source_hash": it.source_hash, "occurred_at": it.occurred_at},
             ensure_ascii=False), prio, ts))
     con = _conn()
     try:
@@ -6188,6 +6334,10 @@ async def _recall_run(
     track_hits: bool = True,
     layered: bool = LAYER_MODE_DEFAULT,
     chat_max_chars: int = CHAT_MAX_CHARS,
+    reference_date: str = "",
+    time_basis: str = "created",
+    occurred_from: str = "",
+    occurred_to: str = "",
 ) -> dict:
     """Гибридный поиск: FTS (OR по словам) + вектор, RRF с весом priority.
 
@@ -6208,6 +6358,35 @@ async def _recall_run(
     Тело вынесено из эндпоинта: recall_hook и скрипты зовут его напрямую, а у
     эндпоинта дефолты — объекты Query, и в арифметике они дают TypeError.
     """
+    # Временная основа выдачи. created — прежнее поведение (valid_from /
+    # created_at); occurred — время события с fallback на created_at только
+    # для записей без даты события. reference_date — опорная дата для
+    # свежести/temporal-буста; она не фильтрует выдачу и не заменяет as_of.
+    time_basis = str(time_basis or "created").strip().lower() or "created"
+    if time_basis not in ("created", "occurred"):
+        raise HTTPException(
+            status_code=422, detail="time_basis: ожидается created или occurred")
+    try:
+        ref_dt = (_parse_event_time(reference_date, "reference_date")
+                  or datetime.now(timezone.utc))
+    except EventTimeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    from_dt, _from_exclusive = _event_time_arg(occurred_from, "occurred_from")
+    to_dt, to_exclusive = _event_time_arg(
+        occurred_to, "occurred_to", end_of_day=True)
+    if from_dt is not None and to_dt is not None:
+        if from_dt > to_dt or (to_exclusive and from_dt >= to_dt):
+            raise HTTPException(
+                status_code=422,
+                detail="occurred_from не может быть позже occurred_to")
+    # Для ответа: нормализованные границы (дата окончания — как её понял фильтр).
+    occurred_from_norm = from_dt.isoformat() if from_dt is not None else ""
+    if to_dt is None:
+        occurred_to_norm = ""
+    elif to_exclusive:
+        occurred_to_norm = (to_dt - timedelta(days=1)).isoformat()
+    else:
+        occurred_to_norm = to_dt.isoformat()
 
     merged: dict[int, list] = {}
     show_traces = bool(traces or TRACES_IN_RECALL)
@@ -6499,12 +6678,46 @@ async def _recall_run(
         finally:
             con.close()
 
+    # Диапазон дат события. Это фильтр по ЯВНОЙ дате события (occurred_at):
+    # записи без неё не подставляют created_at и в диапазон не попадают.
+    # time_basis=occurred меняет только основу свежести/возраста, не смысл
+    # явного фильтра. occurred_from включителен; occurred_to для timestamp
+    # включителен, а для даты YYYY-MM-DD покрывает весь этот день (UTC).
+    if from_dt is not None or to_dt is not None:
+        kept: dict[int, list] = {}
+        for fid, pair in merged.items():
+            raw = pair[0].get("occurred_at")
+            if not raw:
+                continue
+            try:
+                occ = _parse_event_time(raw, "occurred_at")
+            except EventTimeError:
+                continue
+            if occ is None:
+                continue
+            if from_dt is not None and occ < from_dt:
+                continue
+            if to_dt is not None:
+                if to_exclusive and occ >= to_dt:
+                    continue
+                if not to_exclusive and occ > to_dt:
+                    continue
+            kept[fid] = pair
+        merged = kept
+
     max_rrf = max((rrf for _, rrf in merged.values()), default=0.0)
+
+    def _age(fact) -> float:
+        return _age_days(fact, time_basis, ref_dt)
+
+    def _temp(fact) -> float:
+        return _temporal_ts(fact, time_basis, ref_dt)
 
     def _score(pair):
         return _final_score(pair, recency_w=recency_w, days=recency_days,
                             chat_w=chat_w, temporal_w=temporal_w,
-                            max_rrf=max_rrf, prio_w=prio_w)
+                            max_rrf=max_rrf, prio_w=prio_w,
+                            time_basis=time_basis, ref_dt=ref_dt)
 
     ordered = sorted(merged.values(), key=lambda x: -_score(x))
 
@@ -6548,7 +6761,7 @@ async def _recall_run(
             return "L0"
         # Граница L1/L2 — тот же recency_days, что и у свежести: два разных
         # определения «свежего» в одном ответе — это баг, который никто не заметит.
-        if _age_days(fact) <= fresh_days or int(fact.get("hits") or 0) > 0:
+        if _age(fact) <= fresh_days or int(fact.get("hits") or 0) > 0:
             return "L1"
         return "L2"
 
@@ -6613,7 +6826,7 @@ async def _recall_run(
         if layered:
             # LLM-потребитель context читает строки, а не JSON: без маркера он
             # не отличает правило L0 от архива L2 и не знает возраста.
-            line += f"  \u27e8{layer}\u00b7{int(_age_days(fact))}d\u27e9"
+            line += f"  \u27e8{layer}\u00b7{int(_age(fact))}d\u27e9"
         if fact["tags"]:
             line += "  #" + " #".join(fact["tags"].split())
         cost = _tokens(line)
@@ -6648,7 +6861,7 @@ async def _recall_run(
                 # релевантности» от «поднялось приоритетом».
                 "base_score": round(rrf, 5),
                 "layer": layer,
-                "age_days": round(_age_days(fact), 1),
+                "age_days": round(_age(fact), 1),
                 # Окна жизни в выдаче. valid_from/invalid_at закрывают вопрос
                 # «когда это было правдой», expires_at — «до когда», а
                 # duplicate_count показывает, сколько раз одно и то же
@@ -6658,6 +6871,9 @@ async def _recall_run(
                 "expires_at": fact.get("expires_at") or "",
                 "review_after": fact.get("review_after") or "",
                 "verified_at": fact.get("verified_at") or "",
+                # Время события (NULL → ""). created_at остаётся в БД и
+                # означает время появления записи в памяти, не события.
+                "occurred_at": fact.get("occurred_at") or "",
                 # Непусто только при include_archived=true: обычная выдача
                 # архив не показывает.
                 "archived_at": fact.get("archived_at") or "",
@@ -6682,7 +6898,7 @@ async def _recall_run(
                 # ts — сила свежести по бакетам: 1.00 новая, 0.05 самая старая.
                 # Видно в выдаче, поэтому проверяется тестом без знания состава
                 # пула кандидатов.
-                "temporal": round(_temporal_ts(fact), 2),
+                "temporal": round(_temp(fact), 2),
             }
         )
         lines.append("- " + line)
@@ -6765,6 +6981,12 @@ async def _recall_run(
         "temporal_w": temporal_w,
         "vectors": bool(EMBED_URL and _vec_ready),
         "as_of": as_of or "",
+        # Опорная дата свежести и выбранная основа времени. reference_date —
+        # не снимок знаний (as_of), а «сегодня» для возраста/temporal-буста.
+        "reference_date": ref_dt.isoformat(),
+        "time_basis": time_basis,
+        "occurred_from": occurred_from_norm,
+        "occurred_to": occurred_to_norm,
         # Честный промах: пустой запрос — это «дай свежее», непустой без
         # попаданий ни в одном канале — «не найдено», а не «вот что попало».
         "matched": (not q.strip()) or bool(fts_hits or vec_hits or ent_map or rare_hits),
@@ -6808,6 +7030,13 @@ async def recall(
     graph_hops: int = Query(GRAPH_HOPS, ge=1, le=4),
     traces: bool = Query(False),
     as_of: str = Query("", max_length=40),
+    # Опорная дата свежести/temporal (не as_of): YYYY-MM-DD или ISO со
+    # смещением; пусто — текущий UTC. time_basis=created сохраняет прежнее
+    # ранжирование, occurred считает время по occurred_at (fallback created_at).
+    reference_date: str = Query("", max_length=40),
+    time_basis: str = Query("created", pattern="^(created|occurred)$"),
+    occurred_from: str = Query("", max_length=40),
+    occurred_to: str = Query("", max_length=40),
     include_superseded: bool = Query(False),
     include_expired: bool = Query(False),
     include_archived: bool = Query(False),
@@ -6823,6 +7052,8 @@ async def recall(
                              prio_w=prio_w, rare_w=rare_w, rare_df=rare_df,
                              graph_w=graph_w, graph_hops=graph_hops,
                              traces=traces, as_of=as_of,
+                             reference_date=reference_date, time_basis=time_basis,
+                             occurred_from=occurred_from, occurred_to=occurred_to,
                              include_superseded=include_superseded,
                              include_expired=include_expired,
                              include_archived=include_archived,
@@ -7094,7 +7325,8 @@ async def source(
     try:
         arch_cond = "" if include_archived else "AND archived_at='' "
         rows = con.execute(
-            "SELECT id, text, topic, kind, source_line, created_at FROM facts "
+            "SELECT id, text, topic, kind, source_line, created_at, occurred_at "
+            "FROM facts "
             "WHERE source_path=? AND invalid_at IS NULL "
             "AND (expires_at IS NULL OR expires_at='' OR expires_at>?) " + arch_cond +
             "ORDER BY source_line, id LIMIT ?",
@@ -7114,7 +7346,8 @@ async def source(
             text = text[:max_chars].rstrip() + "…"
         items.append({"id": r["id"], "topic": r["topic"], "kind": r["kind"],
                       "source_line": int(r["source_line"] or 0), "text": text,
-                      "created_at": r["created_at"] or ""})
+                      "created_at": r["created_at"] or "",
+                      "occurred_at": r["occurred_at"] or ""})
     return {"path": path, "count": len(items), "total_live": total,
             "items": items, "reason": "ok" if items else "not_indexed"}
 
@@ -7336,7 +7569,7 @@ def source_verify(path: str = Query(..., min_length=3, max_length=512),
 
 _FACT_HISTORY_COLUMNS = (
     "id, topic, kind, text, tags, source, pinned, priority, created_at, "
-    "updated_at, hits, valid_from, invalid_at, superseded_by, expires_at, "
+    "updated_at, occurred_at, hits, valid_from, invalid_at, superseded_by, expires_at, "
     "review_after, verified_at, duplicate_count, revision_count, ent_at, "
     "source_path, source_line, episode_id, source_hash, archived_at"
 )
@@ -9919,6 +10152,7 @@ def graph_facts(id: int = Query(..., ge=1), limit: int = Query(50, ge=1, le=500)
             return {"ok": True, "id": int(id), "count": 0, "items": []}
         marks = ",".join("?" * len(ids))
         sql = (f"SELECT id, topic, kind, text, invalid_at, source, updated_at, "
+               f"occurred_at, "
                f"archived_at FROM facts WHERE id IN ({marks})")
         if not include_invalid:
             sql += " AND invalid_at IS NULL"

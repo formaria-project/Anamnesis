@@ -31,7 +31,7 @@ PG_SEARCH_SCHEMA_VERSION = "4"
 # Версия SQL-схемы PostgreSQL. Старые базы без записи в meta проходят
 # нумерованные миграции из _PG_MIGRATIONS; новые таблицы создаются сразу
 # актуальными, а сами миграции идемпотентны и проверяют фактическое состояние.
-PG_SCHEMA_VERSION = 1
+PG_SCHEMA_VERSION = 2
 
 _PG_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _PG_NORM_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
@@ -644,6 +644,9 @@ CREATE TABLE IF NOT EXISTS facts(
   priority INTEGER NOT NULL DEFAULT 50,
   created_at TIMESTAMPTZ NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL,
+  -- Время события (когда оно произошло); NULL = неизвестно. created_at —
+  -- когда запись появилась в памяти. Старые записи не додумываются.
+  occurred_at TIMESTAMPTZ,
   hits INTEGER NOT NULL DEFAULT 0,
   valid_from TEXT NOT NULL DEFAULT '',
   invalid_at TIMESTAMPTZ,
@@ -994,6 +997,7 @@ _PG_INDEXES = """
 CREATE UNIQUE INDEX IF NOT EXISTS ux_facts
   ON facts(topic, kind, (md5(text)), source_path) WHERE archived_at = '';
 CREATE INDEX IF NOT EXISTS ix_facts_topic ON facts(topic);
+CREATE INDEX IF NOT EXISTS ix_facts_occurred ON facts(occurred_at);
 CREATE INDEX IF NOT EXISTS ix_facts_priority ON facts(priority DESC);
 CREATE INDEX IF NOT EXISTS ix_facts_valid ON facts(invalid_at);
 CREATE INDEX IF NOT EXISTS ix_facts_expires ON facts(expires_at);
@@ -1383,8 +1387,20 @@ def _pg_migrate_schema_v1(con: PgConnection) -> None:
         con.execute(f"ALTER TABLE facts VALIDATE CONSTRAINT {name}")
 
 
-_PG_SCHEMA_MIGRATIONS = (
+def _pg_migrate_schema_v2(con: PgConnection) -> None:
+    """Время события: nullable occurred_at у facts и индекс по нему.
+
+    Старые записи получают NULL: created_at — время появления записи, а не
+    события, поэтому backfill запрещён. ``ALTER ... IF NOT EXISTS`` делает
+    шаг идемпотентным и на свежей базе, где колонка уже в CREATE TABLE.
+    """
+    con.execute("ALTER TABLE facts ADD COLUMN IF NOT EXISTS occurred_at TIMESTAMPTZ")
+    con.execute("CREATE INDEX IF NOT EXISTS ix_facts_occurred ON facts(occurred_at)")
+
+
+_PG_MIGRATIONS = (
     (1, _pg_migrate_schema_v1),
+    (2, _pg_migrate_schema_v2),
 )
 
 
@@ -1395,7 +1411,7 @@ def _pg_apply_schema_migrations(con: PgConnection) -> None:
         current = int(row["value"]) if row and row["value"] is not None else 0
     except (TypeError, ValueError):
         current = 0
-    for version, migrate in _PG_SCHEMA_MIGRATIONS:
+    for version, migrate in _PG_MIGRATIONS:
         if version <= current:
             continue
         migrate(con)

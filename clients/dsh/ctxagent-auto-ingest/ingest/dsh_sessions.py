@@ -31,6 +31,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 import zstandard as zstd
@@ -198,6 +199,36 @@ def month_of(event: dict, fallback_ms: int = 0) -> str:
         return "unknown"
 
 
+def occurred_at_of(event: dict) -> str | None:
+    """Время события DSH (epoch в миллисекундах) → UTC ISO-8601.
+
+    Берём только собственное время события: `time`, а при его отсутствии —
+    `createdAt` этого же события. `createdAt` заголовка сессии — дата
+    создания сессии, а не сообщения, и на сообщения не переносится. Если
+    времени в событии нет (или оно битое), возвращаем None — сервер сохранит
+    occurred_at=NULL, то есть «неизвестно», а не «сейчас».
+    """
+    raw = event.get("time")
+    if raw is None:
+        raw = event.get("createdAt")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        ms = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if ms <= 0:
+        return None
+    try:
+        seconds, millis = divmod(ms, 1000)
+        dt = datetime.fromtimestamp(seconds, tz=timezone.utc)
+        if millis:
+            dt = dt.replace(microsecond=millis * 1000)
+        return dt.isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def is_tool_transcript(text: str) -> bool:
     return any(marker in (text or "") for marker in TOOL_MARKERS)
 
@@ -228,8 +259,9 @@ def session_items(events: list[dict], start: int) -> tuple[list[dict], int]:
                 or is_tool_transcript(text) or len(text) < MIN_MSG):
             continue
         month = month_of(event, header_ms)
+        occurred_at = occurred_at_of(event)
         for chunk, line in chunk_text(text):
-            items.append({
+            item = {
                 "text": f"{role}: {chunk}",
                 "topic": f"dsh/chat/{month}",
                 "kind": "chat",
@@ -240,7 +272,10 @@ def session_items(events: list[dict], start: int) -> tuple[list[dict], int]:
                 "priority": PRIORITY,
                 "episode_id": sid,
                 "source_line": int(line),
-            })
+            }
+            if occurred_at:
+                item["occurred_at"] = occurred_at
+            items.append(item)
     unique: list[dict] = []
     seen: set[str] = set()
     for item in items:

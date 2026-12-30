@@ -45,6 +45,25 @@
   `cosine`), `ANAMNESIS_PG_HNSW_M`, `ANAMNESIS_PG_HNSW_EF_CONSTRUCTION` and
   `ANAMNESIS_PG_HNSW_EF_SEARCH`. The index is rebuilt once when the metric
   or build parameters change; L2 remains the default for ranking parity.
+- Event time: optional nullable `facts.occurred_at` (SQLite `TEXT`, PostgreSQL
+  `TIMESTAMPTZ`) with index `ix_facts_occurred`. `/remember`,
+  `/remember_bulk`, `/source/version` and `/ingest` accept `occurred_at` as
+  `YYYY-MM-DD` (UTC midnight) or a timestamp with an explicit offset; naive or
+  invalid values return `422`, offsets are normalized to UTC, and an empty
+  value means "unknown" rather than "now". Duplicates fill only an empty date
+  event; existing rows get no backfill. The DSH auto-ingest plugin sends each
+  message event's own time (not the session header), and `session_ingest`
+  reads explicit top-level transcript metadata.
+- Temporal recall: `time_basis=created|occurred` (default `created` preserves
+  the previous `valid_from`/`created_at` ranking), `reference_date` as the
+  freshness reference (not `as_of`), and an explicit
+  `occurred_from`/`occurred_to` filter that matches only known `occurred_at`
+  values, inclusively; a date in `occurred_to` covers the whole UTC day. The
+  response echoes `reference_date`, `time_basis` and normalized bounds, and
+  items include `occurred_at`.
+- PostgreSQL schema migration 2 (`meta.pg_schema_version = 2`): adds nullable
+  `facts.occurred_at TIMESTAMPTZ` and `ix_facts_occurred`, idempotently and
+  without backfill.
 
 ### Changed
 - Empty `ANAMNESIS_TOKEN` now requires an explicit

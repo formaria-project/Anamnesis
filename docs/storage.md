@@ -19,6 +19,7 @@ CREATE TABLE facts(
   priority INTEGER NOT NULL DEFAULT 50,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  occurred_at TEXT,                       -- когда произошло событие (UTC ISO); NULL = неизвестно
   hits INTEGER NOT NULL DEFAULT 0,
   valid_from TEXT NOT NULL DEFAULT '',   -- когда запись стала верной
   invalid_at TEXT,                        -- когда погашена (NULL = живая)
@@ -37,6 +38,7 @@ CREATE TABLE facts(
 CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path)
   WHERE archived_at = '';
 CREATE INDEX ix_facts_topic ON facts(topic);
+CREATE INDEX ix_facts_occurred ON facts(occurred_at);
 CREATE INDEX ix_facts_priority ON facts(priority DESC);
 CREATE INDEX ix_facts_archived ON facts(archived_at);
 ```
@@ -46,6 +48,14 @@ CREATE INDEX ix_facts_archived ON facts(archived_at);
 Иначе второй файл получал id первого, `/source` по нему отвечал `not_indexed`,
 а путь оставался один — на первый пришедший. Запись без пути
 (ручной `/remember`, чат) дедуплицируется по тексту.
+
+**`occurred_at` — время события, не записи.** `created_at` отвечает, когда
+строка появилась в памяти; `occurred_at` — когда произошло само событие
+(старый чат, транскрипт встречи). Поле nullable, в SQLite — канонический
+UTC-текст ISO с `+00:00`, в PostgreSQL — `TIMESTAMPTZ`. Пусто/`NULL` значит
+«неизвестно»: при старте миграция только добавляет колонку и индекс
+`ix_facts_occurred`, но не заполняет её из `created_at`/`valid_from`. Дубли и
+повторная запись дозаполняют пустую дату и не затирают известную.
 
 **`topic` — тоже часть идентичности.** Exact-, `sha`- и near-dup проверки
 идут только внутри текущего store, `topic` и `kind`. Одинаковый или похожий
@@ -327,8 +337,11 @@ archived_at ...`, сносит старый `ux_facts` без `archived_at` в `
 `_PG_MIGRATIONS` к каждой схеме (`public`, `tenant_*`) и записывает версию
 после успешного применения. Миграция 1 переводит даты в `TIMESTAMPTZ`, кроме
 полей `facts` с пустой строкой как старым sentinel-значением, и добавляет
-CHECK/FK вокруг `facts`; подробности — в [postgres.md](postgres.md) и
-[ops.md](ops.md). Обе миграции обязаны оставаться идемпотентными: SQLite
+CHECK/FK вокруг `facts`; миграция 2 добавляет nullable-колонку `facts.occurred_at`
+типа `TIMESTAMPTZ` и индекс `ix_facts_occurred` без backfill. Подробности — в
+[postgres.md](postgres.md) и [ops.md](ops.md). SQLite добавляет `occurred_at`
+в `_migrate()` (`ALTER TABLE` + `CREATE INDEX IF NOT EXISTS`). Все миграции
+обязаны оставаться идемпотентными: SQLite
 проверяет колонки и индексы, PostgreSQL — фактический тип, наличие
 ограничений и запись версии.
 
