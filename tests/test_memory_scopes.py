@@ -509,6 +509,7 @@ def test_memories_keyset_pagination(client, mod):
     item = first["items"][0]
     for key in ("id", "topic", "kind", "text", "tags", "source", "pinned",
                 "priority", "created_at", "updated_at", "occurred_at", "hits",
+                "use_count", "last_used_at",
                 "valid_from", "invalid_at", "superseded_by", "expires_at",
                 "review_after", "verified_at", "duplicate_count",
                 "revision_count", "ent_at", "source_path", "source_line",

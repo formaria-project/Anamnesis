@@ -3,6 +3,24 @@
 ## Unreleased (branch `schema-temporal`)
 
 ### Added
+- Usage-based memory decay (stage 6), **off by default**. `facts` now stores
+  `use_count` and `last_used_at`; a real `/recall` with `track_hits=true`
+  updates `hits`, `use_count` and `last_used_at` in one batch. `ANAMNESIS_DECAY=1`
+  enables a `0.3…1.5` score multiplier after ranking, based on the freshness
+  and frequency of the last uses; `pinned`, `constraint` and `decision` are
+  protected, unused records are not dropped, and the candidate pool grows to
+  `max(2×base, top_k×3, ANAMNESIS_DECAY_POOL_MIN)`. Tunables:
+  `ANAMNESIS_DECAY_TAU_DAYS` (30), `ANAMNESIS_DECAY_FREQ_CAP` (10),
+  `ANAMNESIS_DECAY_POOL_MIN` (50); the flag is global and read at import.
+  `score_no_decay`, `decay_multiplier`, `use_count`, `last_used_at` and the
+  `decay` block are returned by `/recall`; `/health` reports `decay_enabled`;
+  `/memories` and fact history expose the usage fields. `/recall_hook`,
+  `/context`, `/memories` and `track_hits=false` never update usage. SQLite
+  migrates additively in `_migrate()`, PostgreSQL schema v6 adds both columns
+  and `facts_use_count_chk CHECK (use_count >= 0)` without backfill
+  (`PG_SEARCH_SCHEMA_VERSION` stays `"4"`). Enable only after measuring on
+  your own data; see [docs/retrieval.md](docs/retrieval.md#затухание-по-обращениям-этап-6)
+  and [docs/update.md](docs/update.md).
 - Structured stderr logging for the API and background workers: UTC
   timestamp, level, logger, request id and message. `X-Request-ID` is accepted
   in a strict 1–64 character alphabet or generated, echoed in the response,

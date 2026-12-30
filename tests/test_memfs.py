@@ -80,6 +80,14 @@ def test_memfs_write_read_update_facts_history_rollback(client):
     assert detail["code"] == "rev_conflict" and detail["current_rev"] == 1
     assert _write(client, path, canonical, base_rev=1).json()["action"] == "unchanged"
 
+    con = anamnesis._conn()
+    try:
+        con.execute(
+            "UPDATE facts SET use_count=4, last_used_at=? WHERE id=?",
+            ("2026-12-20T00:00:00+00:00", old_second_fid))
+        con.commit()
+    finally:
+        con.close()
     # Меняем текст второго блока: старый факт гаснет, новый живёт, hits/revision переносятся.
     fm2, bs2 = fm, [dict(b) for b in bs]
     bs2[1]["text"] = "Мощность 600 Вт"
@@ -95,6 +103,8 @@ def test_memfs_write_read_update_facts_history_rollback(client):
         assert len(live) == 2
         new = [x for x in live if x["text"] == "Мощность 600 Вт"][0]
         assert new["revision_count"] == 1
+        assert new["use_count"] == 4, "счётчик обращений переезжает на новую запись"
+        assert new["last_used_at"] == "2026-12-20T00:00:00+00:00"
         assert old["text"] == "Мощность 450 Вт" and old["invalid_at"]
         assert old["superseded_by"] == new["id"]
         assert new["source_path"] == old["source_path"]

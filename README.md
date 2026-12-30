@@ -359,6 +359,16 @@ Operational hardening:
 LLM consolidation and dream are disabled until both `ANAMNESIS_LLM_URL` and
 `ANAMNESIS_LLM_MODEL` are set.
 
+**Usage-based decay (stage 6, opt-in).** Facts now carry `use_count` and
+`last_used_at`; a real `/recall` with `track_hits=true` updates them in one
+batch. `ANAMNESIS_DECAY=1` enables an experimental `0.3…1.5` score multiplier
+by freshness and frequency of use, protects `pinned`/`constraint`/`decision`,
+and expands the candidate pool. The flag is off by default, is global to the
+process and is read at import. Hook, `/context` and `/memories` never update
+usage. Measure on your own data before enabling; the formula, limits and
+rollback are in [docs/retrieval.md](docs/retrieval.md#затухание-по-обращениям-этап-6),
+[docs/api.md](docs/api.md#get-recall) and [docs/ops.md](docs/ops.md).
+
 ## Project layout
 
 | Path | Contents |

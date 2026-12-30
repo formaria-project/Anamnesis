@@ -52,6 +52,113 @@ def api():
         yield c
 
 
+def test_pg_schema_v6_usage_columns_and_migration(api):
+    """Схема v6: use_count/last_used_at, CHECK и миграция v5→v6 без backfill."""
+    import pg_store
+
+    schema = "schema_v6_usage"
+    con = anamnesis._control_conn()
+    ts = "2026-12-30T10:00:00+00:00"
+    try:
+        con.execute("SET search_path TO public")
+        con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        con.execute(f"CREATE SCHEMA {schema}")
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+
+        def _cols() -> dict[str, dict]:
+            rows = con.execute(
+                "SELECT column_name, data_type, is_nullable, column_default "
+                "FROM information_schema.columns "
+                "WHERE table_schema=? AND table_name='facts'", (schema,)).fetchall()
+            return {r["column_name"]: dict(r) for r in rows}
+
+        cols = _cols()
+        assert cols["use_count"]["data_type"] == "integer"
+        assert cols["use_count"]["is_nullable"] == "NO"
+        assert "0" in (cols["use_count"]["column_default"] or "")
+        assert cols["last_used_at"]["data_type"] == "text"
+        assert cols["last_used_at"]["is_nullable"] == "NO"
+        assert "''" in (cols["last_used_at"]["column_default"] or "")
+        assert str(con.execute(
+            f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
+        ).fetchone()["value"]) == "6" == str(pg_store.PG_SCHEMA_VERSION)
+        checks = {
+            r["conname"]: r["convalidated"] for r in con.execute(
+                "SELECT c.conname, c.convalidated FROM pg_constraint c "
+                "JOIN pg_class r ON r.oid = c.conrelid "
+                "JOIN pg_namespace n ON n.oid = r.relnamespace "
+                "WHERE n.nspname = ? AND r.relname = 'facts' "
+                "AND c.contype = 'c'", (schema,))
+        }
+        assert checks.get("facts_use_count_chk") is True, checks
+
+        fid = int(con.execute(
+            f"INSERT INTO {schema}.facts(topic,kind,text,hits,created_at,updated_at) "
+            "VALUES('m','fact','v6-legacy-fact',7,?,?) RETURNING id",
+            (ts, ts)).fetchone()["id"])
+        con.execute(f"ALTER TABLE {schema}.facts "
+                    "DROP CONSTRAINT facts_use_count_chk")
+        con.execute(f"ALTER TABLE {schema}.facts DROP COLUMN use_count")
+        con.execute(f"ALTER TABLE {schema}.facts DROP COLUMN last_used_at")
+        con.execute(f"UPDATE {schema}.meta SET value='5' "
+                    "WHERE key='pg_schema_version'")
+        con.commit()
+        old_cols = _cols()
+        assert "use_count" not in old_cols and "last_used_at" not in old_cols
+
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+        cols = _cols()
+        assert cols["use_count"]["data_type"] == "integer"
+        assert cols["use_count"]["is_nullable"] == "NO"
+        assert cols["last_used_at"]["data_type"] == "text"
+        assert cols["last_used_at"]["is_nullable"] == "NO"
+        row = dict(con.execute(
+            f"SELECT hits, use_count, last_used_at FROM {schema}.facts WHERE id=?",
+            (fid,)).fetchone())
+        assert row["hits"] == 7
+        assert row["use_count"] == 0 and row["last_used_at"] == ""
+        assert str(con.execute(
+            f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
+        ).fetchone()["value"]) == "6"
+        checks = {
+            r["conname"]: r["convalidated"] for r in con.execute(
+                "SELECT c.conname, c.convalidated FROM pg_constraint c "
+                "JOIN pg_class r ON r.oid = c.conrelid "
+                "JOIN pg_namespace n ON n.oid = r.relnamespace "
+                "WHERE n.nspname = ? AND r.relname = 'facts' "
+                "AND c.contype = 'c'", (schema,))
+        }
+        assert checks.get("facts_use_count_chk") is True, checks
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.facts(topic,kind,text,use_count,"
+                "created_at,updated_at) VALUES('m','fact','bad-use',-1,?,?)",
+                (ts, ts))
+        fid2 = int(con.execute(
+            f"INSERT INTO {schema}.facts(topic,kind,text,created_at,updated_at) "
+            "VALUES('m','fact','v6-new',?,?) RETURNING id", (ts, ts)).fetchone()["id"])
+        new = dict(con.execute(
+            f"SELECT use_count, last_used_at FROM {schema}.facts WHERE id=?",
+            (fid2,)).fetchone())
+        assert new["use_count"] == 0 and new["last_used_at"] == ""
+        con.execute(
+            f"UPDATE {schema}.facts SET use_count=3, last_used_at=? WHERE id=?",
+            (ts, fid2))
+        con.commit()
+        updated = dict(con.execute(
+            f"SELECT use_count, last_used_at FROM {schema}.facts WHERE id=?",
+            (fid2,)).fetchone())
+        assert updated["use_count"] == 3 and updated["last_used_at"] == ts
+    finally:
+        try:
+            con.execute("SET search_path TO public")
+            con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            con.commit()
+        finally:
+            con.close()
+
+
 def test_health_and_doctor_on_postgres(api):
     h = api.get("/health").json()
     assert h["ok"] is True and h["backend"] == "postgres"
@@ -603,6 +710,9 @@ def test_pg_schema_v1_timestamps_checks_and_foreign_keys(api):
         # Поля с пустой строкой как частью старого контракта пока TEXT.
         assert types["valid_from"] == "text"
         assert types["archived_at"] == "text"
+        # Этап 6: счётчик обращений и дата последнего использования.
+        assert types["use_count"] == "integer"
+        assert types["last_used_at"] == "text"
         timeline_type = con.execute(
             "SELECT data_type FROM information_schema.columns "
             "WHERE table_schema = current_schema() "
@@ -624,6 +734,7 @@ def test_pg_schema_v1_timestamps_checks_and_foreign_keys(api):
         }
         for name in ("facts_priority_chk", "facts_pinned_chk",
                      "facts_counts_chk", "facts_core_nonempty_chk",
+                     "facts_use_count_chk",
                      "facts_superseded_fk"):
             assert checks.get(name) is True, (name, checks)
 
@@ -635,6 +746,8 @@ def test_pg_schema_v1_timestamps_checks_and_foreign_keys(api):
              "VALUES('t','fact','bad-pinned',2,?,?)", (now, now)),
             ("INSERT INTO facts(topic,kind,text,hits,created_at,updated_at) "
              "VALUES('t','fact','bad-hits',-1,?,?)", (now, now)),
+            ("INSERT INTO facts(topic,kind,text,use_count,created_at,updated_at) "
+             "VALUES('t','fact','bad-use-count',-1,?,?)", (now, now)),
             ("INSERT INTO facts(topic,kind,text,created_at,updated_at,superseded_by) "
              "VALUES('t','fact','missing-parent',?,?,999999999)", (now, now)),
         ):
@@ -885,7 +998,7 @@ def test_pg_schema_v2_occurred_at_migration(api):
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
         ).fetchone()["value"] == str(pg_store.PG_SCHEMA_VERSION)
-        assert str(pg_store.PG_SCHEMA_VERSION) == "5"
+        assert str(pg_store.PG_SCHEMA_VERSION) == "6"
         assert con.execute(
             "SELECT 1 FROM pg_indexes WHERE schemaname=? "
             "AND indexname='ix_facts_occurred'", (schema,)).fetchone()
@@ -956,7 +1069,7 @@ def test_pg_schema_v3_scopes_fact_meta_indexes_and_migration(api):
         assert cols["metadata"] == ("jsonb", "YES")
         assert str(con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"]) == "5" == str(pg_store.PG_SCHEMA_VERSION)
+        ).fetchone()["value"]) == "6" == str(pg_store.PG_SCHEMA_VERSION)
 
         idx = {r["indexname"] for r in con.execute(
             "SELECT indexname FROM pg_indexes WHERE schemaname=?", (schema,))}
@@ -1056,7 +1169,7 @@ def test_pg_schema_v3_scopes_fact_meta_indexes_and_migration(api):
         assert row["agent_id"] is None and row["metadata"] is None
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"] == "5"
+        ).fetchone()["value"] == "6"
         assert con.execute(
             "SELECT count(*) c FROM information_schema.tables "
             "WHERE table_schema=? AND table_name='fact_meta'",
@@ -1295,7 +1408,7 @@ def test_pg_schema_v4_auth_tables_indexes_and_migration(api):
         anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"] == "5" == str(pg_store.PG_SCHEMA_VERSION)
+        ).fetchone()["value"] == "6" == str(pg_store.PG_SCHEMA_VERSION)
         present = {r["table_name"] for r in con.execute(
             "SELECT table_name FROM information_schema.tables WHERE table_schema=?",
             (schema,))}
@@ -1392,7 +1505,7 @@ def test_pg_schema_v5_work_tables_indexes_and_migration(api):
         assert set(work_tables) <= present
         assert str(con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"]) == "5" == str(pg_store.PG_SCHEMA_VERSION)
+        ).fetchone()["value"]) == "6" == str(pg_store.PG_SCHEMA_VERSION)
 
         # BIGINT IDENTITY у суррогатных ключей.
         for table in ("work_project", "work_task", "work_session",
@@ -1675,7 +1788,7 @@ def test_pg_schema_v5_work_tables_indexes_and_migration(api):
         anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"] == "5" == str(pg_store.PG_SCHEMA_VERSION)
+        ).fetchone()["value"] == "6" == str(pg_store.PG_SCHEMA_VERSION)
         after = {r["table_name"] for r in con.execute(
             "SELECT table_name FROM information_schema.tables WHERE table_schema=?",
             (schema,))}

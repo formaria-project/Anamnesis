@@ -36,6 +36,12 @@ ANAMNESIS_RATE_LIMIT=300
 ANAMNESIS_RATE_WINDOW=60
 # TTL аренды задачи (claim) в трекере, секунд: 30..604800
 ANAMNESIS_WORK_CLAIM_TTL=3600
+# Затухание по обращениям (этап 6). По умолчанию выключено; включать после
+# замера на своей базе. TAU_DAYS 1..3650, FREQ_CAP 1..1000, POOL_MIN >= 1.
+# ANAMNESIS_DECAY=0
+# ANAMNESIS_DECAY_TAU_DAYS=30
+# ANAMNESIS_DECAY_FREQ_CAP=10
+# ANAMNESIS_DECAY_POOL_MIN=50
 # ANAMNESIS_RERANK_URL=http://127.0.0.1:8083/rerank
 ```
 
@@ -942,7 +948,8 @@ claim; нечисловая строка трактуется как `3600` с �
 `tenant_*` — при первом обращении к store): создаёт 7 таблиц `work_*` и 20
 индексов, не меняя существующие данные; миграция идемпотентна, повторный запуск
 ничего не делает. После успешного применения `meta.pg_schema_version`
-становится `'5'`. Проверка:
+становится `'5'` (в текущем коде после миграции v6 — `'6'`, см. следующий
+раздел). Проверка:
 
 ```sql
 SELECT value FROM meta WHERE key = 'pg_schema_version';   -- 5
@@ -982,3 +989,84 @@ node sdk/javascript/test.mjs
 
 AI-автоизвлечения задач из диалога и автоматических summary-фактов по
 завершении нет; всё создаётся явными `/work/*`-запросами (MCP/SDK/HTTP).
+
+## Затухание по обращениям (этап 6)
+
+**Что включается.** `ANAMNESIS_DECAY=1` включает множитель `0.3…1.5` к скору
+`/recall` по `use_count`/`last_used_at` и расширение пула кандидатов. По
+умолчанию флаг **выключен**: `score`, порядок и пулы прежние, история
+обращений при этом уже собирается. Включать в эксплуатации только после
+замера на собственной базе (см. [retrieval.md](retrieval.md#затухание-по-обращениям-этап-6)
+и отчёт этапа 6): проверьте hit@5/MRR, p95 задержки и долю старых записей в
+топе, а также что сильные совпадения не вытесняются. Это эксперимент, а не
+рекомендация по умолчанию.
+
+**Переменные.**
+
+| Переменная | По умолчанию | Допуск | Смысл |
+|---|---:|---|---|
+| `ANAMNESIS_DECAY` | `0` | `1/true/yes/on` включает | глобальный флаг процесса; читается при импорте, правка env без перезапуска не действует |
+| `ANAMNESIS_DECAY_TAU_DAYS` | `30` | 1…3650 (clamp) | масштаб спада свежести последнего обращения |
+| `ANAMNESIS_DECAY_FREQ_CAP` | `10` | 1…1000 (clamp) | число обращений, на котором насыщается логарифмическая частота |
+| `ANAMNESIS_DECAY_POOL_MIN` | `50` | ≥1 | минимальный пул кандидата при decay; фактический пул — `max(2×базовый, top_k×3, это значение)` |
+
+Множитель и защита `pinned`/`constraint`/`decision` — в
+[retrieval.md](retrieval.md#затухание-по-обращениям-этап-6). Значения вне
+диапазона не роняют сервис: `TAU_DAYS` и `FREQ_CAP` ограничиваются в коде,
+`POOL_MIN` — не меньше 1. Нечисловое значение любой из трёх числовых
+переменных даёт ошибку импорта, поэтому задавайте целое в допуске.
+
+**Что видно в API.** `/health` содержит `decay_enabled` (фактический флаг);
+ответ `/recall` — блок `decay` (`enabled`, `applied`, `affected_items`,
+`tau_days`, `freq_cap`, `pool_min`, `protected_kinds`, `protected_pinned`), а у
+каждого элемента — `score_no_decay`, `decay_multiplier`, `use_count`,
+`last_used_at`. `score` остаётся итоговым. `/recall_hook` usage не пишет и
+проверяет `min_score` по `score_no_decay`; `/context` и `/memories` usage не
+пишут.
+
+**История и место в БД.** SQLite: `facts.use_count`, `facts.last_used_at`;
+миграция `_migrate()` добавляет их при старте. PostgreSQL: схема v6,
+`_pg_migrate_schema_v6`; после успешного старта `meta.pg_schema_version = '6'`.
+Обе миграции аддитивны, старые записи получают `0`/`''` без backfill. Проверка
+после обновления:
+
+```sql
+-- PostgreSQL: схема и колонки
+SELECT value FROM meta WHERE key = 'pg_schema_version';           -- 6
+SELECT column_name, data_type, is_nullable, column_default
+  FROM information_schema.columns
+ WHERE table_schema = 'public' AND table_name = 'facts'
+   AND column_name IN ('use_count', 'last_used_at');
+SELECT conname, convalidated FROM pg_constraint c
+  JOIN pg_class r ON r.oid = c.conrelid
+ WHERE r.relname = 'facts' AND c.conname = 'facts_use_count_chk';
+```
+
+```sql
+-- SQLite: колонки и распределение usage
+PRAGMA table_info(facts);
+SELECT count(*) FILTER (WHERE use_count > 0) AS used,
+       count(*) FILTER (WHERE use_count = 0 AND last_used_at = '') AS unused
+  FROM facts;
+```
+
+**Откат.** Снять `ANAMNESIS_DECAY` (или поставить `0`) и перезапустить
+процесс. История `hits/use_count/last_used_at` остаётся в базе и продолжает
+собираться, удаление колонок не требуется; выдача возвращается к прежней.
+Полный откат кода безопасен: старый код не знает колонок, но они аддитивны;
+полный откат схемы — восстановление дампа. Фонового старения и отдельных
+воркеров нет: множитель считается на лету при выдаче.
+
+**Нагрузка.** При включённом флаге пул FTS/редких/векторных кандидатов растёт
+(по умолчанию 60 → 120 при `top_k=5`), поэтому p95 может вырасти. Замеряйте на
+своей базе; при необходимости уменьшайте `ANAMNESIS_POOL_MIN` (базовый) и
+`ANAMNESIS_DECAY_POOL_MIN`, но помните, что пул не может быть меньше
+`top_k×3` и удвоенного базового при включённом decay.
+
+**Ограничения v1.** Хранится только последнее обращение и счётчик, не список
+последних 20 касаний. Флаг глобальный, не на тенант/профиль. `/context` не
+увеличивает usage; `/recall_hook` тоже. Петля «популярное = правильное»
+возможна по построению (обращения поднимают множитель), поэтому не включайте
+флаг без контроля качества и не используйте его как единственный сигнал
+истины; защищённые kind и `pinned` не наказываются, а множитель ограничен
+`0.3…1.5`.

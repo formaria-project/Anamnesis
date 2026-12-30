@@ -120,6 +120,12 @@ heartbeat — `ANAMNESIS_WORKER_LEADER_POLL` и
   NOT NULL` и `ix_facts_created (created_at)`. Старые записи получают `NULL`,
   backfill не выполняется; в нефильтрованной выдаче они видны, а фильтр по
   области/metadata их не находит.
+- `facts.use_count INTEGER NOT NULL DEFAULT 0` и `facts.last_used_at TEXT NOT
+  NULL DEFAULT ''` — обращения этапа 6. `last_used_at` намеренно `TEXT`, как
+  `expires_at`/`archived_at`: пустая строка — часть контракта «не было».
+  CHECK `facts_use_count_chk (use_count >= 0)`; старые записи получают `0`/`''`
+  без backfill. `use_count >= 0` входит в отдельное ограничение, а не в
+  `facts_counts_chk`, чтобы миграция v6 могла добавить его отдельно.
 - `fact_meta(fact_id, key, value_type, value_text)` — нормализованная
   проекция metadata: одна строка на (факт, ключ), `PRIMARY KEY (fact_id,
   key)`, `value_type` — `s`/`n`/`b`/`z` (строка/число/boolean/null),
@@ -129,7 +135,8 @@ heartbeat — `ANAMNESIS_WORKER_LEADER_POLL` и
   value_type, value_text, fact_id)`. Проекция переписывается при записи
   факта с metadata; у записи без metadata строк нет.
 - `facts` защищена CHECK-ограничениями (`priority` 1–100, `pinned` 0/1,
-  неотрицательные счётчики и `source_line`, непустые `topic`/`kind`/`text`).
+  неотрицательные счётчики и `source_line`, непустые `topic`/`kind`/`text`,
+  `facts_use_count_chk` для `use_count >= 0`).
   Внешние ключи связывают `facts.superseded_by` с `facts(id)` (`ON DELETE SET
   NULL`), а `fact_keys`, `fact_hash`, `fact_entity`, `fact_search`, `fact_vec`
   и `fact_meta` — с `facts(id)` (`ON DELETE CASCADE`). Перед добавлением FK
@@ -271,7 +278,7 @@ heartbeat — `ANAMNESIS_WORKER_LEADER_POLL` и
 `tests/test_postgres_backend.py::test_pg_schema_v4_auth_tables_indexes_and_migration`
 (требует отдельной одноразовой тестовой БД; см. ниже).
 
-Миграция 5 (`_pg_migrate_schema_v5`, текущая `PG_SCHEMA_VERSION = 5`) — этап 4.
+Миграция 5 (`_pg_migrate_schema_v5`) — этап 4.
 Она только аддитивна и идемпотентна:
 
 * `CREATE TABLE IF NOT EXISTS` для семи таблиц `_PG_WORK_TABLES`:
@@ -290,11 +297,36 @@ heartbeat — `ANAMNESIS_WORKER_LEADER_POLL` и
 базе, где таблицы уже созданы, ничего не меняют. Миграция применяется
 `init_pg` в каждой инициализируемой схеме: в `public` — при старте сервиса, в
 `tenant_*` — при первом обращении к store. После успешного применения в `meta`
-каждой схемы фиксируется `pg_schema_version = '5'`. Порядок обновления прежний:
+каждой схемы фиксируется `pg_schema_version = '5'` (после v6 актуальная версия
+поднимается до `'6'`). Порядок обновления прежний:
 `pg_dump`, окно обслуживания, новый код, проверка версии. Тест миграции, типов,
 индексов и идемпотентности —
 `tests/test_postgres_backend.py::test_pg_schema_v5_work_tables_indexes_and_migration`
 (одноразовая тестовая БД; см. ниже).
+
+Миграция 6 (`_pg_migrate_schema_v6`, текущая `PG_SCHEMA_VERSION = 6`) — этап 6,
+затухание по обращениям. Она только аддитивна и идемпотентна:
+
+* `ALTER TABLE facts ADD COLUMN IF NOT EXISTS use_count INTEGER NOT NULL
+  DEFAULT 0`;
+* `ALTER TABLE facts ADD COLUMN IF NOT EXISTS last_used_at TEXT NOT NULL
+  DEFAULT ''`;
+* CHECK `facts_use_count_chk`: если ограничения нет, оно добавляется как
+  `NOT VALID`, затем выполняется `VALIDATE CONSTRAINT`. На существующей базе
+  новая колонка у всех строк `0`, поэтому валидация проходит без переписывания
+  данных; повторный запуск ничего не меняет.
+
+Существующие факты не переписываются: `hits`, `updated_at` и остальные поля
+сохраняются, `use_count=0`, `last_used_at=''` — историю обращений назад не
+восстанавливаем. Свежая база создаётся сразу с колонками и CHECK. После
+применения в `meta` каждой схемы фиксируется `pg_schema_version = '6'`; при
+обновлении `public` — при старте сервиса, `tenant_*` — при первом обращении.
+Порядок прежний: `pg_dump`, окно обслуживания, новый код, проверка версии.
+Тест миграции, типов, CHECK и идемпотентности —
+`tests/test_postgres_backend.py::test_pg_schema_v6_usage_columns_and_migration`
+(одноразовая тестовая БД; см. ниже). `PG_SEARCH_SCHEMA_VERSION` остаётся
+`"4"` — токенизация и поисковый документ не менялись, пересборка `fact_search`
+не требуется.
 
 ## Поиск и настройки
 

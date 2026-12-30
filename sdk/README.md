@@ -246,6 +246,14 @@ try {
 не переопределяют уже известные значения при повторе и не меняют
 дедупликацию.
 
+Новых методов для затухания по обращениям (этап 6) в SDK нет. `recall`
+возвращает ответ сервера как есть: у элементов появились `score_no_decay`,
+`decay_multiplier`, `use_count` и `last_used_at`, а в ответе есть блок `decay`
+(см. [docs/api.md](../docs/api.md#get-recall)); `memories` отдаёт `use_count` и
+`last_used_at`. Флаг `ANAMNESIS_DECAY` действует на сервере и по умолчанию
+выключен. Передавайте `track_hits=False` (JS: `track_hits: false`) для
+read-only сравнений, чтобы вызовы не меняли usage.
+
 `metadata` в Python-`remember` должен быть `Mapping` (иначе `TypeError`), а
 `recall`/`memories` раскладывают mapping в `metadata.<key>=...` с JSON-типами:
 `metadata={"env": "prod", "n": 5, "flag": True}` даёт

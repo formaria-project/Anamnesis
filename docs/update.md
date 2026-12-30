@@ -421,3 +421,69 @@ ANAMNESIS_OIDC_REDIRECT_URI=https://anamnesis.example.com/ui/auth/oidc/callback
 Миграция v5 аддитивна, поэтому откат кода безопасен; полный откат схемы —
 восстановление дампа, снятого до обновления. Отдельного отката «только схемы
 work_*» нет. Подробнее — [postgres.md](postgres.md) и [ops.md](ops.md).
+
+## 10. Этап 6: затухание по обращениям, схема v6
+
+Механизм **выключен по умолчанию** (`ANAMNESIS_DECAY=0`). Обновление кода и
+схемы безопасно и без включения: история `use_count`/`last_used_at` начинает
+собираться только с этого момента, старые записи получают `0`/`''` без
+backfill. Включать флаг в эксплуатации — только после замера на своей базе;
+методика, формула и ограничения описаны в [retrieval.md](retrieval.md#затухание-по-обращениям-этап-6)
+и [ops.md](ops.md).
+
+### 10.1. Код и зависимости
+
+Новых зависимостей и обязательных переменных окружения нет. Необязательные:
+`ANAMNESIS_DECAY` (по умолчанию `0`), `ANAMNESIS_DECAY_TAU_DAYS` (`30`),
+`ANAMNESIS_DECAY_FREQ_CAP` (`10`), `ANAMNESIS_DECAY_POOL_MIN` (`50`).
+Обновите `server/anamnesis.py` и `server/pg_store.py` штатным циклом из
+раздела 2 (для SQLite достаточно `anamnesis.py` и `pg_store.py`, если он
+используется). Флаг читается при импорте модуля: после правки env нужен
+перезапуск. Значение `ANAMNESIS_DECAY=1` действует на весь процесс, не на
+отдельный store или тенант.
+
+### 10.2. Схема
+
+**SQLite.** `init_db()` создаёт колонки для новых баз; `_migrate()` на каждом
+старте добавляет `ALTER TABLE facts ADD COLUMN use_count INTEGER NOT NULL
+DEFAULT 0 CHECK(use_count >= 0)` и `last_used_at TEXT NOT NULL DEFAULT ''`,
+если их еще нет. Миграция аддитивна и идемпотентна, выполняется и для
+`u_*.db`/`t_*.db`. Данные не переписываются; `hits` остаётся в записи.
+
+**PostgreSQL.** `init_pg` применяет `_pg_migrate_schema_v6` к `public` при
+старте и к каждой схеме `tenant_*` при первом обращении к store. Она добавляет
+`use_count INTEGER NOT NULL DEFAULT 0` и `last_used_at TEXT NOT NULL DEFAULT
+''`, затем CHECK `facts_use_count_chk CHECK (use_count >= 0)` как `NOT VALID`
+и делает `VALIDATE CONSTRAINT`; всё через `IF NOT EXISTS`. После успеха
+`meta.pg_schema_version = '6'`. `PG_SCHEMA_VERSION` поднимается до `6`,
+`PG_SEARCH_SCHEMA_VERSION` остается `"4"`: пересборка `fact_search` и
+векторных данных не нужна. Перед обновлением обязательно сделайте `pg_dump`
+(раздел 1) — версия схемы фиксируется в каждом store.
+
+### 10.3. Проверка
+
+1. После перезапуска: `curl -s localhost:8090/health` — `ok:true`,
+   `"decay_enabled": false` (если флаг не включён). При включённом флаге там
+   `true`, а `/recall` возвращает блок `decay` с фактическими параметрами.
+2. `GET /recall?q=<слово>&track_hits=true` (по умолчанию) должен вернуть у
+   элементов `use_count`, `last_used_at`, `score_no_decay`,
+   `decay_multiplier`; `GET /memories` — `use_count` и `last_used_at`.
+   `track_hits=false` ничего не пишет.
+3. PostgreSQL: `SELECT value FROM meta WHERE key='pg_schema_version'` = `'6'`
+   в `public` (и в `tenant_*` после обращения); в `facts` есть обе колонки, а
+   `facts_use_count_chk` валидирован. Подробный SQL — в [ops.md](ops.md) и
+   [postgres.md](postgres.md). Тест миграции, типов и CHECK —
+   `tests/test_postgres_backend.py::test_pg_schema_v6_usage_columns_and_migration`
+   на одноразовой БД (`ANAMNESIS_BACKEND=postgres`, `ANAMNESIS_TEST_PG_DSN`);
+   рабочую базу для него не используйте.
+4. SQLite: `PRAGMA table_info(facts)` показывает `use_count` и
+   `last_used_at`; повторный старт сервиса ничего не меняет.
+
+### 10.4. Откат
+
+Самый простой откат поведения — снять `ANAMNESIS_DECAY` (или поставить `0`) и
+перезапустить службу: `score`, порядок и пулы возвращаются к прежним, а
+накопленные `use_count`/`last_used_at` остаются в базе. Удалять колонки не
+нужно. Откат кода к предыдущей версии безопасен: старый код не знает этих
+колонок, а миграция v6 аддитивна. Полный откат схемы — восстановление дампа,
+снятого до обновления; отдельного шага «убрать v6» нет.

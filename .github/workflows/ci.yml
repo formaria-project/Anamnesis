@@ -111,3 +111,4 @@ jobs:
           tests/test_redaction_api.py
           tests/test_redaction.py
           tests/test_sql_translate.py
+          tests/test_decay.py

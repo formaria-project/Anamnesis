@@ -84,7 +84,7 @@ API-токенах; см. раздел «Вход в веб-консоль». AP
  "vec_rows": 31962, "vec_orphans": 0, "embed_model": "bge-m3",
  "embed_dim": 1024, "embed_mismatch": false,
  "db": "/srv/anamnesis/context.db",
- "ui_enabled": false,
+ "ui_enabled": false, "decay_enabled": false,
  "auth": {"ui_enabled": false, "local": false, "oidc": false,
           "oidc_provider": "", "break_glass": true}}
 ```
@@ -118,6 +118,11 @@ API-токенах; см. раздел «Вход в веб-консоль». AP
 `auth.oidc_error: "invalid_configuration"` (`oidc=false`). Имён аккаунтов и
 секретов в `auth` нет. Наличие `/health` без токена означает, что поле `db`
 (путь/адрес БД) тоже публично — учитывайте это.
+
+`decay_enabled` — фактический флаг процесса `ANAMNESIS_DECAY` (этап 6, по
+умолчанию `false`). Это не «включено для части запросов»: флаг читается при
+импорте модуля и одинаков для всех. Формула, защита и порядок применения —
+[retrieval.md](retrieval.md#затухание-по-обращениям-этап-6).
 
 ## GET /stats
 
@@ -370,7 +375,7 @@ near-dup-поиск, семантическая консолидация и `ON 
 | `include_superseded` | false | | вернуть и погашенные, с полями `invalid_at` / `superseded_by` |
 | `include_expired` | false | | вернуть и записи с истёкшим TTL (по умолчанию скрыты) |
 | `include_archived` | false | | вернуть и архивные записи (`archived_at<>''`); с ними приходит поле `archived_at` |
-| `track_hits` | true | | увеличивать `hits` у выданных записей; `false` — для сравнений, чтобы прогон не менял базу |
+| `track_hits` | true | | учитывать реальную выдачу: увеличивать `hits`, `use_count` и ставить `last_used_at` у возвращённых записей (одним батчем); `false` — для сравнений и read-only прогонов, не меняет ни одно из полей |
 
 Погашенные записи (`invalid_at IS NOT NULL`) в обычную выдачу не идут: их место
 заняла новая версия того же решения. Из базы они не исчезают — `as_of=` и
@@ -414,6 +419,8 @@ near-dup-поиск, семантическая консолидация и `ON 
      "archived_at": "", "occurred_at": "2026-11-04T09:12:00+00:00",
      "duplicate_count": 2, "revision_count": 1,
      "ent": 0, "temporal": 0.95, "base_score": 0.01237,
+     "score_no_decay": 0.03211, "decay_multiplier": 1.0,
+     "use_count": 4, "last_used_at": "2026-12-28T18:05:00+00:00",
      "layer": "L1", "crop_limit": 220, "age_days": 12.4}
   ],
   "tokens_est": 18,
@@ -425,6 +432,11 @@ near-dup-поиск, семантическая консолидация и `ON 
   "matched": true,
   "reason": "ok",
   "channels": {"fts": 9, "vector": 8, "entity": 1, "rare": 2, "graph": 0},
+  "decay": {"enabled": false, "applied": false, "affected_items": 0,
+            "min_multiplier": 0.3, "max_multiplier": 1.5, "tau_days": 30.0,
+            "freq_cap": 10, "pool_min": 50,
+            "protected_kinds": ["constraint", "decision"],
+            "protected_pinned": true},
   "vectors": true
 }
 ```
@@ -657,9 +669,36 @@ L1, при `budget < 240` остаются только L0/L1. Внутри L0 `
 `valid_from` / `invalid_at` / `superseded_by` в выдаче показывают, что факт был
 верен на дату и чем его заменили. `stale: true` значит, что `review_after`
 прошёл: запись ещё правдоподобна, но требует проверки. `duplicate_count` —
-сколько раз то же утверждение приезжало повторно
-(признак важности и кандидат на будущее затухание). `revision_count` — какая это
-версия: 0 — исходная, 1 — первая правка, 2 — вторая.
+сколько раз то же утверждение приезжало повторно (признак важности).
+`revision_count` — какая это версия: 0 — исходная, 1 — первая правка, 2 — вторая.
+
+### Затухание по обращениям (этап 6)
+
+`use_count` и `last_used_at` — счётчик и время последней **реальной выдачи**
+(`track_hits=true`). В элементе `/recall` они показывают состояние **до**
+инкремента этой выдачи; `last_used_at` — пустая строка, если запись ещё не
+использовалась. `/memories`, `/context`, `/recall_hook` и любой запрос с
+`track_hits=false` usage не пишут. `/recall_hook` вызывает recall с
+`track_hits=false`, поэтому его вызовы не искажают статистику.
+
+`score` всегда остаётся итоговым RRF-скором с учётом весов и, если флаг
+`ANAMNESIS_DECAY` включён, множителя затухания. Контракт не сломан: без флага
+`score == score_no_decay`, `decay_multiplier == 1.0`. При включённом флаге
+`score_no_decay` — тот же скор до множителя, а `decay_multiplier` — применённый
+множитель `0.3…1.5`. Блок `decay` в ответе показывает фактический режим:
+`enabled` (флаг процесса), `applied` (был ли шаг в этой выдаче, то есть
+включён и есть items), `affected_items` (сколько выданных записей получили
+множитель, отличный от `1.0`; защищённые и `1.0` не считаются), параметры
+`tau_days`, `freq_cap`, `pool_min` и список защищённых kind.
+
+Множитель применяется после порогов и весов, но до финального `limit` и
+бюджета; он только меняет порядок и никогда не отбрасывает запись. При
+включённом флаге пул каждого канала расширяется до
+`max(2 × базовый_пул, top_k × 3, ANAMNESIS_DECAY_POOL_MIN)` (по умолчанию
+минимум 50), иначе запись за обычными 60 кандидатами не смогла бы подняться.
+`pinned`, `constraint` и `decision` получают `1.0` и не наказываются. Битый
+`last_used_at` при `use_count > 0` тоже даёт `1.0`. Подробная формула, примеры и
+результаты измерения — в [retrieval.md](retrieval.md#затухание-по-обращениям-этап-6).
 
 ## GET /memories
 
@@ -667,7 +706,8 @@ Read-only инспектор содержимого выбранного store: 
 сборки `context`, бюджета и дедупликации. Это инструмент обзора и отладки, а не
 замена `/recall`; для ответа агенту используйте `/recall` или `/recall_hook`.
 Нужен токен и право чтения: роли `reader` достаточно, `editor`/`admin` тоже
-подходят. Метод ничего не меняет и не увеличивает `hits`.
+подходят. Метод ничего не меняет и не увеличивает `hits`, `use_count` или
+`last_used_at`.
 
 | Параметр | По умолчанию | Смысл |
 |---|---|---|
@@ -717,7 +757,9 @@ curl -s -G "$ANAMNESIS_URL/memories" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
      "text": "PSU450 тянет одну карту ~180 Вт", "tags": "power gpu",
      "source": "manual", "pinned": false, "priority": 75,
      "created_at": "2026-12-30T10:00:00+00:00", "updated_at": "2026-12-30T10:00:00+00:00",
-     "occurred_at": "", "hits": 3, "valid_from": "2026-12-30T10:00:00+00:00",
+     "occurred_at": "", "hits": 3, "use_count": 2,
+     "last_used_at": "2026-12-30T09:40:00+00:00",
+     "valid_from": "2026-12-30T10:00:00+00:00",
      "invalid_at": "", "superseded_by": null, "expires_at": "", "review_after": "",
      "verified_at": "2026-12-30T10:00:00+00:00", "duplicate_count": 0,
      "revision_count": 0, "ent_at": "", "source_path": "", "source_line": 0,
@@ -727,7 +769,8 @@ curl -s -G "$ANAMNESIS_URL/memories" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
      "text": "PETG печатать: сопло 240, стол 80", "tags": "", "source": "manual",
      "pinned": false, "priority": 65, "created_at": "2026-12-29T09:00:00+00:00",
      "updated_at": "2026-12-29T09:00:00+00:00", "occurred_at": "",
-     "hits": 0, "valid_from": "2026-12-29T09:00:00+00:00", "invalid_at": "",
+      "hits": 0, "use_count": 0, "last_used_at": "",
+      "valid_from": "2026-12-29T09:00:00+00:00", "invalid_at": "",
      "superseded_by": null, "expires_at": "2027-03-29T09:00:00+00:00",
      "review_after": "2027-02-25T09:00:00+00:00", "verified_at": "2026-12-29T09:00:00+00:00",
      "duplicate_count": 0, "revision_count": 0, "ent_at": "",
@@ -740,7 +783,8 @@ curl -s -G "$ANAMNESIS_URL/memories" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
 
 `items` содержат полный сохранённый текст (без `cropped`/`max_chars`) и
 служебные поля записи: `source_path`, `source_line`, `episode_id`, `agent_id`,
-`metadata`, `archived_at`, `occurred_at`, `hits`, `duplicate_count`,
+`metadata`, `archived_at`, `occurred_at`, `hits`, `use_count`, `last_used_at`,
+`duplicate_count`,
 `revision_count`, `ent_at` и т. д. Полей ранжирования (`score`, `layer`,
 `age_days`, `temporal`, `ent`, `graph_hops`) здесь нет. Старые записи
 возвращаются с `agent_id: null` и `metadata: null`.
@@ -759,7 +803,7 @@ curl -s -G "$ANAMNESIS_URL/memories" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
 | `q` | `""` | запрос; короче 8 символов — сразу пустой ответ |
 | `limit` | 4 | сколько строк памяти максимум |
 | `budget` | 350 | внутренний бюджет recall (×3) |
-| `min_score` | 0.0405 | нижняя отсечка RRF-скора при `RRF_K=18`; если меняете `RRF_K`, пересчитайте порог |
+| `min_score` | 0.0405 | нижняя отсечка RRF-скора **до затухания** (`score_no_decay`) при `RRF_K=18`; если меняете `RRF_K`, пересчитайте порог |
 | `max_chars` | 900 | общий размер блока; строки режутся до `max_chars/limit`, **кроме чата** — он приходит уже обрезанным своим лимитом |
 | `stem_boost` | 0.02 | прибавка за каждое совпадение основ |
 
@@ -774,6 +818,10 @@ curl -s -G "$ANAMNESIS_URL/memories" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
 
 `/recall_hook` вызывает recall без `include_archived`: архивные записи в блок
 памяти не попадают никогда.
+Он вызывает recall с `track_hits=false`: `hits`, `use_count` и `last_used_at`
+не меняются. Порог `min_score` проверяется по `score_no_decay`, чтобы
+включённое затухание не выбрасывало запись из хука; сортировка внутри хука
+по-прежнему идёт по итоговому `score` (с множителем, если флаг включён).
 Whitelisted-фильтры `/recall` (`agent_id`, `episode_id`, `metadata.*` и
 остальные) в `/recall_hook` не добавлены: его тело и контракт прежние.
 

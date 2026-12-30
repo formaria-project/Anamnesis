@@ -31,7 +31,7 @@ PG_SEARCH_SCHEMA_VERSION = "4"
 # Версия SQL-схемы PostgreSQL. Старые базы без записи в meta проходят
 # нумерованные миграции из _PG_MIGRATIONS; новые таблицы создаются сразу
 # актуальными, а сами миграции идемпотентны и проверяют фактическое состояние.
-PG_SCHEMA_VERSION = 5
+PG_SCHEMA_VERSION = 6
 
 _PG_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _PG_NORM_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
@@ -913,6 +913,10 @@ CREATE TABLE IF NOT EXISTS facts(
   agent_id TEXT,
   metadata JSONB,
   hits INTEGER NOT NULL DEFAULT 0,
+  -- Обращения для затухания (этап 6): счётчик и время последней реальной
+  -- выдачи. У старых записей 0 и '' — историю обращений не выдумываем.
+  use_count INTEGER NOT NULL DEFAULT 0,
+  last_used_at TEXT NOT NULL DEFAULT '',
   valid_from TEXT NOT NULL DEFAULT '',
   invalid_at TIMESTAMPTZ,
   superseded_by BIGINT,
@@ -932,6 +936,7 @@ CREATE TABLE IF NOT EXISTS facts(
   CONSTRAINT facts_counts_chk CHECK (
     hits >= 0 AND duplicate_count >= 0 AND revision_count >= 0
     AND source_line >= 0),
+  CONSTRAINT facts_use_count_chk CHECK (use_count >= 0),
   CONSTRAINT facts_core_nonempty_chk CHECK (
     topic <> '' AND kind <> '' AND text <> ''),
   CONSTRAINT facts_agent_chk CHECK (
@@ -1751,12 +1756,34 @@ def _pg_migrate_schema_v5(con: PgConnection) -> None:
         con.execute(statement)
 
 
+def _pg_migrate_schema_v6(con: PgConnection) -> None:
+    """Этап 6: счётчик обращений и время последнего использования факта.
+
+    Только аддитивные колонки ``use_count`` (0) и ``last_used_at`` ('') плюс
+    CHECK ``use_count >= 0``. Старые записи не получают выдуманную историю
+    обращений; ``IF NOT EXISTS`` делает шаг идемпотентным и на свежей базе,
+    где колонки уже описаны в CREATE TABLE.
+    """
+    con.execute(
+        "ALTER TABLE facts ADD COLUMN IF NOT EXISTS "
+        "use_count INTEGER NOT NULL DEFAULT 0")
+    con.execute(
+        "ALTER TABLE facts ADD COLUMN IF NOT EXISTS "
+        "last_used_at TEXT NOT NULL DEFAULT ''")
+    if not _pg_constraint_exists(con, "facts", "facts_use_count_chk"):
+        con.execute(
+            "ALTER TABLE facts ADD CONSTRAINT facts_use_count_chk "
+            "CHECK (use_count >= 0) NOT VALID")
+    con.execute("ALTER TABLE facts VALIDATE CONSTRAINT facts_use_count_chk")
+
+
 _PG_MIGRATIONS = (
     (1, _pg_migrate_schema_v1),
     (2, _pg_migrate_schema_v2),
     (3, _pg_migrate_schema_v3),
     (4, _pg_migrate_schema_v4),
     (5, _pg_migrate_schema_v5),
+    (6, _pg_migrate_schema_v6),
 )
 
 

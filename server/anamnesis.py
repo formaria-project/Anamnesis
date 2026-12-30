@@ -255,6 +255,10 @@ CREATE TABLE IF NOT EXISTS facts(
   metadata TEXT CHECK (metadata IS NULL OR
     (CASE WHEN json_valid(metadata) THEN json_type(metadata) = 'object' ELSE 0 END)),
   hits INTEGER NOT NULL DEFAULT 0,
+  -- Обращения для затухания (этап 6): use_count и время последней реальной
+  -- выдачи. У старых записей 0 и '' — историю обращений не выдумываем.
+  use_count INTEGER NOT NULL DEFAULT 0 CHECK(use_count >= 0),
+  last_used_at TEXT NOT NULL DEFAULT '',
   valid_from TEXT NOT NULL DEFAULT '',
   invalid_at TEXT,
   superseded_by INTEGER,
@@ -1527,6 +1531,8 @@ def _memory_item(row) -> dict:
         "updated_at": _iso_out(f.get("updated_at")),
         "occurred_at": _iso_out(f.get("occurred_at")),
         "hits": int(f.get("hits") or 0),
+        "use_count": int(f.get("use_count") or 0),
+        "last_used_at": _iso_out(f.get("last_used_at")),
         "valid_from": _iso_out(f.get("valid_from")),
         "invalid_at": _iso_out(f.get("invalid_at")),
         "superseded_by": f.get("superseded_by"),
@@ -2423,6 +2429,30 @@ TEMPORAL_TAU_DEFAULT = 90
 # на длинном limit, но растёт задержка.
 POOL_MIN = int(os.environ.get("ANAMNESIS_POOL_MIN", "60"))
 
+# --- этап 6: затухание по обращениям -----------------------------------------
+# Выключено по умолчанию: без флага score и порядок выдачи не меняются.
+DECAY_ENABLED = os.environ.get("ANAMNESIS_DECAY", "0").strip().lower() not in (
+    "", "0", "false", "no", "off")
+# Множитель к score после всех весов: неиспользуемая запись получает 0.3,
+# часто и недавно использованная — до 1.5. Pinned/constraint/decision — 1.0.
+DECAY_MIN_MULTIPLIER = 0.3
+DECAY_MAX_MULTIPLIER = 1.5
+# Масштаб спада по времени последнего использования (экспонента e^-age/tau).
+DECAY_TAU_DAYS = max(1.0, min(3650.0, float(
+    os.environ.get("ANAMNESIS_DECAY_TAU_DAYS", "30"))))
+# Частота насыщается на этом числе использований (логарифмическая шкала).
+DECAY_FREQ_CAP = max(1, min(1000, int(
+    os.environ.get("ANAMNESIS_DECAY_FREQ_CAP", "10"))))
+# Пул кандидатов при включённом decay: не меньше удвоенного базового пула,
+# top_k × 3 и 50 записей. Одного «top_k × 3» мало: базовый пул уже равен
+# max(top_k × 3, POOL_MIN=60), поэтому без коэффициента к базе расширения не
+# было бы вовсе, и затухание не могло бы поднять в выдачу запись за пределами
+# обычных 60 кандидатов.
+DECAY_POOL_FACTOR = 3
+DECAY_POOL_BASE_FACTOR = 2
+DECAY_POOL_MIN = max(1, int(os.environ.get("ANAMNESIS_DECAY_POOL_MIN", "50")))
+DECAY_PROTECTED_KINDS = ("constraint", "decision")
+
 # Отсев частых термов в FTS-запросе: доля базы, выше которой слово считается
 # шумом и в MATCH не попадает. 0 — выключить фильтр. Обоснование — в docstring
 # `_fts_match`.
@@ -2751,6 +2781,66 @@ def _final_score(pair: tuple[dict, float], recency_w: float | None = None,
     return rrf * weight
 
 
+def _usage_age_days(last_used_at, ref_dt: datetime | None = None) -> float | None:
+    """Сколько дней прошло с последнего обращения; None — дата пустая/битая."""
+    raw = str(last_used_at or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        now = ref_dt or datetime.now(timezone.utc)
+        return max(0.0, (now - dt).total_seconds() / 86400.0)
+    except Exception as exc:
+        LOG.debug("не разобрана дата last_used_at=%r (%s)", last_used_at, exc)
+        return None
+
+
+def _usage_decay_multiplier(fact: dict, ref_dt: datetime | None = None) -> float:
+    """Множитель затухания по обращениям (этап 6), 0.3…1.5.
+
+    Выключенный флаг, pinned и критические kind (constraint/decision) дают
+    нейтральный 1.0. Для остальных:
+      fresh = exp(-age(last_used_at) / DECAY_TAU_DAYS)
+      freq  = min(1, log1p(use_count) / log1p(DECAY_FREQ_CAP))
+      mult  = 0.3 + 1.2 * fresh * (0.4 + 0.6 * freq)
+    Никогда не использованная запись получает 0.3; недавно и часто
+    использованная — до 1.5; одно недавнее обращение даёт почти нейтральный
+    множитель. Битый last_used_at при use_count>0 не наказывает запись (1.0).
+    Запись не отбрасывается из-за множителя — он влияет только на порядок.
+    """
+    if not DECAY_ENABLED:
+        return 1.0
+    if bool(fact.get("pinned")) or str(fact.get("kind") or "") in DECAY_PROTECTED_KINDS:
+        return 1.0
+    uses = int(fact.get("use_count") or 0)
+    last = fact.get("last_used_at") or ""
+    if uses <= 0 or not last:
+        return DECAY_MIN_MULTIPLIER
+    age = _usage_age_days(last, ref_dt)
+    if age is None:
+        return 1.0
+    fresh = math.exp(-age / max(1.0, float(DECAY_TAU_DAYS)))
+    cap = max(1, int(DECAY_FREQ_CAP))
+    freq = min(1.0, math.log1p(max(0, uses)) / math.log1p(cap))
+    benefit = fresh * (0.4 + 0.6 * freq)
+    mult = (DECAY_MIN_MULTIPLIER
+            + (DECAY_MAX_MULTIPLIER - DECAY_MIN_MULTIPLIER) * benefit)
+    return max(DECAY_MIN_MULTIPLIER, min(DECAY_MAX_MULTIPLIER, mult))
+
+
+def _decay_pool(limit: int, base: int, decay: bool | None = None) -> int:
+    """Пул кандидатов канала: при decay не меньше 2×base, top_k×3, pool_min."""
+    if decay is None:
+        decay = DECAY_ENABLED
+    if not decay:
+        return int(base)
+    return int(max(int(base) * int(DECAY_POOL_BASE_FACTOR),
+                   int(limit) * int(DECAY_POOL_FACTOR),
+                   int(DECAY_POOL_MIN)))
+
+
 def _priority_for(kind: str, pinned: bool) -> int:
     if pinned:
         return PRIORITY_MAX
@@ -2811,6 +2901,15 @@ def _migrate(con: sqlite3.Connection) -> None:
         cols.add("occurred_at")
         LOG.info("миграция — facts.occurred_at (время события)")
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_occurred ON facts(occurred_at)")
+    # Этап 6: счётчик и время реальных выдач для затухания. У старых записей
+    # 0 и пустая строка: историю обращений нельзя восстановить из created_at.
+    for name, ddl in (("use_count", "INTEGER NOT NULL DEFAULT 0 CHECK(use_count >= 0)"),
+                      ("last_used_at", "TEXT NOT NULL DEFAULT ''")):
+        if name not in cols:
+            con.execute(f"ALTER TABLE facts ADD COLUMN {name} {ddl}")
+            con.commit()
+            cols.add(name)
+            LOG.info("миграция — facts.%s (обращения)", name)
     # Области памяти этапа 2: agent_id и metadata. Старые записи получают NULL
     # (неизвестно / не задано), backfill не делается. metadata на SQLite —
     # TEXT с JSON-объектом; новый CHECK/триггеры описаны в SCHEMA.
@@ -4429,7 +4528,8 @@ def _merge_duplicate_pair(con: sqlite3.Connection, keep_id: int, drop_id: int,
     состояние, а не кандидат на уборку.
     """
     rows = {int(r["id"]): dict(r) for r in con.execute(
-        "SELECT id, text, tags, hits, pinned, duplicate_count, source, topic, kind, "
+        "SELECT id, text, tags, hits, use_count, last_used_at, pinned, "
+        "duplicate_count, source, topic, kind, "
         "archived_at "
         "FROM facts "
         "WHERE id IN (?,?)", (int(keep_id), int(drop_id)))}
@@ -4447,10 +4547,14 @@ def _merge_duplicate_pair(con: sqlite3.Connection, keep_id: int, drop_id: int,
     text = keep["text"]
     tags = " ".join(dict.fromkeys(((keep["tags"] or "") + " " +
                                    (drop["tags"] or "")).split()))
+    last_used = max(str(keep.get("last_used_at") or ""),
+                    str(drop.get("last_used_at") or ""))
     cur = con.execute(
-        "UPDATE facts SET text=?, tags=?, hits=?, pinned=?, "
+        "UPDATE facts SET text=?, tags=?, hits=?, use_count=?, last_used_at=?, pinned=?, "
         "duplicate_count=duplicate_count+?, updated_at=?, verified_at=? WHERE id=?",
         (text, tags, int(keep["hits"] or 0) + int(drop["hits"] or 0),
+         int(keep.get("use_count") or 0) + int(drop.get("use_count") or 0),
+         last_used,
          1 if (keep["pinned"] or drop["pinned"]) else 0,
          int(drop["duplicate_count"] or 0) + 1, now_iso, now_iso, int(keep_id)))
     if cur.rowcount != 1:
@@ -6815,6 +6919,7 @@ async def health():
         "embed_mismatch": EMBED_MISMATCH,
         "db": (PG_DSN.split("@")[-1] if BACKEND == "postgres" else DB_PATH),
         "ui_enabled": auth_info["ui_enabled"],
+        "decay_enabled": DECAY_ENABLED,
         "auth": auth_info,
     }
 
@@ -7457,7 +7562,7 @@ async def _recall_run(
     try:
         match = _fts_match(q, con)
         if match:
-            fts_pool = max(limit * 3, POOL_MIN)
+            fts_pool = _decay_pool(limit, max(limit * 3, POOL_MIN))
             # BM25 переранжирует более широкий старый пул, но в RRF отдаёт
             # только те же 60 строк: интерфейс канала и его вес не меняются.
             cand_limit = (max(fts_pool, PG_BM25_CANDIDATES)
@@ -7500,7 +7605,7 @@ async def _recall_run(
                     filt_f +
                     " ORDER BY score LIMIT ?",
                     (match, *vpar_f, *epar_f, *filt_f_params,
-                     max(limit * 3, POOL_MIN)),
+                     fts_pool),
                 )
             if BACKEND == "postgres" and PG_BM25_RERANK:
                 # Переранжируем только уже отобранный пул: BM25 непрерывен и
@@ -7527,7 +7632,7 @@ async def _recall_run(
             # решения полезнее в начале сессии, чем случайный свежий кусок
             # кода, поэтому порядок — по приоритету и частоте обращений, а
             # однотипность ограничена кэпом на kind.
-            pool = max(limit * 3, POOL_MIN)
+            pool = _decay_pool(limit, max(limit * 3, POOL_MIN))
             cap = max(1, math.ceil(pool * EMPTY_KIND_CAP))
             cur = con.execute(
                 "SELECT * FROM facts WHERE 1=1" + skip_b + valid_b + exp_b + arch_b +
@@ -7568,6 +7673,7 @@ async def _recall_run(
     if q.strip() and rare_w > 0:
         # Канал редких термов: слово из двух-тридцати записей — точный указатель,
         # который bm25 размывает в общем OR (см. _rare_terms).
+        rare_pool = _decay_pool(limit, max(limit * 2, POOL_MIN))
         con = _conn()
         try:
             rare = _rare_terms(q, con, rare_df)
@@ -7581,7 +7687,7 @@ async def _recall_run(
                         arch_f + filt_f +
                         " ORDER BY score DESC, f.id LIMIT ?",
                         (rmatch, rmatch, *vpar_f, *epar_f, *filt_f_params,
-                         max(limit * 2, POOL_MIN)),
+                         rare_pool),
                     )
                     if PG_BM25_RERANK:
                         # SQLite и здесь сортирует bm25(): у редких термов
@@ -7604,7 +7710,7 @@ async def _recall_run(
                         filt_f +
                         " ORDER BY bm25(facts_fts) LIMIT ?",
                         (rmatch, *vpar_f, *epar_f, *filt_f_params,
-                         max(limit * 2, POOL_MIN)),
+                         rare_pool),
                     )
                 for rank, r in enumerate(cur):
                     add = rare_w / (RRF_K + rank)
@@ -7628,8 +7734,10 @@ async def _recall_run(
                 try:
                     # При активных фильтрах добираем больше соседей: часть
                     # отсеется проверкой видимости/фильтром после KNN.
-                    knn_n = max(limit * 2, POOL_MIN) * (
-                        2 if _filters_active(flt) else 1)
+                    knn_n = _decay_pool(
+                        limit,
+                        max(limit * 2, POOL_MIN) * (
+                            2 if _filters_active(flt) else 1))
                     if BACKEND == "postgres":
                         pg_apply_hnsw_search(con)
                         vec_op = pg_vector_operator()
@@ -7755,11 +7863,22 @@ async def _recall_run(
     def _temp(fact) -> float:
         return _temporal_ts(fact, time_basis, ref_dt)
 
-    def _score(pair):
+    use_decay = bool(DECAY_ENABLED)
+
+    def _decay_mult(fact) -> float:
+        return _usage_decay_multiplier(fact, ref_dt) if use_decay else 1.0
+
+    def _score_plain(pair):
         return _final_score(pair, recency_w=recency_w, days=recency_days,
                             chat_w=chat_w, temporal_w=temporal_w,
                             max_rrf=max_rrf, prio_w=prio_w,
                             time_basis=time_basis, ref_dt=ref_dt)
+
+    def _score(pair):
+        # Затухание — уже после весов и порогов релевантности, но до финального
+        # order/limit: множитель не отбрасывает запись, только меняет порядок.
+        score = _score_plain(pair)
+        return score * _decay_mult(pair[0]) if use_decay else score
 
     ordered = sorted(merged.values(), key=lambda x: -_score(x))
 
@@ -7899,6 +8018,13 @@ async def _recall_run(
                 "pinned": bool(fact["pinned"]),
                 "priority": fact.get("priority", PRIORITY_DEFAULT),
                 "score": round(_score((fact, rrf)), 5),
+                # score уже с затуханием (если оно включено); score_no_decay —
+                # тот же score до множителя, чтобы это не было «магией».
+                "score_no_decay": round(_score_plain((fact, rrf)), 5),
+                "decay_multiplier": round(_decay_mult(fact), 4),
+                # Состояние обращения на момент скоринга (до инкремента ниже).
+                "use_count": int(fact.get("use_count") or 0),
+                "last_used_at": _iso_out(fact.get("last_used_at")),
                 # RRF до веса приоритета: иначе не отличить «поднялось по
                 # релевантности» от «поднялось приоритетом».
                 "base_score": round(rrf, 5),
@@ -8003,13 +8129,17 @@ async def _recall_run(
         }
 
     if track_hits and items:
-        # hits — единственный сигнал «этот факт реально пригодился». Без него
-        # не отличить рабочую память от мёртвого груза, и любой будущий
-        # heat/decay/dead-weight будет пальцем в небо.
+        # hits — совместимый счётчик выдач; use_count и last_used_at — сигнал
+        # этапа 6 для затухания по обращениям. Один executemany = одна
+        # транзакция на всю выдачу, без отдельного commit на каждую запись.
+        # track_hits=false (замеры, recall_hook) не трогает ни одно из полей.
         try:
             hcon = _conn()
-            hcon.executemany("UPDATE facts SET hits=hits+1 WHERE id=?",
-                             [(i["id"],) for i in items])
+            used_at = _now()
+            hcon.executemany(
+                "UPDATE facts SET hits=hits+1, use_count=use_count+1, "
+                "last_used_at=? WHERE id=?",
+                [(used_at, i["id"]) for i in items])
             hcon.commit()
             hcon.close()
         except DB_ERRORS as exc:
@@ -8031,6 +8161,22 @@ async def _recall_run(
         # не снимок знаний (as_of), а «сегодня» для возраста/temporal-буста.
         "reference_date": ref_dt.isoformat(),
         "time_basis": time_basis,
+        # Фактический режим затухания: enabled — флаг процесса, applied —
+        # использовался ли шаг в этой выдаче. affected_items не считает
+        # защищённые (pinned/constraint/decision) записи и множитель 1.0.
+        "decay": {
+            "enabled": use_decay,
+            "applied": bool(use_decay and items),
+            "affected_items": sum(1 for it in items
+                                  if it["decay_multiplier"] != 1.0),
+            "min_multiplier": DECAY_MIN_MULTIPLIER,
+            "max_multiplier": DECAY_MAX_MULTIPLIER,
+            "tau_days": DECAY_TAU_DAYS,
+            "freq_cap": DECAY_FREQ_CAP,
+            "pool_min": DECAY_POOL_MIN,
+            "protected_kinds": list(DECAY_PROTECTED_KINDS),
+            "protected_pinned": True,
+        },
         "occurred_from": occurred_from_norm,
         "occurred_to": occurred_to_norm,
         # Честный промах: пустой запрос — это «дай свежее», непустой без
@@ -8269,7 +8415,11 @@ async def recall_hook(body: HookIn):
         # ему не нужны ни пересечение основ, ни порог score: слова «блок
         # питания» в запросе могут быть, а в тексте стоять в другом падеже.
         ent_hit = int(it.get("ent") or 0)
-        if (overlap == 0 and not ent_hit) or (not ent_hit and it["score"] < body.min_score):
+        # Порог релевантности проверяется по score до затухания: decay не должен
+        # выбрасывать запись из хука, только понижать её в сортировке.
+        relevance = it.get("score_no_decay", it["score"])
+        if (overlap == 0 and not ent_hit) or (
+                not ent_hit and relevance < body.min_score):
             continue
         scored.append((it["score"] + body.stem_boost * overlap, overlap, it))
     scored.sort(key=lambda x: -x[0])
@@ -8533,7 +8683,7 @@ async def source_version(path: str = Query(..., min_length=3, max_length=512),
     con = _conn()
     try:
         old = [dict(r) for r in con.execute(
-            "SELECT id, source_line, hits, pinned FROM facts "
+            "SELECT id, source_line, hits, use_count, last_used_at, pinned FROM facts "
             "WHERE source_path=? AND invalid_at IS NULL AND archived_at=''", (path,))]
     finally:
         con.close()
@@ -8582,10 +8732,17 @@ async def source_version(path: str = Query(..., min_length=3, max_length=512),
                         "UPDATE facts SET "
                         "pinned=CASE WHEN ? > pinned THEN ? ELSE pinned END, "
                         "hits=CASE WHEN ? > hits THEN ? ELSE hits END, "
+                        "use_count=CASE WHEN ? > use_count THEN ? ELSE use_count END, "
+                        "last_used_at=CASE WHEN ?<>'' AND (?>last_used_at OR last_used_at='') "
+                        "THEN ? ELSE last_used_at END, "
                         "source_hash=CASE WHEN ?<>'' THEN ? ELSE source_hash END "
                         "WHERE id=?",
                         (int(prev["pinned"] or 0), int(prev["pinned"] or 0),
                          int(prev["hits"] or 0), int(prev["hits"] or 0),
+                         int(prev.get("use_count") or 0), int(prev.get("use_count") or 0),
+                         str(prev.get("last_used_at") or ""),
+                         str(prev.get("last_used_at") or ""),
+                         str(prev.get("last_used_at") or ""),
                          digest, digest, fid),
                     )
             new_ids = {fid for _, fid in pairs}
@@ -8711,7 +8868,8 @@ _FACT_HISTORY_COLUMNS = (
     "id, topic, kind, text, tags, source, pinned, priority, created_at, "
     "updated_at, occurred_at, hits, valid_from, invalid_at, superseded_by, expires_at, "
     "review_after, verified_at, duplicate_count, revision_count, ent_at, "
-    "source_path, source_line, episode_id, source_hash, archived_at"
+    "source_path, source_line, episode_id, source_hash, archived_at, "
+    "use_count, last_used_at"
 )
 
 
@@ -9279,12 +9437,16 @@ def _mf_reconcile(con, doc_id: int, path: str, blocks: list[dict], now: str) -> 
         expires = b.get("expires_at") or None
         review = b.get("review_after") or None
         valid_from = b.get("valid_from") or now
-        old_hits = old_rev = 0
+        old_hits = old_rev = old_use = 0
+        old_used_at = ""
         if old_fid:
-            o = con.execute("SELECT hits, revision_count FROM facts WHERE id=?",
-                            (old_fid,)).fetchone()
+            o = con.execute(
+                "SELECT hits, use_count, last_used_at, revision_count FROM facts WHERE id=?",
+                (old_fid,)).fetchone()
             if o:
                 old_hits, old_rev = int(o["hits"] or 0), int(o["revision_count"] or 0)
+                old_use = int(o["use_count"] or 0)
+                old_used_at = str(o["last_used_at"] or "")
         if fr is None:
             cur = con.execute(
                 "INSERT INTO facts(topic,kind,text,tags,source,pinned,priority,"
@@ -9295,7 +9457,9 @@ def _mf_reconcile(con, doc_id: int, path: str, blocks: list[dict], now: str) -> 
                  expires, review, now, sf, old_rev + 1 if old_fid else 0))
             fid = int(cur.fetchone()["id"])
             if old_fid:
-                con.execute("UPDATE facts SET hits=? WHERE id=?", (old_hits, fid))
+                con.execute(
+                    "UPDATE facts SET hits=?, use_count=?, last_used_at=? WHERE id=?",
+                    (old_hits, old_use, old_used_at, fid))
             changed = True
         else:
             fid = int(fr["id"])
@@ -9306,9 +9470,9 @@ def _mf_reconcile(con, doc_id: int, path: str, blocks: list[dict], now: str) -> 
                     "UPDATE facts SET tags=?, pinned=?, priority=?, expires_at=?, "
                     "review_after=?, valid_from=?, updated_at=?, invalid_at=NULL, "
                     "superseded_by=NULL, source='memfs', source_hash='', "
-                    "revision_count=?, hits=? WHERE id=?",
+                    "revision_count=?, hits=?, use_count=?, last_used_at=? WHERE id=?",
                     (tags, pinned, prio, expires, review, valid_from, now,
-                     rev, old_hits, fid))
+                     rev, old_hits, old_use, old_used_at, fid))
             else:
                 con.execute(
                     "UPDATE facts SET tags=?, pinned=?, priority=?, expires_at=?, "

@@ -25,6 +25,8 @@ CREATE TABLE facts(
     (CASE WHEN json_valid(metadata) THEN    -- стерегут триггеры facts_meta_obj_ai/au
        json_type(metadata) = 'object' ELSE 0 END)),
   hits INTEGER NOT NULL DEFAULT 0,
+  use_count INTEGER NOT NULL DEFAULT 0 CHECK(use_count >= 0), -- этап 6: реальные выдачи
+  last_used_at TEXT NOT NULL DEFAULT '',  -- время последней реальной выдачи ('' = не было)
   valid_from TEXT NOT NULL DEFAULT '',   -- когда запись стала верной
   invalid_at TEXT,                        -- когда погашена (NULL = живая)
   superseded_by INTEGER,                  -- id записи, которая её заменила
@@ -104,6 +106,17 @@ UTC-текст ISO с `+00:00`, в PostgreSQL — `TIMESTAMPTZ`. Пусто/`NUL
 дедупликацию: повтор того же текста в том же `topic`/`kind` остаётся
 дубликатом, а `agent_id`/`metadata` только дозаполняют пустые поля и не
 перезаписывают уже известные.
+
+**`use_count` и `last_used_at` — обращения (этап 6).** `use_count` — сколько раз
+запись реально выдавалась `/recall` с `track_hits=true`; `last_used_at` —
+время последней такой выдачи (UTC ISO-текст, пустая строка — не было). Оба
+поля обновляются одним батчем после выдачи, `CHECK(use_count >= 0)` не даёт
+отрицательный счётчик. Старые записи получают `0` и `''` — историю обращений
+не выдумываем, backfill из `hits` не делается. `hits` остаётся совместимым
+счётчиком; `/recall_hook`, `/context`, `/memories` и `track_hits=false` usage
+не пишут. При точном слиянии дублей счётчики суммируются, а `last_used_at`
+берётся более поздний. История версий и провенанс отдают эти поля как
+остальные счётчики, а не как содержимое версии.
 
 **`topic` — тоже часть идентичности.** Exact-, `sha`- и near-dup проверки
 идут только внутри текущего store, `topic` и `kind`. Одинаковый или похожий
@@ -418,12 +431,17 @@ CHECK `jsonb_typeof(metadata) = 'object'` или `NULL`, таблицу `fact_me
 `platform_member.source` (`ADD COLUMN IF NOT EXISTS ... NOT NULL DEFAULT
 'manual'`), шесть таблиц входа/аудита из `_PG_AUTH_TABLES` и 11 индексов из
 `_PG_AUTH_INDEXES`; она тоже идемпотентна и не переписывает данные — старые
-членства получают `'manual'`. Миграция 5 (`_pg_migrate_schema_v5`, текущая
-`PG_SCHEMA_VERSION = 5`, этап 4) создаёт `work_*` из `_PG_WORK_TABLES` и
+членства получают `'manual'`. Миграция 5 (`_pg_migrate_schema_v5`, этап 4)
+создаёт `work_*` из `_PG_WORK_TABLES` и
 `_PG_WORK_INDEXES`; она аддитивна, данные не меняет, а таблицы/индексы
-создаются через `IF NOT EXISTS`. Подробности — в
+создаются через `IF NOT EXISTS`. Миграция 6 (`_pg_migrate_schema_v6`, текущая
+`PG_SCHEMA_VERSION = 6`, этап 6) добавляет `facts.use_count INTEGER NOT NULL
+DEFAULT 0`, `facts.last_used_at TEXT NOT NULL DEFAULT ''` и CHECK
+`facts_use_count_chk (use_count >= 0)` через `NOT VALID` + `VALIDATE`; старые
+записи получают `0`/`''` без backfill, шаг идемпотентен. Подробности — в
 [postgres.md](postgres.md) и [ops.md](ops.md). SQLite добавляет
-`occurred_at`, `agent_id` и `metadata` в `_migrate()` (`ALTER TABLE` +
+`occurred_at`, `agent_id`, `metadata`, `use_count` и `last_used_at` в
+`_migrate()` (`ALTER TABLE` +
 `CREATE INDEX IF NOT EXISTS`); этап 3 добавляет туда же
 `platform_member.source` (только если колонки ещё нет); таблицы `work_*`
 этапа 4 попадают в SQLite из `SCHEMA` при `init_db()`, без шагов в
