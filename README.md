@@ -89,8 +89,10 @@ curl -s -G http://127.0.0.1:8090/recall \
 `/recall` returns `items`, the assembled `context`, and metrics such as
 `tokens_est`, `budget` and `dropped`. OpenAPI documentation is served at
 `http://127.0.0.1:8090/docs` and `/openapi.json`. `ANAMNESIS_TOKEN` is the root
-(legacy) token: set it on any public address, because an empty token disables
-checks and is intended only for a local test instance.
+(legacy) token: set it on any public address. An empty token is not accepted
+implicitly: the service refuses to start without it unless
+`ANAMNESIS_ALLOW_INSECURE=1` is set explicitly. That flag disables token checks
+and is intended only for local tests or debugging.
 
 ## PostgreSQL 16 + pgvector
 
@@ -234,7 +236,13 @@ The main environment variables:
 | `ANAMNESIS_BACKEND` | `sqlite` | Storage backend: `sqlite` or `postgres` |
 | `ANAMNESIS_DB` | `/srv/anamnesis/context.db` | SQLite database path (ignored in PostgreSQL mode) |
 | `ANAMNESIS_PG_DSN` | — | PostgreSQL connection string |
-| `ANAMNESIS_TOKEN` | — | Root/legacy token for `X-Context-Token` or `Authorization: Bearer`; empty disables checks (local/test only) |
+| `ANAMNESIS_TOKEN` | — | Root/legacy token for `X-Context-Token` or `Authorization: Bearer`; an empty value requires `ANAMNESIS_ALLOW_INSECURE=1` |
+| `ANAMNESIS_ALLOW_INSECURE` | — | `1` explicitly allows an empty `ANAMNESIS_TOKEN` and disables authentication (local tests/debugging only). Without it the service refuses to start with an empty token |
+| `ANAMNESIS_LOG_LEVEL` | `INFO` | stderr log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`, or `10`–`50`) |
+| `ANAMNESIS_MAX_TEXT_CHARS` | `20000` | Maximum length of one `text` value in `/remember`, bulk/version input and `/ingest` items |
+| `ANAMNESIS_MAX_BATCH_ITEMS` | `1000` | Maximum number of items per `/remember_bulk`, `/source/version` or `/ingest` request |
+| `ANAMNESIS_RATE_LIMIT`, `ANAMNESIS_RATE_WINDOW` | `300`, `60` | Per-process requests per token (or per client host without a token) per window in seconds; `0` disables the limit |
+| `ANAMNESIS_PG_POOL_MIN`, `ANAMNESIS_PG_POOL_MAX`, `ANAMNESIS_PG_POOL_TIMEOUT` | `1`, `10`, `10` | PostgreSQL connection-pool bounds and checkout timeout (seconds) |
 | `ANAMNESIS_TENANT_DIR` | `<directory of ANAMNESIS_DB>/tenants` | SQLite directory for named tenants and profile/team stores (`u_*.db`, `t_*.db`); in PostgreSQL stores use schemas `tenant_<store>` (`tenant_u_alice`, `tenant_t_acme`) and this variable is not used |
 | `ANAMNESIS_EMBED_URL` | — | OpenAI-compatible `/v1/embeddings` endpoint; without it no embeddings are computed. Process-wide: shared by all stores (default, named tenants, profile/team stores) |
 | `ANAMNESIS_EMBED_MODEL`, `ANAMNESIS_EMBED_DIM` | `bge-m3`, `1024` | Embedding model and dimension. Process-wide and shared by all stores; for a different model run a separate Anamnesis instance with its own env and database. Changing the model in an existing store requires `POST /reindex?force=true` |
@@ -246,9 +254,37 @@ The main environment variables:
 
 The full list is in [`server/anamnesis.py`](server/anamnesis.py). Keep secrets in
 an environment file outside the repository and set restrictive permissions.
-An empty `ANAMNESIS_TOKEN` disables token checks; the service then refuses to
-start with a non-loopback `--host` and is intended only for tests or local use.
-For remote access, use a TLS-terminating reverse proxy or a private network.
+An empty `ANAMNESIS_TOKEN` is refused at startup on every address unless
+`ANAMNESIS_ALLOW_INSECURE=1` is set; that flag disables token checks, logs a
+warning, and is intended only for tests or local debugging. For remote access,
+use a TLS-terminating reverse proxy or a private network.
+
+Operational hardening:
+
+- **Logging.** The server writes structured stderr lines with UTC time, level,
+  logger, request id and message. A client may send `X-Request-ID` (safe
+  1–64 characters); the response echoes it. Unhandled errors return JSON with
+  the same `request_id`. Request and background-worker errors are logged; see
+  [docs/ops.md](docs/ops.md).
+- **Input limits and rate limiting.** Oversized text or batches are rejected by
+  request validation (`422`); queued/internal oversized text is rejected with
+  `413`/queue error. Non-public paths are limited per token (or per client host
+  when no token is used); exceeding the limit returns `429` with
+  `Retry-After`. Limits are per process, so separate workers have separate
+  buckets.
+- **Secret masking.** Before storing a fact or queueing `/ingest` text, the
+  server masks high-confidence secrets (private keys, common token formats,
+  credentials in URLs, password/token assignments) as `[REDACTED]`; hashes and
+  deduplication use the masked text. This is a safety net, not a DLP system;
+  existing records are not rewritten. See [docs/api.md](docs/api.md).
+- **PostgreSQL pool and one worker leader.** PostgreSQL connections come from
+  `psycopg-pool` (`psycopg-pool>=3.2` in `requirements.txt`). Only one process
+  per database runs the background queue, maintenance, LLM and graph workers
+  (a session advisory lock in PostgreSQL, a lock file next to the SQLite
+  database); other processes serve HTTP and take over when the leader exits.
+  Details are in [docs/postgres.md](docs/postgres.md) and
+  [docs/ops.md](docs/ops.md).
+
 LLM consolidation and dream are disabled until both `ANAMNESIS_LLM_URL` and
 `ANAMNESIS_LLM_MODEL` are set.
 

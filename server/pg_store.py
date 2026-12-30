@@ -14,9 +14,13 @@ Search schema:
 """
 from __future__ import annotations
 
+import os
 import re
+import threading
 import time
 import unicodedata
+
+from logging_setup import LOG
 
 PG_TEXT_CONFIG = "simple"
 # Версия формата лексического индекса PostgreSQL. Меняется вместе с
@@ -26,6 +30,263 @@ PG_SEARCH_SCHEMA_VERSION = "4"
 
 _PG_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _PG_NORM_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
+_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+
+
+def _is_escape_string(sql: str, quote_at: int) -> bool:
+    """Начинается ли строка с кавычки в ``E'...'``/``e'...'``."""
+    if quote_at <= 0 or sql[quote_at - 1] not in "eE":
+        return False
+    before = quote_at - 2
+    return before < 0 or not (sql[before].isalnum() or sql[before] in "_$")
+
+
+def _translate_sql(sql: str) -> str:
+    """Перевести sqlite-плейсхолдеры ``?`` в psycopg ``%s``.
+
+    Простой ``str.replace``/регулярка ломаются на вопросительных знаках и
+    процентах внутри строк, идентификаторов, комментариев и dollar-quoted
+    тел.  Здесь небольшой лексер: он помнит контекст SQL, не трогает ``?``
+    в литералах/комментариях и экранирует все литеральные ``%`` для
+    psycopg (тот разбирает ``%`` по всей строке запроса независимо от SQL-
+    контекста).  Уже удвоенные ``%%`` и явные ``%s``/``%b``/``%t`` в обычном
+    SQL сохраняются.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    state = "normal"
+    dollar_tag = ""
+    comment_depth = 0
+    backslash_escapes = False
+
+    def append_percent() -> None:
+        nonlocal i
+        # Внутри литерала/комментария psycopg всё равно увидит знак процента.
+        # Пару %% оставляем как есть, одиночный знак удваиваем.
+        if i + 1 < n and sql[i + 1] == "%":
+            i += 2
+        else:
+            i += 1
+        out.append("%%")
+
+    while i < n:
+        c = sql[i]
+        if state == "normal":
+            if c == "-" and sql.startswith("--", i):
+                out.append("--")
+                state = "line_comment"
+                i += 2
+                continue
+            if c == "/" and sql.startswith("/*", i):
+                out.append("/*")
+                state = "block_comment"
+                comment_depth = 1
+                i += 2
+                continue
+            if c == "'":
+                backslash_escapes = _is_escape_string(sql, i)
+                out.append("'")
+                state = "single"
+                i += 1
+                continue
+            if c == '"':
+                out.append('"')
+                state = "double"
+                i += 1
+                continue
+            if c == "$":
+                match = _DOLLAR_TAG_RE.match(sql, i)
+                if match:
+                    dollar_tag = match.group(0)
+                    out.append(dollar_tag)
+                    state = "dollar"
+                    i += len(dollar_tag)
+                    continue
+            if c == "?":
+                out.append("%s")
+                i += 1
+                continue
+            if c == "%":
+                nxt = sql[i + 1] if i + 1 < n else ""
+                if nxt == "%":
+                    # Уже удвоенный литеральный процент — не трогаем пару.
+                    out.append("%%")
+                    i += 2
+                    continue
+                if nxt in "sbt(":
+                    out.append("%")
+                else:
+                    out.append("%%")
+                i += 1
+                continue
+            out.append(c)
+            i += 1
+            continue
+
+        if state == "single":
+            if backslash_escapes and c == "\\":
+                out.append("\\")
+                i += 1
+                if i < n:
+                    if sql[i] == "%":
+                        append_percent()
+                    else:
+                        out.append(sql[i])
+                        i += 1
+                continue
+            if c == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    out.append("''")
+                    i += 2
+                else:
+                    out.append("'")
+                    state = "normal"
+                    i += 1
+                continue
+            if c == "%":
+                append_percent()
+                continue
+            out.append(c)
+            i += 1
+            continue
+
+        if state == "double":
+            if c == '"':
+                if i + 1 < n and sql[i + 1] == '"':
+                    out.append('""')
+                    i += 2
+                else:
+                    out.append('"')
+                    state = "normal"
+                    i += 1
+                continue
+            if c == "%":
+                append_percent()
+                continue
+            out.append(c)
+            i += 1
+            continue
+
+        if state == "line_comment":
+            if c == "%":
+                append_percent()
+                continue
+            out.append(c)
+            i += 1
+            if c == "\n":
+                state = "normal"
+            continue
+
+        if state == "block_comment":
+            if c == "/" and sql.startswith("/*", i):
+                comment_depth += 1
+                out.append("/*")
+                i += 2
+                continue
+            if c == "*" and sql.startswith("*/", i):
+                comment_depth -= 1
+                out.append("*/")
+                i += 2
+                if comment_depth <= 0:
+                    state = "normal"
+                continue
+            if c == "%":
+                append_percent()
+                continue
+            out.append(c)
+            i += 1
+            continue
+
+        # state == "dollar": до закрывающего тега это просто текст.
+        if sql.startswith(dollar_tag, i):
+            out.append(dollar_tag)
+            i += len(dollar_tag)
+            state = "normal"
+            continue
+        if c == "%":
+            append_percent()
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+_POOLS: dict[str, object] = {}
+_POOLS_LOCK = threading.Lock()
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        LOG.warning("%s=%r is not an integer, using %s", name, raw, default)
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        LOG.warning("%s=%r is not a number, using %s", name, raw, default)
+        return default
+
+
+def _pool_limits() -> tuple[int, int, float]:
+    minimum = max(0, _env_int("ANAMNESIS_PG_POOL_MIN", 1))
+    maximum = max(1, _env_int("ANAMNESIS_PG_POOL_MAX", 10))
+    if minimum > maximum:
+        LOG.warning("ANAMNESIS_PG_POOL_MIN=%s > MAX=%s; using min=max",
+                    minimum, maximum)
+        minimum = maximum
+    timeout = max(0.1, _env_float("ANAMNESIS_PG_POOL_TIMEOUT", 10.0))
+    return minimum, maximum, timeout
+
+
+def get_pg_pool(dsn: str):
+    """Общий пул соединений для DSN (ленивое создание, потокобезопасно)."""
+    try:
+        from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
+    except ImportError as exc:  # pragma: no cover - зависит от установки
+        raise RuntimeError(
+            "anamnesis: для пула PostgreSQL установите psycopg-pool "
+            "(pip install 'psycopg-pool>=3.2')") from exc
+    with _POOLS_LOCK:
+        pool = _POOLS.get(dsn)
+        if pool is not None and not getattr(pool, "closed", False):
+            return pool
+        minimum, maximum, timeout = _pool_limits()
+        pool = ConnectionPool(
+            conninfo=dsn,
+            min_size=minimum,
+            max_size=maximum,
+            timeout=timeout,
+            kwargs={"row_factory": dict_row},
+            open=False,
+        )
+        pool.open(wait=False)
+        _POOLS[dsn] = pool
+        return pool
+
+
+def close_pg_pools() -> None:
+    """Закрыть все пулы; вызывается на штатном завершении сервиса."""
+    with _POOLS_LOCK:
+        pools = list(_POOLS.values())
+        _POOLS.clear()
+    for pool in pools:
+        try:
+            pool.close()
+        except Exception as exc:
+            LOG.warning("PostgreSQL pool close failed (%s: %s)",
+                        type(exc).__name__, exc)
 
 
 def pg_search_tokens(text: str) -> list[str]:
@@ -113,27 +374,42 @@ class PgResult:
 
 
 class PgConnection:
-    """sqlite3.Connection-shaped facade over psycopg.Connection."""
+    """sqlite3.Connection-shaped facade over psycopg.Connection.
 
-    def __init__(self, dsn: str):
+    ``pooled=True`` берёт соединение из общего пула, а ``close()`` возвращает
+    его обратно (с откатом незавершённой транзакции силами psycopg_pool).
+    Без флага обёртка владеет одним прямым соединением — это удобно для
+    одноразовых скриптов миграции.
+    """
+
+    def __init__(self, dsn: str, pooled: bool = False):
         import psycopg  # imported lazily: sqlite deployments need no psycopg
         from psycopg.rows import dict_row
 
-        self._conn = psycopg.connect(dsn, row_factory=dict_row)
+        self._pool = None
+        self._closed = False
+        if pooled:
+            self._pool = get_pg_pool(dsn)
+            try:
+                self._conn = self._pool.getconn(timeout=_pool_limits()[2])
+            except Exception:
+                LOG.error("PostgreSQL pool checkout failed (max_size=%s)",
+                          getattr(self._pool, "max_size", "?"))
+                raise
+        else:
+            self._conn = psycopg.connect(dsn, row_factory=dict_row)
         self.db_key = "pg:" + dsn.split("@")[-1] if "@" in dsn else "pg:" + dsn
 
     @staticmethod
     def _translate(sql: str) -> str:
-        # The application uses sqlite-style qmark placeholders.  None of its
-        # SQL string literals contain a question mark; converting is safe and
-        # keeps every existing query readable in one dialect.
-        # psycopg parses ``%`` even in a query without parameters.  Literal
-        # percent signs (LIKE 'prefix%', modulo) must therefore be doubled;
-        # generated ``%s`` placeholders and already-doubled ``%%`` stay intact.
-        translated = sql.replace("?", "%s")
-        return re.sub(r"%(?![sbt%])", "%%", translated)
+        return _translate_sql(sql)
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("PostgreSQL connection is closed")
 
     def execute(self, sql: str, params=()):
+        self._check_open()
         cur = self._conn.cursor()
         try:
             try:
@@ -159,7 +435,7 @@ class PgConnection:
                 try:
                     cur.close()
                 except Exception:
-                    pass
+                    LOG.debug("pg cursor close failed", exc_info=True)
                 self._recover_statement_savepoint()
                 raise
             try:
@@ -171,10 +447,11 @@ class PgConnection:
             try:
                 cur.close()
             except Exception:
-                pass
+                LOG.debug("pg cursor close failed", exc_info=True)
         return PgResult(rows, rc if rc is not None else -1)
 
     def executemany(self, sql: str, seq):
+        self._check_open()
         cur = self._conn.cursor()
         try:
             try:
@@ -189,7 +466,7 @@ class PgConnection:
                 try:
                     cur.close()
                 except Exception:
-                    pass
+                    LOG.debug("pg cursor close failed", exc_info=True)
                 self._recover_statement_savepoint()
                 raise
             try:
@@ -201,7 +478,7 @@ class PgConnection:
             try:
                 cur.close()
             except Exception:
-                pass
+                LOG.debug("pg cursor close failed", exc_info=True)
         return PgResult([], rc if rc is not None else -1)
 
     def _full_rollback(self):
@@ -209,7 +486,7 @@ class PgConnection:
             try:
                 self._conn.rollback()
             except Exception:
-                pass
+                LOG.debug("pg full rollback failed", exc_info=True)
 
     def _recover_statement_savepoint(self):
         """ROLLBACK TO SAVEPOINT restores the transaction to just before one
@@ -224,14 +501,15 @@ class PgConnection:
                 try:
                     self._conn.rollback()
                 except Exception:
-                    pass
+                    LOG.debug("pg fallback rollback failed", exc_info=True)
         finally:
             try:
                 rb.close()
             except Exception:
-                pass
+                LOG.debug("pg rollback cursor close failed", exc_info=True)
 
     def executescript(self, script: str):
+        self._check_open()
         cur = self._conn.cursor()
         try:
             cur.execute(script)
@@ -239,16 +517,40 @@ class PgConnection:
             cur.close()
 
     def commit(self):
+        self._check_open()
         self._conn.commit()
 
     def rollback(self):
+        self._check_open()
         self._conn.rollback()
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        conn = self._conn
+        pool = self._pool
         try:
-            self._conn.close()
+            if pool is not None:
+                # Явный откат до возврата в пул: иначе psycopg_pool сам
+                # откатывает INTRANS-соединение и пишет WARNING на каждый
+                # читающий запрос.  Незакоммиченные изменения при закрытии
+                # всё равно должны исчезнуть.
+                try:
+                    if not conn.closed and conn.info.transaction_status != 0:
+                        conn.rollback()
+                except Exception:
+                    LOG.debug("PostgreSQL rollback before pool return failed",
+                              exc_info=True)
+                pool.putconn(conn)
+            else:
+                conn.close()
         except Exception:
-            pass
+            LOG.warning("PostgreSQL connection release failed", exc_info=True)
+            try:
+                conn.close()
+            except Exception:
+                LOG.debug("PostgreSQL fallback close failed", exc_info=True)
 
     def __enter__(self):
         return self
@@ -789,8 +1091,8 @@ def _pg_migrate_facts_archive(con: PgConnection, with_indexes: bool = True) -> N
             "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() "
             "AND indexname = 'ux_facts'").fetchone()
     except Exception as exc:
-        print(f"pg_store: не удалось проверить ux_facts ({type(exc).__name__}: {exc})",
-              flush=True)
+        LOG.warning("не удалось проверить ux_facts (%s: %s)",
+                    type(exc).__name__, exc)
         return
     if row is not None and "archived_at" not in str(row["indexdef"] or "").lower():
         con.execute("DROP INDEX IF EXISTS ux_facts")

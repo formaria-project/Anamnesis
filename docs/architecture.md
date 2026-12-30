@@ -175,7 +175,7 @@ snake_case. Рёбра-вызовы резолвятся по qualified name/и�
 
 ```
 HTTP: X-Context-Token + X-Context-Team → middleware → Identity(tenant, role, scopes, profile, team, store)
-       └─ legacy TOKEN → root/default
+       └─ legacy TOKEN → root/default (пустой — только с ANAMNESIS_ALLOW_INSECURE=1)
        └─ ana_… → sha256 → platform_token (control-plane default)
                          └─ revoke/expiry/tenant disabled → 401
        └─ X-Context-Team → platform_team + platform_member
@@ -193,7 +193,11 @@ HTTP: X-Context-Token + X-Context-Team → middleware → Identity(tenant, role,
 Таблицы памяти/графа/LLM/кода у тенанта свои; переключение — `_conn()` по
 `ContextVar`, без общего `WHERE tenant_id`. Фоновые воркеры очереди, LLM,
 maintenance и graph backfill итерируют активные тенанты, устанавливая
-контекст на шаг. Управление реестром и чужими токенами — только `is_root`;
+контекст на шаг; на одну базу их запускает только один процесс-лидер
+(advisory lock в PostgreSQL или lock-файл в SQLite), остальные процессы ждут
+и подхватывают роль. PostgreSQL работает через пул `psycopg_pool`. Запросы
+получают `X-Request-ID` и пишут структурированный журнал в stderr.
+Управление реестром и чужими токенами — только `is_root`;
 `admin` тенанта ограничен своим хранилищем. Профиль человека — личный store
 `u_<profile>`, команда — общий `t_<team>`; `X-Context-Team` выбирает общий
 store на запрос, а без него токен работает с личным. SDK/коннекторы живут в

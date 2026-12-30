@@ -15,6 +15,10 @@ sys.path.insert(0, str(_ROOT / "server"))
 _TMP = tempfile.mkdtemp(prefix="anamnesis-test-")
 os.environ["ANAMNESIS_DB"] = os.path.join(_TMP, "context.db")
 os.environ["ANAMNESIS_TOKEN"] = ""
+# Пустой токен теперь требует явного opt-in; тесты работают в открытом
+# тестовом режиме и не должны упираться в rate limit, проверяемый отдельно.
+os.environ["ANAMNESIS_ALLOW_INSECURE"] = "1"
+os.environ["ANAMNESIS_RATE_LIMIT"] = "0"
 os.environ.pop("ANAMNESIS_EMBED_URL", None)
 # PostgreSQL integration tests opt in explicitly:
 #   ANAMNESIS_BACKEND=postgres ANAMNESIS_TEST_PG_DSN=... pytest tests/test_postgres_backend.py

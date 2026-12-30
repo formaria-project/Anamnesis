@@ -1,11 +1,11 @@
-"""Пустой токен на внешнем адресе — отказ стартовать, а не тихая открытая дверь.
+"""Пустой токен — только с явным ANAMNESIS_ALLOW_INSECURE=1.
 
-`ANAMNESIS_TOKEN=""` выключает проверку токена — это документированное поведение
-для тестов. Проблема в том, что в бою окружение может оказаться без переменной
-(опечатка в env-файле, забыли строку при переносе), и тогда служба молча
-поднимается на `0.0.0.0:8090` и отдаёт всю память любому в сети. Тест держит
-поведение: с пустым токеном внешний host — отказ, loopback и тесты — можно.
+Раньше пустой ANAMNESIS_TOKEN молча открывал полный доступ к default
+(с оговоркой про внешний host). Теперь без токена сервис не стартует, пока
+не включён явный флаг; в тестах он задан в conftest. С токеном поведение
+прежнее.
 """
+import logging
 import sys
 
 import pytest
@@ -19,40 +19,45 @@ def _argv(monkeypatch, *args):
 
 def test_empty_token_on_public_host_refuses(monkeypatch):
     monkeypatch.setattr(anamnesis, "TOKEN", "")
+    monkeypatch.setattr(anamnesis, "ALLOW_INSECURE", False)
     _argv(monkeypatch, "--host", "0.0.0.0", "--port", "8090")
     with pytest.raises(RuntimeError) as exc:
         anamnesis._check_exposure()
-    assert "токен" in str(exc.value).lower()
+    assert "ANAMNESIS_ALLOW_INSECURE" in str(exc.value)
 
 
-def test_empty_token_on_lan_ip_refuses(monkeypatch):
+def test_empty_token_on_loopback_also_refuses_without_flag(monkeypatch):
     monkeypatch.setattr(anamnesis, "TOKEN", "")
-    _argv(monkeypatch, "--host", "192.0.2.10", "--port", "8090")
+    monkeypatch.setattr(anamnesis, "ALLOW_INSECURE", False)
+    _argv(monkeypatch, "--host", "127.0.0.1", "--port", "8090")
     with pytest.raises(RuntimeError):
         anamnesis._check_exposure()
 
 
-def test_empty_token_on_loopback_is_allowed(monkeypatch):
+def test_empty_token_without_host_flag_also_refuses(monkeypatch):
     monkeypatch.setattr(anamnesis, "TOKEN", "")
-    _argv(monkeypatch, "--host", "127.0.0.1", "--port", "8090")
-    anamnesis._check_exposure()
-
-
-def test_empty_token_without_host_flag_is_allowed(monkeypatch):
-    """TestClient и `--port` без `--host` не слушают внешний адрес."""
-    monkeypatch.setattr(anamnesis, "TOKEN", "")
+    monkeypatch.setattr(anamnesis, "ALLOW_INSECURE", False)
     _argv(monkeypatch, "--port", "8090")
-    anamnesis._check_exposure()
+    with pytest.raises(RuntimeError):
+        anamnesis._check_exposure()
+
+
+def test_empty_token_with_explicit_flag_is_allowed(monkeypatch, caplog):
+    monkeypatch.setattr(anamnesis, "TOKEN", "")
+    monkeypatch.setattr(anamnesis, "ALLOW_INSECURE", True)
+    _argv(monkeypatch, "--host", "0.0.0.0", "--port", "8090")
+    with caplog.at_level(logging.WARNING, logger="anamnesis"):
+        anamnesis._check_exposure()
+    assert any("ALLOW_INSECURE" in r.getMessage() for r in caplog.records)
 
 
 def test_token_set_on_public_host_is_allowed(monkeypatch):
     monkeypatch.setattr(anamnesis, "TOKEN", "x" * 32)
+    monkeypatch.setattr(anamnesis, "ALLOW_INSECURE", False)
     _argv(monkeypatch, "--host", "0.0.0.0", "--port", "8090")
     anamnesis._check_exposure()
 
 
-def test_host_equals_form_is_understood(monkeypatch):
-    monkeypatch.setattr(anamnesis, "TOKEN", "")
-    _argv(monkeypatch, "--host=0.0.0.0", "--port=8090")
-    with pytest.raises(RuntimeError):
-        anamnesis._check_exposure()
+def test_empty_token_without_flag_rejects_requests(client, monkeypatch):
+    monkeypatch.setattr(anamnesis, "ALLOW_INSECURE", False)
+    assert client.get("/stats").status_code == 401

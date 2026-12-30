@@ -1,5 +1,54 @@
 # Changelog
 
+## Unreleased (branch `p0-hardening`)
+
+### Added
+- Structured stderr logging for the API and background workers: UTC
+  timestamp, level, logger, request id and message. `X-Request-ID` is accepted
+  in a strict 1–64 character alphabet or generated, echoed in the response,
+  and included in JSON `500` errors. The level is controlled by
+  `ANAMNESIS_LOG_LEVEL`. Silent `except/pass` handlers in the server were
+  replaced with debug/warning logs.
+- Input limits: `ANAMNESIS_MAX_TEXT_CHARS` (default 20000) for text in
+  `/remember`, `/remember_bulk`, `/source/version` and `/ingest` items, and
+  `ANAMNESIS_MAX_BATCH_ITEMS` (default 1000) for batches. Request validation
+  returns `422`; oversized queued/internal text returns `413` or a queue item
+  error.
+- Secret masking before fact storage and `/ingest` queueing: private keys,
+  common token formats, credentials in URLs and password/token assignments are
+  replaced with `[REDACTED]`. Hashes and deduplication use masked text;
+  MemFS blocks are masked during reconciliation. This is not a DLP and does
+  not rewrite existing records.
+- Per-process token-bucket rate limiting for non-public paths, keyed by a
+  SHA-256 hash of the token (or the client host in insecure mode).
+  `ANAMNESIS_RATE_LIMIT` / `ANAMNESIS_RATE_WINDOW` default to 300 requests per
+  60 seconds; violations return `429` with `Retry-After`. `0` disables the
+  limiter.
+- PostgreSQL connection pooling through `psycopg-pool` with
+  `ANAMNESIS_PG_POOL_MIN`, `ANAMNESIS_PG_POOL_MAX` and
+  `ANAMNESIS_PG_POOL_TIMEOUT`. Connections are returned with uncommitted work
+  rolled back and the default tenant's `search_path` reset. The pool closes on
+  service shutdown.
+- Single-leader background workers: one process per database runs the ingest
+  queue, maintenance, LLM and graph backfill workers. PostgreSQL uses a
+  session advisory lock scoped to the current database; SQLite uses a
+  `.anamnesis-worker.lock` file. Followers serve HTTP and take over after the
+  leader exits. `ANAMNESIS_WORKER_LEADER_POLL` and
+  `ANAMNESIS_WORKER_LEADER_HEARTBEAT` default to 5 seconds.
+
+### Changed
+- Empty `ANAMNESIS_TOKEN` now requires an explicit
+  `ANAMNESIS_ALLOW_INSECURE=1`. Without the flag the service refuses to start
+  (on every host, including loopback) and requests without a token get `401`.
+  The flag logs a warning and is intended only for tests/local debugging.
+- SQL placeholder translation in PostgreSQL moved from regular-expression
+  substitution to a small SQL tokenizer: `?` placeholders, literal `%`,
+  comments, quoted strings/identifiers, E-strings and dollar-quoted bodies
+  are handled without rewriting quoted text.
+- `requirements.txt` now includes `psycopg-pool>=3.2`. README, API, ingestion,
+  storage, PostgreSQL, architecture and operations docs plus
+  `deploy/anamnesis.env.example` describe the new settings and limits.
+
 ## 0.2.0 — 2026-12-29
 
 ### Added

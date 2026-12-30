@@ -677,8 +677,9 @@ def main() -> None:
     try:
         sys.stdin.reconfigure(encoding="utf-8")
         sys.stdout.reconfigure(encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"anamnesis_mcp: stdin/stdout reconfigure failed ({exc})",
+              file=sys.stderr, flush=True)
     for line in sys.stdin:
         line = line.strip()
         if not line:

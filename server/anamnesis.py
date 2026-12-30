@@ -13,6 +13,7 @@ import difflib
 import hashlib
 import heapq
 import json
+import logging
 import math
 import os
 import re
@@ -48,6 +49,15 @@ from code_understanding import (
     parse_file,
 )
 import memfs as memfs_fmt
+from logging_setup import (
+    LOG,
+    REQUEST_ID_HEADER,
+    REQUEST_ID,
+    configure_logging,
+    get_request_id,
+    request_id_from_header,
+)
+from redaction import redact_secrets
 
 DB_PATH = os.environ.get("ANAMNESIS_DB", "/srv/anamnesis/context.db")
 BASE_DB_DIR = os.path.dirname(os.path.abspath(DB_PATH))
@@ -61,11 +71,16 @@ if BACKEND == "postgres":
     import psycopg
     from pg_store import (PgConnection, init_pg, rebuild_pg_search,  # noqa: F401
                           pg_vec_literal, pg_tsquery, pg_query_tokens,
-                          PG_TEXT_CONFIG)
+                          PG_TEXT_CONFIG, close_pg_pools)
     DB_ERRORS = (sqlite3.Error, psycopg.Error)
 else:
     DB_ERRORS = sqlite3.Error
 TOKEN = os.environ.get("ANAMNESIS_TOKEN", "").strip()
+ALLOW_INSECURE = os.environ.get("ANAMNESIS_ALLOW_INSECURE", "").strip() == "1"
+MAX_TEXT_CHARS = max(1, int(os.environ.get("ANAMNESIS_MAX_TEXT_CHARS", "20000")))
+MAX_BATCH_ITEMS = max(1, int(os.environ.get("ANAMNESIS_MAX_BATCH_ITEMS", "1000")))
+RATE_LIMIT_PER_WINDOW = max(0, int(os.environ.get("ANAMNESIS_RATE_LIMIT", "300")))
+RATE_LIMIT_WINDOW_SECONDS = max(1, int(os.environ.get("ANAMNESIS_RATE_WINDOW", "60")))
 EMBED_URL = os.environ.get("ANAMNESIS_EMBED_URL", "").strip()
 EMBED_MODEL = os.environ.get("ANAMNESIS_EMBED_MODEL", "bge-m3")
 EMBED_DIM = int(os.environ.get("ANAMNESIS_EMBED_DIM", "1024"))
@@ -89,6 +104,7 @@ TRACES_IN_RECALL = os.environ.get("ANAMNESIS_TRACES_IN_RECALL", "0") == "1"
 
 _lock = threading.Lock()
 _wake = None
+_WORKERS_READY = None
 _vec_ready = False
 _vec_error = ""
 _metrics: dict[str, int] = {}
@@ -98,6 +114,21 @@ _TENANT_SLUG_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 # Профили/команды получают store-тенанты u_<slug>/t_<slug>; префикс + 30
 # символов укладывается в лимит tenant-slug (32).
 _WORKSPACE_SLUG_RE = re.compile(r"^[a-z][a-z0-9_]{1,29}$")
+
+# Фоновые воркеры запускает только один процесс-лидер.  В PostgreSQL это
+# session-level advisory lock (живёт, пока открыто соединение), в SQLite —
+# отдельный файл-блокировка рядом с БД.  Ведущий периодически проверяет
+# соединение; остальные процессы ждут и подхватывают роль после его ухода.
+# Ключ PostgreSQL включает имя текущей БД: иначе тестовая и рабочая базы на
+# одном сервере мешали бы друг другу (advisory locks в PG кластерные).
+_PG_WORKER_LOCK_SEED = "anamnesis-worker-lock:"
+_WORKER_LOCK_PATH = os.path.join(BASE_DB_DIR, ".anamnesis-worker.lock")
+WORKER_LEADER_POLL_SECONDS = max(
+    1.0, float(os.environ.get("ANAMNESIS_WORKER_LEADER_POLL", "5")))
+WORKER_LEADER_HEARTBEAT_SECONDS = max(
+    1.0, float(os.environ.get("ANAMNESIS_WORKER_LEADER_HEARTBEAT", "5")))
+_WORKER_LEADER_MUTEX = threading.Lock()
+_WORKER_LEADER_HANDLE = None
 
 
 class Identity(NamedTuple):
@@ -132,6 +163,66 @@ def _bump(name: str, n: int = 1) -> None:
     обе ситуации выглядели как пустая выдача.
     """
     _metrics[name] = _metrics.get(name, 0) + n
+
+
+def _log_best_effort(action: str, exc: Exception) -> None:
+    """Записать сбой необязательного шага, не меняя его результата."""
+    LOG.warning("best-effort %s failed (%s: %s)",
+                action, type(exc).__name__, exc)
+
+
+class _TokenBucketLimiter:
+    """Потокобезопасный token bucket в памяти процесса.
+
+    ``limit`` — размер корзины (сколько запросов можно сделать залпом), она
+    же пополняется до ``limit`` за ``window`` секунд.  Ключ — хеш токена:
+    сырые токены не хранятся даже в памяти ограничителя.
+    """
+
+    def __init__(self, limit: int, window: float, clock=time.monotonic):
+        self.limit = max(0, int(limit))
+        self.window = max(0.1, float(window))
+        self.rate = (self.limit / self.window) if self.limit else 0.0
+        self._clock = clock
+        self._buckets: dict[str, tuple[float, float]] = {}
+        self._last_prune = 0.0
+        self._lock = threading.Lock()
+
+    def _prune_locked(self, now: float) -> None:
+        if (len(self._buckets) < 4096
+                and now - self._last_prune < max(60.0, self.window)):
+            return
+        cutoff = now - max(120.0, self.window * 2.0)
+        stale = [key for key, (_tokens, last) in self._buckets.items()
+                 if last < cutoff]
+        for key in stale:
+            self._buckets.pop(key, None)
+        self._last_prune = now
+
+    def check(self, key: str) -> tuple[bool, int]:
+        """Потратить один токен: (разрешено, Retry-After в секундах)."""
+        if self.limit <= 0:
+            return True, 0
+        with self._lock:
+            now = float(self._clock())
+            self._prune_locked(now)
+            tokens, last = self._buckets.get(key, (float(self.limit), now))
+            tokens = min(float(self.limit),
+                         tokens + max(0.0, now - last) * self.rate)
+            if tokens >= 1.0:
+                self._buckets[key] = (tokens - 1.0, now)
+                return True, 0
+            self._buckets[key] = (tokens, now)
+            retry = math.ceil((1.0 - tokens) / self.rate) if self.rate > 0 else self.window
+            return False, max(1, int(retry))
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._buckets)
+
+
+_RATE_LIMITER = _TokenBucketLimiter(
+    RATE_LIMIT_PER_WINDOW, RATE_LIMIT_WINDOW_SECONDS)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS facts(
@@ -733,8 +824,8 @@ def _cleanup_profile_timeline(con) -> None:
         con.execute(
             "UPDATE profile_slot SET source_fact_id=NULL WHERE source_fact_id IS NOT NULL "
             "AND source_fact_id NOT IN (SELECT id FROM facts)")
-    except DB_ERRORS:
-        pass
+    except DB_ERRORS as exc:
+        LOG.debug("profile/timeline cleanup skipped: %s", exc)
 
 
 def _meta_get(con: sqlite3.Connection, key: str) -> str:
@@ -775,9 +866,10 @@ def _sync_embed_meta(con: sqlite3.Connection) -> None:
     dim_changed = bool(EMBED_DIM_STORED) and EMBED_DIM_STORED != EMBED_DIM
     EMBED_MISMATCH = stored_model != EMBED_MODEL or dim_changed
     if EMBED_MISMATCH:
-        print(f"anamnesis: эмбеддер сменился ({stored_model}/{stored_dim or '?'} -> "
-              f"{EMBED_MODEL}/{EMBED_DIM}); /reindex без force запрещён, векторы "
-              f"пересчитать через POST /reindex?force=true", flush=True)
+        LOG.warning(
+            "эмбеддер сменился (%s/%s -> %s/%s); /reindex без force запрещён, "
+            "векторы пересчитать через POST /reindex?force=true",
+            stored_model, stored_dim or "?", EMBED_MODEL, EMBED_DIM)
 
 
 def _current_tenant() -> str:
@@ -802,6 +894,7 @@ def _active_tenant_slugs() -> list[str]:
         finally:
             con.close()
     except Exception:
+        LOG.exception("tenant scan failed; using default store only")
         return ["default"]
 
 
@@ -815,6 +908,195 @@ def _worker_tenant(slug: str):
         yield
     finally:
         _IDENTITY.reset(token)
+
+
+def _try_acquire_worker_lock():
+    """Попробовать стать лидером фоновых воркеров, не блокируясь.
+
+    Возвращает непрозрачный handle, который надо держать открытым до конца
+    лидерства, либо ``None``.  Блокировка живёт на уровне соединения, поэтому
+    падение процесса освобождает её автоматически.
+    """
+    if BACKEND == "postgres":
+        import psycopg
+
+        conn = None
+        try:
+            conn = psycopg.connect(PG_DSN, autocommit=True)
+            row = conn.execute(
+                "SELECT pg_try_advisory_lock(hashtextextended(%s || "
+                "current_database(), 0))",
+                (_PG_WORKER_LOCK_SEED,),
+            ).fetchone()
+            if row and bool(row[0]):
+                return ("pg", conn)
+            LOG.debug("worker leader lock is held by another process")
+            conn.close()
+            return None
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    LOG.debug("worker lock connection close failed", exc_info=True)
+            LOG.warning("PostgreSQL worker leader lock failed (%s: %s)",
+                        type(exc).__name__, exc)
+            return None
+
+    conn = None
+    try:
+        os.makedirs(os.path.dirname(_WORKER_LOCK_PATH) or ".", exist_ok=True)
+        conn = sqlite3.connect(
+            _WORKER_LOCK_PATH, timeout=0.05, check_same_thread=False)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS worker_lock("
+            "id INTEGER PRIMARY KEY, acquired_at TEXT)")
+        conn.commit()
+        # RESERVED-блокировка держится до commit/rollback или закрытия
+        # соединения.  Другие процессы получат «database is locked» и уйдут
+        # ждать следующей попытки.
+        conn.execute("BEGIN IMMEDIATE")
+        return ("sqlite", conn)
+    except sqlite3.OperationalError as exc:
+        if conn is not None:
+            conn.close()
+        text = str(exc).lower()
+        if "locked" in text or "busy" in text:
+            LOG.debug("worker leader lock is held by another process: %s", exc)
+        else:
+            LOG.warning("SQLite worker leader lock failed: %s", exc)
+        return None
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                LOG.debug("worker lock connection close failed", exc_info=True)
+        LOG.warning("worker leader lock failed (%s: %s)",
+                    type(exc).__name__, exc)
+        return None
+
+
+def _release_worker_lock_handle(handle) -> None:
+    kind, conn = handle
+    try:
+        if kind == "sqlite":
+            try:
+                conn.rollback()
+            except Exception:
+                LOG.debug("worker lock rollback failed", exc_info=True)
+        conn.close()
+    except Exception as exc:
+        LOG.warning("worker leader lock release failed (%s: %s)",
+                    type(exc).__name__, exc)
+
+
+def _acquire_worker_leader() -> bool:
+    global _WORKER_LEADER_HANDLE
+    with _WORKER_LEADER_MUTEX:
+        if _WORKER_LEADER_HANDLE is not None:
+            return True
+        handle = _try_acquire_worker_lock()
+        if handle is None:
+            return False
+        _WORKER_LEADER_HANDLE = handle
+        LOG.info("background workers: leader lock acquired (backend=%s)", BACKEND)
+        return True
+
+
+def _worker_leader_alive() -> bool:
+    """Проверить, что соединение-лидер ещё живо (а с ним и блокировка)."""
+    with _WORKER_LEADER_MUTEX:
+        handle = _WORKER_LEADER_HANDLE
+        if handle is None:
+            return False
+        try:
+            cur = handle[1].execute("SELECT 1")
+            cur.fetchone()
+            return True
+        except Exception as exc:
+            LOG.warning("worker leader lock lost (%s: %s)",
+                        type(exc).__name__, exc)
+            return False
+
+
+def _release_worker_leader() -> None:
+    global _WORKER_LEADER_HANDLE
+    with _WORKER_LEADER_MUTEX:
+        handle = _WORKER_LEADER_HANDLE
+        _WORKER_LEADER_HANDLE = None
+    if handle is None:
+        return
+    _release_worker_lock_handle(handle)
+    LOG.info("background workers: leader lock released")
+
+
+def _signal_workers_ready() -> None:
+    ready = _WORKERS_READY
+    if ready is not None:
+        ready.set()
+
+
+async def _worker_supervisor() -> None:
+    """Держать лидерство и запускать/останавливать набор фоновых воркеров."""
+    while True:
+        acquire_task = asyncio.create_task(
+            asyncio.to_thread(_acquire_worker_leader))
+        try:
+            acquired = await asyncio.shield(acquire_task)
+        except asyncio.CancelledError:
+            # Поток с connect()/блокировкой нельзя прервать.  Если он всё же
+            # захватит лидерство уже после отмены supervisor, обязательно
+            # освобождаем handle, иначе до конца процесса воркеры не поднимутся.
+            def _cleanup_late_acquire(task):
+                try:
+                    if not task.cancelled() and task.exception() is None \
+                            and task.result():
+                        _release_worker_leader()
+                except Exception:
+                    LOG.exception("worker leader late-acquire cleanup failed")
+            acquire_task.add_done_callback(_cleanup_late_acquire)
+            raise
+        if not acquired:
+            _signal_workers_ready()
+            await asyncio.sleep(WORKER_LEADER_POLL_SECONDS)
+            continue
+        tasks = [asyncio.create_task(_queue_worker())]
+        if ANAMNESIS_MAINTENANCE_EVERY > 0:
+            tasks.append(asyncio.create_task(_maintenance_loop()))
+        if LLM_ENABLED:
+            tasks.append(asyncio.create_task(_llm_worker()))
+        if _graph_auto_backfill_enabled():
+            tasks.append(asyncio.create_task(_graph_backfill_loop()))
+        try:
+            while True:
+                done, _pending = await asyncio.wait(
+                    tasks,
+                    timeout=WORKER_LEADER_HEARTBEAT_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if done:
+                    for finished in done:
+                        if finished.cancelled():
+                            continue
+                        exc = finished.exception()
+                        if exc is not None:
+                            LOG.error("background worker stopped: %s", exc,
+                                      exc_info=exc)
+                        else:
+                            LOG.warning("background worker exited unexpectedly: %s",
+                                        finished.get_name())
+                    break
+                if not await asyncio.to_thread(_worker_leader_alive):
+                    LOG.error("background worker leader lost; stopping workers")
+                    break
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            _release_worker_leader()
+        # Не крутимся горячим циклом, если воркер завершился сразу.
+        await asyncio.sleep(WORKER_LEADER_POLL_SECONDS)
 
 
 def _tenant_schema(slug: str) -> str:
@@ -851,13 +1133,19 @@ def _open_sqlite(path: str) -> sqlite3.Connection:
 def _open_pg(tenant: str = "default") -> PgConnection:
     if not PG_DSN:
         raise RuntimeError("anamnesis: ANAMNESIS_BACKEND=postgres, но ANAMNESIS_PG_DSN пуст")
-    con = PgConnection(PG_DSN)
+    con = PgConnection(PG_DSN, pooled=True)
     if tenant and tenant != "default":
         schema = _tenant_schema(tenant)
         con.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
         con.execute(f'SET search_path TO "{schema}", public')
         # Кеши разбора/IDF ключуются db_key; без схемы тенанты делили бы кеш.
         con.db_key = f"{getattr(con, 'db_key', 'pg')}:{schema}"
+        con.commit()
+    else:
+        # Соединение пришло из общего пула: после прошлого арендатора в нём
+        # мог остаться чужой search_path.  RESET возвращает путь по умолчанию
+        # из DSN/роли, не полагаясь на то, что пул сам всё почистил.
+        con.execute("RESET search_path")
         con.commit()
     return con
 
@@ -901,8 +1189,9 @@ def _ensure_tenant_store(slug: str) -> None:
                         "CREATE VIRTUAL TABLE IF NOT EXISTS fact_vec USING vec0("
                         f"fact_id INTEGER PRIMARY KEY, embedding float[{EMBED_DIM}])"
                     )
-                except DB_ERRORS:
-                    pass
+                except DB_ERRORS as exc:
+                    LOG.debug("tenant %s: optional vec0 table not created: %s",
+                              slug, exc)
                 con.commit()
             finally:
                 con.close()
@@ -1516,7 +1805,8 @@ def _age_days(fact: dict) -> float:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0)
-    except Exception:
+    except Exception as exc:
+        LOG.debug("не разобрана дата %r при расчёте возраста (%s)", ts, exc)
         return 0.0
 
 
@@ -1536,7 +1826,8 @@ def _temporal_ts(fact: dict) -> float:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         age = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0)
-    except Exception:
+    except Exception as exc:
+        LOG.debug("не разобрана дата %r при расчёте свежести (%s)", ts, exc)
         age = 0.0
     tau = TEMPORAL_TAU_BY_KIND.get(str(fact.get("kind") or ""), TEMPORAL_TAU_DEFAULT)
     s = math.exp(-age / max(1.0, float(tau)))
@@ -1625,13 +1916,13 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE facts ADD COLUMN archived_at TEXT NOT NULL DEFAULT ''")
         con.commit()
         cols.add("archived_at")
-        print("anamnesis: миграция — facts.archived_at (архив)", flush=True)
+        LOG.info("миграция — facts.archived_at (архив)")
     if "priority" not in cols:
         con.execute("ALTER TABLE facts ADD COLUMN priority INTEGER NOT NULL DEFAULT 50")
         for kind, prio in PRIORITY_BY_KIND.items():
             con.execute("UPDATE facts SET priority=? WHERE kind=?", (prio, kind))
         con.commit()
-        print("anamnesis: миграция — добавлен priority", flush=True)
+        LOG.info("миграция — добавлен priority")
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_priority ON facts(priority DESC)")
     # Окна валидности: факт не удаляется и не перезаписывается, а гаснет —
     # invalid_at ставится тому, кого вытеснило новое утверждение. Старое
@@ -1640,7 +1931,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE facts ADD COLUMN valid_from TEXT NOT NULL DEFAULT ''")
         con.execute("UPDATE facts SET valid_from=created_at WHERE valid_from=''")
         con.commit()
-        print("anamnesis: миграция — окна валидности (valid_from)", flush=True)
+        LOG.info("миграция — окна валидности (valid_from)")
     # Каждую колонку проверяем отдельно. Проверка «по первой колонке группы»
     # ломается на частично мигрированной базе: valid_from есть, invalid_at нет —
     # ветка пропускается, и приложение падает на «no such column: invalid_at».
@@ -1648,7 +1939,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         if name not in cols:
             con.execute(f"ALTER TABLE facts ADD COLUMN {name} {ddl}")
             con.commit()
-            print(f"anamnesis: миграция — facts.{name}", flush=True)
+            LOG.info("миграция — facts.%s", name)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_valid ON facts(invalid_at)")
     con.execute("UPDATE facts SET valid_from=created_at WHERE valid_from='' OR valid_from IS NULL")
     # Срок жизни и счётчики. Колонки добавляются пустыми: проставлять 9 тысячам
@@ -1661,7 +1952,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         if name not in cols:
             con.execute(f"ALTER TABLE facts ADD COLUMN {name} {ddl}")
             con.commit()
-            print(f"anamnesis: миграция — facts.{name}", flush=True)
+            LOG.info("миграция — facts.%s", name)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_expires ON facts(expires_at)")
     _backfill_versions(con)
     # Ревью старых записей. Раньше срок ставился только новым записям, поэтому
@@ -1695,8 +1986,7 @@ def _migrate(con: sqlite3.Connection) -> None:
             touched += 1
         con.commit()
         if touched:
-            print(f"anamnesis: миграция — срок ревью размазан для {touched} записей",
-                  flush=True)
+            LOG.info("миграция — срок ревью размазан для %s записей", touched)
     # Сущности. ent_at — отметка «посчитано», а не NOT EXISTS по fact_entity:
     # у факта может быть ноль сущностей, и тогда NOT EXISTS навсегда оставил бы
     # его в очереди бэкфилла, заново сканируя всю базу на каждом запуске.
@@ -1704,7 +1994,7 @@ def _migrate(con: sqlite3.Connection) -> None:
     if "ent_at" not in cols:
         con.execute("ALTER TABLE facts ADD COLUMN ent_at TEXT")
         con.commit()
-        print("anamnesis: миграция — facts.ent_at (сущности)", flush=True)
+        LOG.info("миграция — facts.ent_at (сущности)")
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_ent ON facts(id) WHERE ent_at IS NULL")
     # Провенанс до чанка. Колонки добавляются пустыми: у старых записей пути
     # нет, и выдумывать его нельзя — пустая строка честно говорит «неизвестно».
@@ -1715,7 +2005,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         if name not in cols:
             con.execute(f"ALTER TABLE facts ADD COLUMN {name} {ddl}")
             con.commit()
-            print(f"anamnesis: миграция — facts.{name} (провенанс)", flush=True)
+            LOG.info("миграция — facts.%s (провенанс)", name)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_episode ON facts(episode_id) "
                 "WHERE episode_id <> ''")
     # Обратимый архив (WP-4): индекс по признаку архива.
@@ -1736,7 +2026,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path) "
                     "WHERE archived_at = ''")
         con.commit()
-        print("anamnesis: миграция — ux_facts учитывает source_path и архив", flush=True)
+        LOG.info("миграция — ux_facts учитывает source_path и архив")
     con.execute("CREATE TABLE IF NOT EXISTS fact_entity(fact_id INTEGER NOT NULL, "
                 "entity TEXT NOT NULL, etype TEXT NOT NULL DEFAULT '', "
                 "weight REAL NOT NULL DEFAULT 1.0, PRIMARY KEY(fact_id, entity)) WITHOUT ROWID")
@@ -1771,7 +2061,7 @@ def _migrate(con: sqlite3.Connection) -> None:
             [(r["id"], _nkey(r["text"]), r["kind"]) for r in rows],
         )
         con.commit()
-        print(f"anamnesis: миграция — ключи для {missing} фактов", flush=True)
+        LOG.info("миграция — ключи для %s фактов", missing)
     con.execute("UPDATE facts SET priority=? WHERE pinned=1 AND priority<?", (PRIORITY_MAX, PRIORITY_MAX))
     # Сироты векторов: /forget и /dedupe удаляли их по несуществующей колонке
     # rowid, ошибка глоталась — в базе оставались векторы удалённых фактов.
@@ -1782,7 +2072,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         if orphan_vec:
             con.execute("DELETE FROM fact_vec WHERE fact_id NOT IN (SELECT id FROM facts)")
             con.commit()
-            print(f"anamnesis: миграция — убрано {orphan_vec} сиротских векторов", flush=True)
+            LOG.info("миграция — убрано %s сиротских векторов", orphan_vec)
     except DB_ERRORS:
         pass  # vec расширение не загрузилось — таблицы нет
     orphan = con.execute(
@@ -1790,22 +2080,21 @@ def _migrate(con: sqlite3.Connection) -> None:
     ).fetchone()[0]
     if orphan:
         con.execute("DELETE FROM fact_keys WHERE fact_id NOT IN (SELECT id FROM facts)")
-        print(f"anamnesis: миграция — убрано {orphan} ключей от удалённых фактов", flush=True)
+        LOG.info("миграция — убрано %s ключей от удалённых фактов", orphan)
     # Хвост для диагностики: строки старше QUEUE_KEEP_DAYS суток не нужны никому.
     stale = _queue_prune(con)
     if stale:
         con.commit()
-        print(f"anamnesis: миграция — убрано {stale} старых строк очереди", flush=True)
+        LOG.info("миграция — убрано %s старых строк очереди", stale)
     try:
         orphan_ent = con.execute(
             "SELECT count(*) FROM fact_entity WHERE fact_id NOT IN (SELECT id FROM facts)"
         ).fetchone()[0]
         if orphan_ent:
             con.execute("DELETE FROM fact_entity WHERE fact_id NOT IN (SELECT id FROM facts)")
-            print(f"anamnesis: миграция — убрано {orphan_ent} сущностей от удалённых фактов",
-                  flush=True)
-    except DB_ERRORS:
-        pass
+            LOG.info("миграция — убрано %s сущностей от удалённых фактов", orphan_ent)
+    except DB_ERRORS as exc:
+        LOG.debug("migration: orphan entity cleanup skipped: %s", exc)
     try:
         # sha-строки, оставшиеся от удалённых фактов: держат sha мёртвого id и
         # мешают новой записи занять место в fact_hash (INSERT OR IGNORE).
@@ -1814,10 +2103,9 @@ def _migrate(con: sqlite3.Connection) -> None:
         ).fetchone()[0]
         if orphan_hash:
             con.execute("DELETE FROM fact_hash WHERE fact_id NOT IN (SELECT id FROM facts)")
-            print(f"anamnesis: миграция — убрано {orphan_hash} sha-строк от удалённых фактов",
-                  flush=True)
-    except DB_ERRORS:
-        pass
+            LOG.info("миграция — убрано %s sha-строк от удалённых фактов", orphan_hash)
+    except DB_ERRORS as exc:
+        LOG.debug("migration: orphan fact_hash cleanup skipped: %s", exc)
     con.commit()
 
 
@@ -1885,14 +2173,14 @@ def _backfill_versions(con: sqlite3.Connection) -> None:
                             (prev, row["id"]))
             prev = row["id"]
     con.commit()
-    print(f"anamnesis: миграция — реестр версий для {len(touched)} путей "
-          f"({len(new_rows)} версий)", flush=True)
+    LOG.info("миграция — реестр версий для %s путей (%s версий)",
+             len(touched), len(new_rows))
     # Старые связи-противоречия получают карточку конфликта. Это идемпотентно
     # и не переоткрывает уже разрешённые человеком/LLM карточки.
     try:
         _conflicts_backfill(con)
-    except DB_ERRORS:
-        pass
+    except DB_ERRORS as exc:
+        LOG.debug("migration: conflict cards backfill skipped: %s", exc)
     _cleanup_profile_timeline(con)
 
 
@@ -1914,8 +2202,8 @@ def init_db() -> None:
             init_pg(con, EMBED_DIM, with_indexes=True)
             try:
                 _conflicts_backfill(con)
-            except DB_ERRORS:
-                pass
+            except DB_ERRORS as exc:
+                LOG.debug("init: conflict cards backfill skipped: %s", exc)
             _cleanup_profile_timeline(con)
             _sync_embed_meta(con)
             _seed_platform(con)
@@ -1924,7 +2212,7 @@ def init_db() -> None:
             con.close()
         _vec_ready = True
         _vec_error = ""
-        print(f"anamnesis: backend={BACKEND} pgvector ready (dim={EMBED_DIM})", flush=True)
+        LOG.info("backend=%s pgvector ready (dim=%s)", BACKEND, EMBED_DIM)
         return
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     con = _conn()
@@ -1947,10 +2235,10 @@ def init_db() -> None:
         _vec_ready = True
     except Exception as exc:
         _vec_error = f"{type(exc).__name__}: {exc}"
-        print(f"anamnesis: sqlite-vec disabled ({_vec_error})", flush=True)
+        LOG.warning("sqlite-vec disabled (%s)", _vec_error)
     con.commit()
     con.close()
-    print(f"anamnesis: vectors sqlite_vec={_vec_ready}", flush=True)
+    LOG.info("vectors sqlite_vec=%s", _vec_ready)
 
 
 def _tokens(text: str) -> int:
@@ -2044,7 +2332,7 @@ def _term_df(con: sqlite3.Connection | None, term: str, stem: str | None = None)
                 doc = max(doc, _pg_term_count(con, stem, True))
         except DB_ERRORS as exc:
             _bump("df_fail")
-            print(f"anamnesis: df недоступен ({type(exc).__name__}: {exc})", flush=True)
+            LOG.warning("df недоступен (%s: %s)", type(exc).__name__, exc)
             return 0
         if len(_DF_CACHE) >= _DF_CACHE_MAX:
             _DF_CACHE.clear()
@@ -2074,7 +2362,7 @@ def _term_df(con: sqlite3.Connection | None, term: str, stem: str | None = None)
         # Не кешируем неудачу: иначе «словарь не скомпилирован» тихо выключает
         # фильтр на пять минут и снаружи неотличим от «фильтр не нужен».
         _bump("df_fail")
-        print(f"anamnesis: df недоступен ({type(exc).__name__}: {exc})", flush=True)
+        LOG.warning("df недоступен (%s: %s)", type(exc).__name__, exc)
         return 0
     if len(_DF_CACHE) >= _DF_CACHE_MAX:
         _DF_CACHE.clear()
@@ -2541,7 +2829,7 @@ async def _embed(text: str):
             return await _embed_or_split(client, text)
     except Exception as exc:
         _bump("embed_fail")
-        print(f"anamnesis: embed failed ({type(exc).__name__}: {exc})", flush=True)
+        LOG.warning("embed failed (%s: %s)", type(exc).__name__, exc)
         return None
 
 
@@ -2575,8 +2863,7 @@ async def _embed_many(texts: list[str]) -> list:
         try:
             got = await _embed_batch(part)
         except Exception as exc:
-            print(f"anamnesis: batch embed failed ({type(exc).__name__}), по одной",
-                  flush=True)
+            LOG.warning("batch embed failed (%s), по одной", type(exc).__name__)
             for i, text in enumerate(part):
                 out[start + i] = await _embed(text)
             continue
@@ -2615,7 +2902,7 @@ async def _rerank_scores(q: str, docs: list[str]) -> list[float] | None:
                 scores[idx] = float(item.get("relevance_score", item.get("score", 0.0)))
         return scores
     except Exception as exc:
-        print(f"anamnesis: rerank failed ({exc})", flush=True)
+        LOG.warning("rerank failed (%s)", exc)
         return None
 
 
@@ -2639,7 +2926,7 @@ def _store_vector(fid: int, vec: list[float], payload: dict | None = None) -> No
                 )
             con.commit()
     except Exception as exc:
-        print(f"anamnesis: vector upsert failed ({exc})", flush=True)
+        LOG.warning("vector upsert failed (%s)", exc)
     finally:
         con.close()
 
@@ -2694,7 +2981,8 @@ def _iso_expired(value: str | None) -> bool:
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
         return when <= datetime.now(timezone.utc)
-    except Exception:
+    except Exception as exc:
+        LOG.debug("не разобрана дата протухания %r (%s)", value, exc)
         return True
 
 
@@ -2741,8 +3029,8 @@ def _platform_identity_for_token(supplied: str) -> Identity | None:
                     con.execute("UPDATE platform_token SET last_used_at=? WHERE id=?",
                                 (now, row["id"]))
                     con.commit()
-            except Exception:
-                pass
+            except Exception as exc:
+                LOG.warning("platform token last_used_at not updated: %s", exc)
         return ident
     finally:
         con.close()
@@ -2842,10 +3130,10 @@ def _resolve_request_identity(request: Request) -> Identity | None:
                          is_root=True, legacy=True)
     elif supplied and supplied.startswith("ana_"):
         ident = _platform_identity_for_token(supplied)
-    elif not TOKEN:
-        # Исторический режим loopback/тестов: пустой токен = полный доступ
-        # к default. Именованный platform-токен при этом всё равно изолирует
-        # запрос в своего тенанта.
+    elif not TOKEN and ALLOW_INSECURE:
+        # Пустой токен сам по себе больше не открывает доступ: нужен явный
+        # ANAMNESIS_ALLOW_INSECURE=1 (только локально/для тестов).  Именованный
+        # platform-токен при этом всё равно изолирует запрос в своего тенанта.
         ident = Identity("default", "admin", legacy_scopes,
                          is_root=True, legacy=True)
     if ident is None:
@@ -2881,36 +3169,30 @@ def require_token(request: Request) -> None:
         raise HTTPException(status_code=403, detail=f"token scope '{need}' required")
 
 
-LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
-
-
 def _check_exposure() -> None:
-    """Не подниматься с пустым токеном на внешнем адресе.
+    """Не подниматься с пустым токеном без явного opt-in.
 
-    Пустой `ANAMNESIS_TOKEN` штатно выключает проверку токена — это нужно тестам.
-    В бою так нельзя: пропущенная строка в env-файле превращает службу памяти в
-    открытую книгу для всей сети. Поэтому смотрим, на каком адресе слушаем:
-    loopback (или запуск без `--host`, как у TestClient) — можно, любой другой
-    адрес без токена — отказ на старте, с понятным сообщением в журнале.
+    Раньше пустой ``ANAMNESIS_TOKEN`` молча открывал полный доступ к default
+    (с оговоркой лишь про внешний host).  Теперь без токена нужен явный
+    ``ANAMNESIS_ALLOW_INSECURE=1``; это режим тестов и локальной отладки, и о
+    нём громко пишется в журнал.  С токеном поведение прежнее.
     """
     if TOKEN:
         return
-    host = ""
-    argv = sys.argv[1:]
-    for i, arg in enumerate(argv):
-        if arg == "--host" and i + 1 < len(argv):
-            host = argv[i + 1]
-        elif arg.startswith("--host="):
-            host = arg.split("=", 1)[1]
-    if host and host not in LOOPBACK_HOSTS:
+    if not ALLOW_INSECURE:
         raise RuntimeError(
-            "anamnesis: ANAMNESIS_TOKEN пуст, а служба слушает %s — это открытая "
-            "память для всей сети. Задайте токен в env-файле или слушайте "
-            "127.0.0.1." % host)
+            "anamnesis: ANAMNESIS_TOKEN пуст. Задайте токен в env-файле. "
+            "Для локальных тестов/отладки без токена явно включите "
+            "ANAMNESIS_ALLOW_INSECURE=1: тогда доступ получает любой, кто "
+            "видит сервис.")
+    LOG.warning(
+        "ANAMNESIS_TOKEN пуст, но ANAMNESIS_ALLOW_INSECURE=1: проверка токена "
+        "отключена, полный доступ к default. Используйте только для тестов "
+        "или локальной отладки.")
 
 
 class RememberIn(BaseModel):
-    text: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=MAX_TEXT_CHARS)
     topic: str = "general"
     kind: str = "fact"
     tags: str = ""
@@ -2931,13 +3213,13 @@ class RememberIn(BaseModel):
 
 
 class BulkIn(BaseModel):
-    items: list[RememberIn]
+    items: list[RememberIn] = Field(max_length=MAX_BATCH_ITEMS)
 
 
 class SourceVersionIn(BaseModel):
     """Новая версия файла-источника: чанки + хеш содержимого."""
 
-    items: list[RememberIn]
+    items: list[RememberIn] = Field(max_length=MAX_BATCH_ITEMS)
     hash: str = Field("", max_length=128)
 
 
@@ -3269,8 +3551,8 @@ def _maintenance_run(dry_run: bool = False) -> dict:
             con.commit()
         finally:
             con.close()
-    except DB_ERRORS:
-        pass
+    except DB_ERRORS as exc:
+        LOG.warning("maintenance_log write failed: %s", exc)
     return {"ok": ok, "dry_run": dry_run, "actions": actions,
             "started_at": started, "finished_at": finished, "error": error}
 
@@ -3278,7 +3560,7 @@ def _maintenance_run(dry_run: bool = False) -> dict:
 async def _maintenance_loop() -> None:
     """Регулярный проход. Первый — через минуту после старта, не на старте."""
     if ANAMNESIS_MAINTENANCE_EVERY <= 0:
-        print("anamnesis: maintenance off (ANAMNESIS_MAINTENANCE_EVERY=0)", flush=True)
+        LOG.info("maintenance off (ANAMNESIS_MAINTENANCE_EVERY=0)")
         return
     await asyncio.sleep(60)
     while True:
@@ -3286,32 +3568,33 @@ async def _maintenance_loop() -> None:
             try:
                 with _worker_tenant(slug):
                     res = await asyncio.to_thread(_maintenance_run, False)
-                    print(f"anamnesis: maintenance tenant={slug} "
-                          f"{json.dumps(res['actions'], ensure_ascii=False)}",
-                          flush=True)
+                    LOG.info("maintenance tenant=%s %s", slug,
+                             json.dumps(res["actions"], ensure_ascii=False))
             except Exception as exc:
-                print(f"anamnesis: maintenance tenant={slug} failed ({exc})", flush=True)
+                LOG.error("maintenance tenant=%s failed (%s)", slug, exc)
         await asyncio.sleep(max(60, ANAMNESIS_MAINTENANCE_EVERY))
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    configure_logging()
     _check_exposure()
     init_db()
-    global _wake
+    global _wake, _WORKERS_READY
     _wake = asyncio.Event()
-    task = asyncio.create_task(_queue_worker())
-    maint = asyncio.create_task(_maintenance_loop())
-    llm_task = asyncio.create_task(_llm_worker()) if LLM_ENABLED else None
-    graph_task = asyncio.create_task(_graph_backfill_loop())
+    _WORKERS_READY = asyncio.Event()
+    supervisor = asyncio.create_task(_worker_supervisor())
     try:
+        try:
+            await asyncio.wait_for(_WORKERS_READY.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            LOG.warning("background workers did not signal readiness within 5s")
         yield
     finally:
-        task.cancel()
-        maint.cancel()
-        if llm_task is not None:
-            llm_task.cancel()
-        graph_task.cancel()
+        supervisor.cancel()
+        await asyncio.gather(supervisor, return_exceptions=True)
+        if BACKEND == "postgres":
+            close_pg_pools()
 
 
 app = FastAPI(title="Anamnesis", version="0.2.0", lifespan=lifespan)
@@ -3320,6 +3603,26 @@ app = FastAPI(title="Anamnesis", version="0.2.0", lifespan=lifespan)
 @app.middleware("http")
 async def _tenant_identity_middleware(request: Request, call_next):
     """Определить тенанта/роль до эндпоинта и привязать их к async-контексту."""
+    if request.url.path not in PUBLIC_PATHS and RATE_LIMIT_PER_WINDOW > 0:
+        # Лимит до похода за identity: иначе поток неверных platform-токенов
+        # бесконечно дёргает БД ещё до того, как упрётся в ограничитель.
+        supplied_token = _request_token(request)
+        if supplied_token:
+            bucket_key = hashlib.sha256(supplied_token.encode("utf-8")).hexdigest()
+        else:
+            # В insecure-режиме токена нет; ограничиваем хотя бы по адресу
+            # клиента, чтобы случайный цикл не положил сервис.
+            host = request.client.host if request.client else "-"
+            bucket_key = hashlib.sha256(
+                ("insecure:" + host).encode("utf-8")).hexdigest()
+        allowed, retry_after = _RATE_LIMITER.check(bucket_key)
+        if not allowed:
+            _bump("rate_limited")
+            LOG.warning("rate limit exceeded path=%s", request.url.path)
+            response = JSONResponse(
+                status_code=429, content={"detail": "rate limit exceeded"})
+            response.headers["Retry-After"] = str(retry_after)
+            return response
     if request.url.path in PUBLIC_PATHS:
         ident = _ANON
     else:
@@ -3331,12 +3634,46 @@ async def _tenant_identity_middleware(request: Request, call_next):
             return JSONResponse(status_code=exc.status_code,
                                 content={"detail": exc.detail})
         except Exception:
+            LOG.exception("identity resolution failed for %s", request.url.path)
             ident = None
     token = _IDENTITY.set(ident or _ANON)
     try:
         return await call_next(request)
     finally:
         _IDENTITY.reset(token)
+
+
+@app.middleware("http")
+async def _request_context_middleware(request: Request, call_next):
+    """Проставить request id на весь запрос и записать итоговую строку.
+
+    Заголовок ``X-Request-ID`` клиента принимается только в безопасном
+    формате, иначе генерируется новый идентификатор.  Тот же id возвращается
+    в ответе и попадает во все записи журнала, сделанные внутри обработчика,
+    включая фоновые задачи, которые наследуют контекст.
+    """
+    rid = request_id_from_header(request.headers.get(REQUEST_ID_HEADER))
+    token = REQUEST_ID.set(rid)
+    started = time.perf_counter()
+    try:
+        try:
+            response = await call_next(request)
+        except Exception:
+            elapsed = (time.perf_counter() - started) * 1000.0
+            LOG.exception("http %s %s failed after %.1f ms",
+                          request.method, request.url.path, elapsed)
+            response = JSONResponse(
+                status_code=500,
+                content={"detail": "internal server error", "request_id": rid},
+            )
+        response.headers[REQUEST_ID_HEADER] = rid
+        elapsed = (time.perf_counter() - started) * 1000.0
+        level = logging.DEBUG if request.url.path == "/health" else logging.INFO
+        LOG.log(level, "http %s %s -> %s (%.1f ms)",
+                request.method, request.url.path, response.status_code, elapsed)
+        return response
+    finally:
+        REQUEST_ID.reset(token)
 
 
 def _fill_provenance(con, fid: int, item: "RememberIn") -> None:
@@ -3388,6 +3725,18 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
     text = " ".join(item.text.split())
     if not text:
         raise HTTPException(status_code=400, detail="empty text")
+    if len(text) > MAX_TEXT_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"text too long: maximum {MAX_TEXT_CHARS} characters")
+    unmasked = text
+    text = redact_secrets(text)
+    if text != unmasked:
+        # Хеши и дедуп должны считаться по уже очищенному тексту: иначе
+        # sha256 исходного секрета становился бы отдельным идентификатором,
+        # а один и тот же факт с разными секретами не дедуплицировался.
+        LOG.info("secret material redacted from fact text")
+        sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
     topic = (item.topic or "general").strip() or "general"
     kind = (item.kind or "fact").strip() or "fact"
     tags = " ".join((item.tags or "").split())
@@ -4381,8 +4730,8 @@ def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
                 "ORDER BY shared DESC, f.id DESC LIMIT ?",
                 (int(fact_id), *kinds, int(limit))):
             add(r, "entity")
-    except DB_ERRORS:
-        pass
+    except DB_ERRORS as exc:
+        LOG.debug("consolidation candidates by entity skipped: %s", exc)
     for r in con.execute(
             "SELECT f.id, f.topic, f.kind, f.text FROM fact_link l "
             "JOIN facts f ON f.id=CASE WHEN l.src_id=? THEN l.dst_id ELSE l.src_id END "
@@ -4406,8 +4755,8 @@ def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
                                 (int(cand["id"]),)).fetchone()
                 if r is not None and (r["kind"] or "") in CONSOLIDATE_KINDS:
                     add(r, "vector")
-    except (DB_ERRORS, ValueError, TypeError):
-        pass
+    except (DB_ERRORS, ValueError, TypeError) as exc:
+        LOG.debug("consolidation vector neighbors skipped: %s", exc)
     return list(out.values())[:int(limit)]
 
 
@@ -4698,7 +5047,7 @@ def _llm_enqueue_from_result(res: dict) -> int:
         return _llm_enqueue_fact(int(res["id"]))
     except Exception as exc:
         _bump("llm_enqueue_failed")
-        print(f"anamnesis: llm enqueue failed ({type(exc).__name__})", flush=True)
+        LOG.warning("llm enqueue failed (%s)", type(exc).__name__)
         return 0
 
 
@@ -4857,7 +5206,7 @@ async def _llm_dream_run(dry_run: bool = False) -> dict:
                            tags=ins["tags"], source="llm-dream", embed=True),
                 strict=True)
         except Exception as exc:
-            print(f"anamnesis: dream insert failed ({type(exc).__name__})", flush=True)
+            LOG.warning("dream insert failed (%s)", type(exc).__name__)
             continue
         iid = res.get("id")
         ins_result = {**ins, "fact_id": iid, "action": res.get("action")}
@@ -4894,7 +5243,7 @@ async def _llm_dream_run(dry_run: bool = False) -> dict:
 async def _llm_worker() -> None:
     if not LLM_ENABLED:
         return
-    print(f"anamnesis: LLM worker up (model={LLM_MODEL})", flush=True)
+    LOG.info("LLM worker up (model=%s)", LLM_MODEL)
     next_dream: dict[str, float] = {}
     while True:
         did_work = False
@@ -4904,8 +5253,8 @@ async def _llm_worker() -> None:
                 try:
                     job = await asyncio.to_thread(_llm_claim_job)
                 except Exception as exc:
-                    print(f"anamnesis: llm claim failed tenant={slug} "
-                          f"({type(exc).__name__})", flush=True)
+                    LOG.warning("llm claim failed tenant=%s (%s)",
+                                slug, type(exc).__name__)
                 if job is not None:
                     did_work = True
                     async with _llm_lock:
@@ -4915,8 +5264,8 @@ async def _llm_worker() -> None:
                                 _llm_finish_job, int(job["id"]), res, "", False)
                         except Exception as exc:
                             msg = str(exc) if isinstance(exc, LLMError) else type(exc).__name__
-                            print(f"anamnesis: llm job {job.get('id')} failed "
-                                  f"tenant={slug} ({msg})", flush=True)
+                            LOG.warning("llm job %s failed tenant=%s (%s)",
+                                        job.get("id"), slug, msg)
                             await asyncio.to_thread(
                                 _llm_finish_job, int(job["id"]), None, msg, True)
                     continue
@@ -4934,8 +5283,9 @@ async def _llm_worker() -> None:
                                 "INSERT INTO llm_job(kind,fact_id,state,tries,created_at) "
                                 "VALUES('dream',0,'new',0,?)", (_now(),))
                             con.commit()
-                    except DB_ERRORS:
-                        pass
+                    except DB_ERRORS as exc:
+                        LOG.warning("dream job enqueue failed tenant=%s: %s",
+                                    slug, exc)
                     finally:
                         con.close()
                     did_work = True
@@ -4943,9 +5293,15 @@ async def _llm_worker() -> None:
             await asyncio.sleep(2.0)
 
 
+def _graph_auto_backfill_enabled() -> bool:
+    return os.environ.get(
+        "ANAMNESIS_GRAPH_AUTO_BACKFILL", "1"
+    ).strip().lower() not in ("0", "false", "no")
+
+
 async def _graph_backfill_loop() -> None:
     """Достроить граф существующих фактов небольшими порциями в фоне."""
-    if os.environ.get("ANAMNESIS_GRAPH_AUTO_BACKFILL", "1").strip().lower() in ("0", "false", "no"):
+    if not _graph_auto_backfill_enabled():
         return
     await asyncio.sleep(10)
     while True:
@@ -4956,12 +5312,12 @@ async def _graph_backfill_loop() -> None:
                     res = await asyncio.to_thread(
                         _graph_backfill, GRAPH_BACKFILL_BATCH, 5)
                     if res["left"] > 0:
-                        print(f"anamnesis: graph backfill tenant={slug} "
-                              f"left={res['left']}", flush=True)
+                        LOG.debug("graph backfill tenant=%s left=%s",
+                                  slug, res["left"])
                         more = True
             except Exception as exc:
-                print(f"anamnesis: graph backfill tenant={slug} failed "
-                      f"({type(exc).__name__})", flush=True)
+                LOG.warning("graph backfill tenant=%s failed (%s)",
+                            slug, type(exc).__name__)
         if more:
             await asyncio.sleep(2)
             continue
@@ -5170,7 +5526,8 @@ def _code_index_payload(repo: str, files: list[dict], prune: bool = False,
                 try:
                     start_line = max(1, int(sym.get("start_line") or 1))
                     end_line = max(start_line, int(sym.get("end_line") or start_line))
-                except Exception:
+                except Exception as exc:
+                    LOG.debug("code symbol line range fallback: %s", exc)
                     start_line = end_line = 1
                 con.execute(
                     "INSERT INTO code_symbol(repo_id, file_id, parent_id, name, "
@@ -5206,7 +5563,8 @@ def _code_index_payload(repo: str, files: list[dict], prune: bool = False,
                 try:
                     line = max(0, int(edge.get("line") or 0))
                     conf = max(0.0, min(1.0, float(edge.get("confidence", 0.8))))
-                except Exception:
+                except Exception as exc:
+                    LOG.debug("code edge line/confidence fallback: %s", exc)
                     line, conf = 0, 0.8
                 con.execute(
                     "INSERT INTO code_edge(repo_id, src_file_id, src_symbol_id, "
@@ -5402,7 +5760,7 @@ PAYLOAD_KEYS = ("text", "topic", "kind", "tags", "source", "pinned", "priority",
 
 
 class IngestItem(BaseModel):
-    text: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=MAX_TEXT_CHARS)
     topic: str = "general"
     kind: str = "chat"
     tags: str = ""
@@ -5417,7 +5775,7 @@ class IngestItem(BaseModel):
 
 
 class IngestIn(BaseModel):
-    items: list[IngestItem]
+    items: list[IngestItem] = Field(max_length=MAX_BATCH_ITEMS)
 
 
 Q_CLAIM_BATCH = int(os.environ.get("ANAMNESIS_Q_BATCH", "16"))
@@ -5493,7 +5851,7 @@ def _queue_mark(qid: int, state: str, err: str = "") -> None:
                             (state, err, _now(), qid))
             con.commit()
     except Exception as exc:
-        print(f"anamnesis: queue mark failed ({exc})", flush=True)
+        LOG.warning("queue mark failed (%s)", exc)
     finally:
         con.close()
 
@@ -5514,8 +5872,9 @@ def _queue_prune_pass() -> int:
 
 
 async def _queue_worker() -> None:
-    print("anamnesis: ingest worker up", flush=True)
+    LOG.info("ingest worker up")
     pruned_at: dict[str, float] = {}
+    signaled = False
     while True:
         did_work = False
         # Первый _claim должен произойти сразу при старте воркера, как в
@@ -5528,8 +5887,17 @@ async def _queue_worker() -> None:
                 try:
                     batch = _claim(Q_CLAIM_BATCH)
                 except Exception as exc:
-                    print(f"anamnesis: queue claim failed tenant={slug} ({exc})", flush=True)
+                    LOG.warning("queue claim failed tenant=%s (%s)", slug, exc)
+                    if not signaled:
+                        _signal_workers_ready()
+                        signaled = True
                     continue
+                if not signaled:
+                    # Старт HTTP не должен обгонять первый опрос очереди:
+                    # иначе тест, вставивший строку сразу после TestClient,
+                    # рискует потерять её фоновому воркеру.
+                    _signal_workers_ready()
+                    signaled = True
                 if not batch:
                     last = pruned_at.get(slug)
                     if last is None:
@@ -5543,11 +5911,11 @@ async def _queue_worker() -> None:
                         try:
                             n = _queue_prune_pass()
                             if n:
-                                print(f"anamnesis: queue pruned {n} stale rows "
-                                      f"tenant={slug}", flush=True)
+                                LOG.info("queue pruned %s stale rows tenant=%s",
+                                         n, slug)
                         except Exception as exc:
-                            print(f"anamnesis: queue prune failed tenant={slug} "
-                                  f"({exc})", flush=True)
+                            LOG.warning("queue prune failed tenant=%s (%s)",
+                                        slug, exc)
                     continue
                 did_work = True
                 texts = [" ".join(item.get("text", "").split())
@@ -5560,27 +5928,24 @@ async def _queue_worker() -> None:
                         for pos, i in enumerate(need):
                             vecs[i] = got[pos]
                     except Exception as exc:
-                        print(f"anamnesis: batch embed failed tenant={slug} ({exc}), по одной",
-                              flush=True)
-                try:
-                    for pos, (qid, item) in enumerate(batch):
-                        try:
-                            args = {k: item[k] for k in PAYLOAD_KEYS if k in item}
-                            res = await _remember_one(
-                                RememberIn(**args),
-                                strict=item.get("kind") not in TRACE_KINDS and item.get("kind") != "chat",
-                                sha=item.get("sha") or "",
-                                embed=bool(item.get("embed", True)),
-                                pre_vec=vecs[pos],
-                            )
-                            _llm_enqueue_from_result(res)
-                            _queue_mark(qid, "done")
-                        except Exception as exc:
-                            print(f"anamnesis: ingest failed tenant={slug} ({exc})", flush=True)
-                            _queue_mark(qid, "error" if _tries(qid) >= 3 else "new",
-                                        f"{type(exc).__name__}: {exc}"[:400])
-                finally:
-                    pass
+                        LOG.warning("batch embed failed tenant=%s (%s), по одной",
+                                    slug, exc)
+                for pos, (qid, item) in enumerate(batch):
+                    try:
+                        args = {k: item[k] for k in PAYLOAD_KEYS if k in item}
+                        res = await _remember_one(
+                            RememberIn(**args),
+                            strict=item.get("kind") not in TRACE_KINDS and item.get("kind") != "chat",
+                            sha=item.get("sha") or "",
+                            embed=bool(item.get("embed", True)),
+                            pre_vec=vecs[pos],
+                        )
+                        _llm_enqueue_from_result(res)
+                        _queue_mark(qid, "done")
+                    except Exception as exc:
+                        LOG.error("ingest failed tenant=%s (%s)", slug, exc)
+                        _queue_mark(qid, "error" if _tries(qid) >= 3 else "new",
+                                    f"{type(exc).__name__}: {exc}"[:400])
         if not did_work:
             try:
                 # API /ingest будит воркер сразу; таймаут — только для строк,
@@ -5588,8 +5953,8 @@ async def _queue_worker() -> None:
                 # фоновому воркеру перехватить такую строку у прямых
                 # вызывающих _claim (это проверяют тесты очереди).
                 await asyncio.wait_for(_wake.wait(), timeout=15.0)
-            except Exception:
-                pass
+            except asyncio.TimeoutError:
+                LOG.debug("queue worker idle wait timed out")
             _wake.clear()
 
 
@@ -5602,11 +5967,17 @@ async def ingest(body: IngestIn):
         text = " ".join(it.text.split())
         if not text:
             continue
+        unmasked = text
+        text = redact_secrets(text)
+        item_sha = it.sha
+        if text != unmasked:
+            item_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            LOG.info("secret material redacted from queued ingest item")
         prio = it.priority if it.priority is not None else _priority_for(it.kind, False)
         prio = max(PRIORITY_MIN, min(PRIORITY_MAX, int(prio)))
         rows.append((json.dumps(
             {"text": text, "topic": it.topic, "kind": it.kind, "tags": it.tags,
-             "source": it.source, "sha": it.sha, "priority": prio,
+             "source": it.source, "sha": item_sha, "priority": prio,
              "embed": bool(it.embed), "source_path": it.source_path,
              "source_line": it.source_line, "episode_id": it.episode_id,
              "source_hash": it.source_hash},
@@ -5675,8 +6046,8 @@ async def reindex(limit: int = Query(100000, ge=1, le=1000000),
             with _lock:
                 try:
                     con.execute("DELETE FROM fact_vec")
-                except DB_ERRORS:
-                    pass
+                except DB_ERRORS as exc:
+                    LOG.debug("reindex: fact_vec delete skipped: %s", exc)
                 _meta_set(con, "embed_model", EMBED_MODEL)
                 _meta_set(con, "embed_dim", EMBED_DIM)
                 con.commit()
@@ -5895,8 +6266,9 @@ async def _recall_run(
                 rank_sql, rank_params = "", []
                 try:
                     rank_sql, rank_params = _pg_fts_rank_plan(con, q, max(rare_df, PG_RANK_DF))
-                except DB_ERRORS:
-                    pass
+                except DB_ERRORS as exc:
+                    LOG.debug("PostgreSQL FTS rank plan unavailable, "
+                              "falling back to plain ts_rank: %s", exc)
                 if rank_sql:
                     cur = con.execute(
                         f"SELECT f.*, ({rank_sql}) AS score "
@@ -5937,8 +6309,8 @@ async def _recall_run(
                     )[:fts_pool]
                 except Exception as exc:
                     cur = rows
-                    print(f"anamnesis: bm25 rerank fallback ({type(exc).__name__}: {exc})",
-                          flush=True)
+                    LOG.warning("bm25 rerank fallback (%s: %s)",
+                                type(exc).__name__, exc)
             for rank, r in enumerate(cur):
                 merged[r["id"]] = [dict(r), fts_w / (RRF_K + rank)]
         else:
@@ -6013,8 +6385,8 @@ async def _recall_run(
                             )
                         except Exception as exc:
                             cur = rows
-                            print("anamnesis: rare bm25 rerank fallback "
-                                  f"({type(exc).__name__}: {exc})", flush=True)
+                            LOG.warning("rare bm25 rerank fallback (%s: %s)",
+                                        type(exc).__name__, exc)
                 else:
                     rmatch = " OR ".join(f'"{t}"' for t in rare)
                     cur = con.execute(
@@ -6057,7 +6429,7 @@ async def _recall_run(
                         )
                     hits = [(int(r["fact_id"]), 1.0 - float(r["distance"])) for r in cur]
                 except Exception as exc:
-                    print(f"anamnesis: vector search failed ({exc})", flush=True)
+                    LOG.warning("vector search failed (%s)", exc)
                 finally:
                     con.close()
             vec_hits = len(hits)
@@ -6164,7 +6536,8 @@ async def _recall_run(
                     d_vf = d_vf.replace(tzinfo=timezone.utc)
                 if d_ra + (d_ra - d_vf) < datetime.now(timezone.utc):
                     return "L3"
-            except Exception:
+            except Exception as exc:
+                LOG.debug("не разобраны окна валидности для слоя: %s", exc)
                 pass
         if bool(fact["pinned"]) or str(fact["kind"]) in ("constraint", "decision"):
             return "L0"
@@ -6373,7 +6746,7 @@ async def _recall_run(
             hcon.commit()
             hcon.close()
         except DB_ERRORS as exc:
-            print(f"anamnesis: hits не обновились ({exc})", flush=True)
+            LOG.warning("hits не обновились (%s)", exc)
 
     return {
         "query": q,
@@ -6547,10 +6920,9 @@ async def recall_hook(body: HookIn):
         lines.append(line)
     if not lines:
         return {"context": "", "n": 0, "dropped": len(res["items"])}
-    print(
-        f"anamnesis: recall_hook n={len(lines)} qlen={len(q)} topics={','.join(sorted({i['topic'] for _, _, i in scored[: len(lines)]}))}",
-        flush=True,
-    )
+    LOG.debug(
+        "recall_hook n=%s qlen=%s topics=%s", len(lines), len(q),
+        ",".join(sorted({i["topic"] for _, _, i in scored[: len(lines)]})))
     return {
         "context": "Память anamnesis (найдено по запросу, может быть нерелевантно):\n"
         + "\n".join(lines),
@@ -6682,17 +7054,17 @@ def _purge_facts(ids: list[int]) -> int:
                 for tbl in ("fact_vec", "fact_keys", "fact_entity", "fact_hash"):
                     try:
                         con.execute(f"DELETE FROM {tbl} WHERE fact_id=?", (fid,))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _log_best_effort(f"delete {tbl} fact_id={fid}", exc)
                 try:
                     con.execute("DELETE FROM fact_link WHERE src_id=? OR dst_id=?",
                                 (fid, fid))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_best_effort(f"delete links fact_id={fid}", exc)
             try:
                 _graph_purge(con, ids)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_best_effort("graph purge", exc)
             _cleanup_profile_timeline(con)
             con.commit()
     finally:
@@ -6797,7 +7169,7 @@ async def source_version(path: str = Query(..., min_length=3, max_length=512),
         try:
             res = await _remember_one(item, strict=False)
         except Exception as exc:  # одна плохая запись не должна рушить версию
-            print(f"anamnesis: source_version remember failed ({exc})", flush=True)
+            LOG.warning("source_version remember failed (%s)", exc)
             continue
         fid = res.get("id")
         if fid is None:
@@ -7448,8 +7820,8 @@ def _mf_service_files(con, docs: dict[str, str] | None = None) -> dict[str, str]
                 "SELECT * FROM timeline_event ORDER BY occurred_at DESC, id DESC LIMIT 500").fetchall():
             when = ev["occurred_at"][:10]
             tl.append(f"- {when} — {ev['title']}")
-    except DB_ERRORS:
-        pass
+    except DB_ERRORS as exc:
+        LOG.debug("MemFS export: timeline_event unavailable: %s", exc)
     files["timeline.md"] = "\n".join(tl) + "\n"
     return files
 
@@ -7507,7 +7879,7 @@ def _mf_reconcile(con, doc_id: int, path: str, blocks: list[dict], now: str) -> 
         keep.add(bid)
         old = existing.get(bid)
         old_fid = int(old["fact_id"]) if old and old["fact_id"] else 0
-        text = b.get("text") or ""
+        text = redact_secrets(b.get("text") or "")
         kind = (b.get("kind") or "fact").strip() or "fact"
         tags = " ".join(str(x).strip() for x in (b.get("tags") or []) if str(x).strip())
         sf = f"memfs://{path}#{bid}"
@@ -7653,9 +8025,9 @@ async def _mf_embed_touched(touched: list[tuple[int, str]]) -> None:
         for (fid, _text), vec in zip(touched, vecs or []):
             if vec is not None:
                 _store_vector(fid, vec)
-    except Exception:
+    except Exception as exc:
         # Эмбеддинг — best-effort после коммита: markdown уже истина и без него.
-        pass
+        _log_best_effort("memfs embedding", exc)
 
 
 def _mf_history_row(row) -> dict:
@@ -8873,13 +9245,13 @@ def doctor():
                 size_mb = round(float(con.execute(
                     "SELECT pg_database_size(current_database()) sz").fetchone()["sz"])
                     / (1024 * 1024), 1)
-            except DB_ERRORS:
-                pass
+            except DB_ERRORS as exc:
+                LOG.debug("doctor: pg_database_size failed: %s", exc)
         else:
             try:
                 size_mb = round(os.path.getsize(DB_PATH) / (1024 * 1024), 1)
-            except OSError:
-                pass
+            except OSError as exc:
+                LOG.debug("doctor: database file size failed: %s", exc)
         add("size", True,
             f"база {size_mb} МБ, фактов {facts}, живых {live}, в архиве {archived}",
             "рост базы — очередь и следы хода: смотреть /health прошлых дней", False)
@@ -9773,32 +10145,32 @@ async def forget(id: int | None = None, topic: str | None = None,
                 try:
                     # В vec0 нет колонки rowid — только объявленный PRIMARY KEY.
                     con.execute("DELETE FROM fact_vec WHERE fact_id=?", (fid,))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_best_effort(f"delete fact_vec fact_id={fid}", exc)
                 try:
                     con.execute("DELETE FROM fact_keys WHERE fact_id=?", (fid,))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_best_effort(f"delete fact_keys fact_id={fid}", exc)
                 try:
                     con.execute("DELETE FROM fact_entity WHERE fact_id=?", (fid,))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_best_effort(f"delete fact_entity fact_id={fid}", exc)
                 try:
                     con.execute("DELETE FROM fact_link WHERE src_id=? OR dst_id=?",
                                 (fid, fid))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_best_effort(f"delete fact_link fact_id={fid}", exc)
                 try:
                     # sha-строка переживала удаление: повторная запись того же
                     # текста не могла занять своё место в fact_hash и теряла
                     # sha-дедуп навсегда.
                     con.execute("DELETE FROM fact_hash WHERE fact_id=?", (fid,))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_best_effort(f"delete fact_hash fact_id={fid}", exc)
             try:
                 _graph_purge(con, ids)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_best_effort("graph purge", exc)
             _cleanup_profile_timeline(con)
             con.commit()
     finally:
@@ -10090,16 +10462,16 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
                 con.execute(f"DELETE FROM fact_keys WHERE fact_id IN ({ph})", part)
                 try:
                     con.execute(f"DELETE FROM fact_hash WHERE fact_id IN ({ph})", part)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_best_effort("prune fact_hash", exc)
                 try:
                     con.execute(f"DELETE FROM fact_entity WHERE fact_id IN ({ph})", part)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_best_effort("prune fact_entity", exc)
                 try:
                     con.execute(f"DELETE FROM fact_vec WHERE fact_id IN ({ph})", part)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_best_effort("prune fact_vec", exc)
                 con.commit()
             _cleanup_profile_timeline(con)
             con.commit()
