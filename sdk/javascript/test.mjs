@@ -633,6 +633,44 @@ test("platform methods: whoami, tenants, tokens", async () => {
   assert.equal(calls[14].body, undefined);
 });
 
+test("extraction policy and platform policy methods", async () => {
+  const { client, calls } = makeClient(
+    ...Array.from({ length: 7 }, () => ok({ ok: true })),
+  );
+  await client.get_extraction_policy();
+  await client.getPlatformPolicy();
+  await client.getPlatformPolicy("team", "support");
+  await client.get_platform_policy({ scope: "profile", id: "alice" });
+  await client.list_platform_policy_versions({
+    scope: "team", id: "support", limit: 10,
+  });
+  await client.put_platform_policy(
+    { include: ["deploy"], categories: [{ name: "runbook" }] },
+    { scope: "tenant", id: "default", expectedVersion: 0 },
+  );
+  await client.putPlatformPolicy({ enabled: false });
+  await assert.rejects(() => client.putPlatformPolicy(["bad"]), TypeError);
+
+  assert.equal(calls.length, 7);
+  assert.equal(calls[0].method, "GET");
+  assert.equal(calls[0].url, `${BASE}/policy/extraction`);
+  assert.equal(calls[1].url, `${BASE}/platform/policy`);
+  assert.deepEqual(queryOf(calls[2].url), { scope: "team", id: "support" });
+  assert.deepEqual(queryOf(calls[3].url), { scope: "profile", id: "alice" });
+  assert.equal(calls[4].method, "GET");
+  assert.equal(pathOf(calls[4].url), "/platform/policy/versions");
+  assert.deepEqual(queryOf(calls[4].url), {
+    scope: "team", id: "support", limit: "10",
+  });
+  assert.equal(calls[5].method, "PUT");
+  assert.equal(pathOf(calls[5].url), "/platform/policy");
+  assert.deepEqual(calls[5].body, {
+    policy: { include: ["deploy"], categories: [{ name: "runbook" }] },
+    scope: "tenant", id: "default", expected_version: 0,
+  });
+  assert.deepEqual(calls[6].body, { policy: { enabled: false } });
+});
+
 test("team header and team/profile platform methods", async () => {
   const { fetchImpl, calls } = makeFetch(
     ...Array.from({ length: 14 }, () => ok({ ok: true })),
@@ -696,11 +734,13 @@ test("team header and team/profile platform methods", async () => {
 
 test("snake_case aliases cover Python SDK method names", async () => {
   const aliases = [
-    "remember_bulk", "fact_history", "context_response", "graph_search", "graph_node",
+    "remember_bulk", "get_extraction_policy", "fact_history", "context_response",
+    "graph_search", "graph_node",
     "graph_neighbors", "graph_path", "graph_facts", "graph_stats",
     "code_index", "code_repos", "code_status", "code_outline", "code_search",
     "code_definition", "code_references", "code_callgraph", "code_impact",
-    "code_context", "code_delete_repo", "list_tenants", "create_tenant",
+    "code_context", "code_delete_repo", "list_tenants", "get_platform_policy",
+    "list_platform_policy_versions", "put_platform_policy", "create_tenant",
     "update_tenant", "create_token", "list_tokens", "revoke_token",
     "list_teams", "create_team", "get_team", "update_team", "list_profiles",
     "create_profile", "update_profile", "list_team_members",

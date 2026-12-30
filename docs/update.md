@@ -153,7 +153,7 @@ curl -s -G -H "X-Context-Token: $TOKEN" \
 | `/platform/whoami` | прежние поля плюс `profile`, `team`, `space`, `store`, `token_role`, `teams` |
 | `/platform/teams` | `ok: true`, список команд (для root допустим пустой список) |
 | `/recall` | HTTP 200, есть `items` и `context` |
-| PostgreSQL | есть `platform_team`, `platform_profile`, `platform_member` (с `source`), `profile_slot`, `timeline_event`, `memfs_doc`, `fact_meta`, `platform_account`, `platform_identity`, `platform_session`, `platform_auth_event`, `platform_auth_flow`, `platform_group_map`, `work_project`, `work_task`, `work_dependency`, `work_session`, `work_task_session`, `work_event`, `work_fact_link`; `SELECT value FROM meta WHERE key='pg_search_schema'` = `4`; `SELECT value FROM meta WHERE key='pg_schema_version'` = `5` (на этапе 3 было `4`) |
+| PostgreSQL | есть `platform_team`, `platform_profile`, `platform_member` (с `source`), `profile_slot`, `timeline_event`, `memfs_doc`, `fact_meta`, `platform_account`, `platform_identity`, `platform_session`, `platform_auth_event`, `platform_auth_flow`, `platform_group_map`, `platform_policy`, `work_project`, `work_task`, `work_dependency`, `work_session`, `work_task_session`, `work_event`, `work_fact_link`; в `facts` есть `category`, `policy_version`, `policy_ref`; `SELECT value FROM meta WHERE key='pg_search_schema'` = `4`; `SELECT value FROM meta WHERE key='pg_schema_version'` = `7` |
 
 Полезные SQL-проверки для PostgreSQL:
 
@@ -172,6 +172,8 @@ docker exec anamnesis-pg psql -U anamnesis -d anamnesis -c \
   "SELECT count(*) FROM platform_account"
 docker exec anamnesis-pg psql -U anamnesis -d anamnesis -c \
   "SELECT column_default FROM information_schema.columns WHERE table_schema='public' AND table_name='platform_member' AND column_name='source'"
+docker exec anamnesis-pg psql -U anamnesis -d anamnesis -c \
+  "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='facts' AND column_name IN ('category','policy_version','policy_ref') ORDER BY column_name"
 ```
 
 Проверьте журнал на `Traceback` и сообщения о миграции:
@@ -265,7 +267,8 @@ docker exec -i anamnesis-pg pg_restore -U anamnesis -d anamnesis --clean --if-ex
 SQLite: при старте `init_db()`/`_migrate()` создаёт таблицы входа из `SCHEMA`
 (`IF NOT EXISTS`) и добавляет `platform_member.source`, если колонки ещё нет.
 Отдельная команда миграции не нужна. PostgreSQL: `init_pg` применяет миграцию
-v4 (на этапе 3 `PG_SCHEMA_VERSION = 4`; текущая — 5, см. раздел 9) к `public` при старте; схемы `tenant_*` получают её
+v4 (на этапе 3 `PG_SCHEMA_VERSION = 4`; после этапов 4–7 текущая — 7, см.
+разделы 9–11) к `public` при старте; схемы `tenant_*` получают её
 при первом обращении к store. Миграция идемпотентна и сохраняет данные; старые
 членства получают `source='manual'`. Сделайте `pg_dump`/`.backup` (раздел 1) до
 старта нового кода. Подробности — [postgres.md](postgres.md) и
@@ -339,8 +342,9 @@ ANAMNESIS_OIDC_REDIRECT_URI=https://anamnesis.example.com/ui/auth/oidc/callback
    т. д.) по-прежнему требует токен, а не сессию.
 4. Для PostgreSQL убедитесь, что в `public` (и в схемах `tenant_*` после первого
    обращения) `SELECT value FROM meta WHERE key='pg_schema_version'` равен `'4'`
-   (для базы, обновлённой только до этапа 3; после этапа 4 ожидайте `'5'`, см.
-   раздел 9), а `platform_account` и остальные таблицы входа существуют. Миграцию и
+   (для базы, обновлённой только до этапа 3; после этапа 4 ожидайте `'5'`, а
+   после этапа 7 актуальна `'7'`, см. разделы 9–11), а `platform_account` и
+   остальные таблицы входа существуют. Миграцию и
    индексы проверяет тест
    `tests/test_postgres_backend.py::test_pg_schema_v4_auth_tables_indexes_and_migration`
    на отдельной одноразовой базе (`ANAMNESIS_BACKEND=postgres`,
@@ -407,7 +411,8 @@ ANAMNESIS_OIDC_REDIRECT_URI=https://anamnesis.example.com/ui/auth/oidc/callback
    Проверьте `/work/ready`, `claim`/`release` и `GET /work/events?project=smoke`.
    Не создавайте тестовые данные в рабочем store без необходимости; удалить
    проект/задачу физически нельзя, только архивировать.
-3. PostgreSQL: `SELECT value FROM meta WHERE key='pg_schema_version'` = `'5'` и
+3. PostgreSQL: `SELECT value FROM meta WHERE key='pg_schema_version'` = `'5'`
+   (после этапа 7 актуально `'7'`, раздел 11) и
    наличие 7 таблиц `work_*` в `public` (и в `tenant_*` после обращения);
    подробный SQL — в [ops.md](ops.md) и [postgres.md](postgres.md). Тест
    миграции — `tests/test_postgres_backend.py::test_pg_schema_v5_work_tables_indexes_and_migration`
@@ -470,6 +475,7 @@ DEFAULT 0 CHECK(use_count >= 0)` и `last_used_at TEXT NOT NULL DEFAULT ''`,
    `decay_multiplier`; `GET /memories` — `use_count` и `last_used_at`.
    `track_hits=false` ничего не пишет.
 3. PostgreSQL: `SELECT value FROM meta WHERE key='pg_schema_version'` = `'6'`
+   (после этапа 7 актуально `'7'`, раздел 11)
    в `public` (и в `tenant_*` после обращения); в `facts` есть обе колонки, а
    `facts_use_count_chk` валидирован. Подробный SQL — в [ops.md](ops.md) и
    [postgres.md](postgres.md). Тест миграции, типов и CHECK —
@@ -487,3 +493,112 @@ DEFAULT 0 CHECK(use_count >= 0)` и `last_used_at TEXT NOT NULL DEFAULT ''`,
 нужно. Откат кода к предыдущей версии безопасен: старый код не знает этих
 колонок, а миграция v6 аддитивна. Полный откат схемы — восстановление дампа,
 снятого до обновления; отдельного шага «убрать v6» нет.
+
+## 11. Этап 7: политики извлечения, категории и схема v7
+
+Политики извлечения задаются администратором и по умолчанию **не заданы**:
+без опубликованного документа сервер, LLM intake, Dream и `session_ingest`
+работают по-прежнему. `session_ingest` не получает политику, пока не включён
+`INGEST_POLICY` или флаг `--policy`. Документ, поля, области, наследование и
+ограничения — в [policies.md](policies.md); контракт API — в
+[platform.md](platform.md) и [api.md](api.md).
+
+### 11.1. Код и зависимости
+
+1. Скопируйте `server/*.py` штатным циклом из раздела 2. В этапе 7 появился
+   новый модуль **`server/extraction_policy.py`**; его импортируют
+   `anamnesis.py` и `session_ingest.py`, поэтому без файла рядом сервис и CLI
+   не стартуют (`ModuleNotFoundError`), даже если политика не используется.
+   Также обновляются `anamnesis.py`, `session_ingest.py`, `pg_store.py` и
+   `llm_consolidator.py`.
+2. Новых зависимостей и обязательных переменных окружения нет. SDK-методы
+   политик (`sdk/python/anamnesis.py`, `sdk/javascript/anamnesis.mjs`)
+   обновляются на клиентах независимо; существующие клиенты продолжат
+   работать без них.
+3. Переменные `session_ingest`: `INGEST_POLICY` (по умолчанию пусто/выключено;
+   включает запрос политики при значениях `1/true/yes/on/auto`), `INGEST_TEAM`
+   (необязательный slug команды для `X-Context-Team`), флаг `--policy`
+   (включает политику на один запуск) и `--decisions-out PATH` (JSON решений
+   для аудита). При включённой политике ошибка её получения или обработки
+   возвращает код 1 и оставляет файл в inbox; без действующей политики
+   (`applied=false`) используется прежний промпт с предупреждением в stderr.
+4. Проверьте `py_compile` и наличие `extraction_policy.py` рядом с
+   `anamnesis.py`/`session_ingest.py`. Перезапустите службу (раздел 3).
+
+### 11.2. Схема
+
+**SQLite.** `_migrate()` на старте проверяет и добавляет `ALTER TABLE facts ADD
+COLUMN category TEXT NOT NULL DEFAULT ''`, `policy_version INTEGER NOT NULL
+DEFAULT 0` и `policy_ref TEXT NOT NULL DEFAULT ''`; затем создаёт частичный
+`ix_facts_category`. Новые базы получают колонки из `SCHEMA`; таблица
+`platform_policy` приходит из `SCHEMA` через `IF NOT EXISTS`. Миграция
+выполняется и для `context.db`, и для `u_*.db`/`t_*.db`, аддитивна и
+идемпотентна. Старые записи получают `''`/`0`/`''`, задним числом политику не
+приписываем. В тенантных файлах `platform_policy` — пустая копия; политики
+читаются только из default.
+
+**PostgreSQL.** `init_pg` применяет `_pg_migrate_schema_v7` к `public` при
+старте и к каждой схеме `tenant_*` при первом обращении к store. Миграция
+добавляет три колонки `facts` через `IF NOT EXISTS`, CHECK
+`facts_policy_version_chk (policy_version >= 0)` через `NOT VALID` +
+`VALIDATE`, частичный `ix_facts_category`, таблицу `platform_policy` и
+`ix_platform_policy_scope`. Она аддитивна и идемпотентна, существующие данные
+не переписывает. После успеха `meta.pg_schema_version = '7'`;
+`PG_SCHEMA_VERSION` поднимается до `7`, `PG_SEARCH_SCHEMA_VERSION` остаётся
+`"4"` — пересборка `fact_search` и векторов не нужна. Перед обновлением
+обязательно сделайте `pg_dump` (раздел 1). Тест миграции, колонок, CHECK,
+индексов и отката к v6 —
+`tests/test_postgres_backend.py::test_pg_schema_v7_policy_columns_and_migration`.
+
+### 11.3. Включение и проверка
+
+1. После обновления и перезапуска поведение прежнее: `GET /policy/extraction`
+   с read-токеном возвращает `applied:false` (`reason:"no_policy"`), а
+   `GET /platform/policy` — `exists:false` с документом по умолчанию.
+2. Опубликуйте политику (нужен admin/root нужной области; ниже — тенант
+   `default`):
+
+   ```bash
+   curl -s -X PUT "$ANAMNESIS_URL/platform/policy" \
+     -H "X-Context-Token: $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+     -d '{"scope":"tenant","id":"default","policy":{
+          "enabled":true,"include":["deploy"],"max_facts_per_session":20,
+          "categories":[{"name":"runbook","description":"Как запускать"}]}}'
+   ```
+
+   Проверьте `GET /platform/policy?scope=tenant&id=default`,
+   `GET /platform/policy/versions?scope=tenant&id=default` (новые версии
+   сначала) и `GET /policy/extraction` под тем токеном, от имени которого
+   работает `session_ingest` или агент. Повторный `PUT` с тем же
+   `expected_version` создаёт следующую версию; устаревшее значение даёт
+   `409`. Права и области описаны в [policies.md](policies.md).
+3. Только после публикации включайте извлечение: `INGEST_POLICY=1` (или
+   `--policy`) для `session_ingest`, затем запустите его с `--dry-run` и
+   `--decisions-out /tmp/decisions.json`. LLM intake и Dream подхватывают
+   действующую политику автоматически при настроенной LLM; ручной
+   `/remember` политику не применяет.
+4. PostgreSQL: `SELECT value FROM meta WHERE key='pg_schema_version'` = `'7'`
+   в `public` (и в `tenant_*` после обращения); в `facts` есть три колонки,
+   CHECK `facts_policy_version_chk` валидирован; существуют
+   `platform_policy` и индексы `ix_facts_category`,
+   `ix_platform_policy_scope`. SQL-проверки — в [ops.md](ops.md) и
+   [postgres.md](postgres.md).
+5. Тесты: `tests/test_extraction_policy.py`, `tests/test_policy_apply.py`,
+   SDK-тесты (`tests/test_sdk.py`, `sdk/javascript/test.mjs`) и PostgreSQL-модуль
+   из п. 11.2 на одноразовой БД. Для PostgreSQL не используйте рабочую базу и
+   пересоздавайте тестовую БД перед повтором.
+
+### 11.4. Откат
+
+Самый простой откат поведения — опубликовать новую версию с `"enabled":false`
+для той же области: `/policy/extraction` вернёт `applied:false` с причиной
+`disabled`, LLM intake/Dream и `session_ingest` вернутся к прежним правилам и
+промптам. Старые записи, категории и провенанс не меняются, удалять политики
+не нужно. Отключённая политика не откатывается к родительской: явное
+выключение области сильнее наследования.
+
+Откат кода к предыдущему коммиту безопасен: старый код не знает
+`platform_policy` и колонок `facts.category`/`policy_version`/`policy_ref`,
+а миграция v7 аддитивна. Если `session_ingest` остаётся новым, оставьте
+`extraction_policy.py` рядом с ним или откатите и его. Полный откат схемы —
+восстановление дампа, снятого до обновления; отдельного шага «убрать v7» нет.

@@ -689,11 +689,17 @@ SQLite job остаётся отдельным. PostgreSQL-тесты рассч
 'public' AND table_name = 'facts' AND column_name IN ('agent_id',
 'metadata')` (две строки) и отсутствие сирот `fact_meta` (SQL — в
 [postgres.md](postgres.md#бэкапы-и-восстановление)).
-Для этапа 3: `SELECT value FROM meta WHERE key='pg_schema_version'` (`4`) и
-шесть таблиц входа в `public` (список — в
-[postgres.md](postgres.md#бэкапы-и-восстановление)). Для этапа 4:
-`pg_schema_version` = `5` и семь таблиц `work_*` в каждой схеме store (список —
-в [postgres.md](postgres.md) и [work.md](work.md)).
+Для этапа 3: `SELECT value FROM meta WHERE key='pg_schema_version'` (`4`; на
+актуальной базе после этапа 7 — `7`) и шесть таблиц входа в `public` (список —
+в [postgres.md](postgres.md#бэкапы-и-восстановление)). Для этапа 4:
+`pg_schema_version` = `5` (историческое значение шага v5) и семь таблиц `work_*`
+в каждой схеме store (список — в [postgres.md](postgres.md) и [work.md](work.md)).
+Для этапа 6: `facts.use_count`, `facts.last_used_at` и валидированный CHECK
+`facts_use_count_chk`. Для этапа 7: `pg_schema_version` = `7` в каждой
+используемой схеме, колонки `facts.category`, `facts.policy_version`,
+`facts.policy_ref`, CHECK `facts_policy_version_chk`, таблица `platform_policy`
+и индексы `ix_facts_category`, `ix_platform_policy_scope` (SQL — в разделе
+«Политики извлечения (этап 7)» ниже и в [postgres.md](postgres.md)).
 
 ## Аутентификация, аккаунты и OIDC (этап 3)
 
@@ -948,8 +954,8 @@ claim; нечисловая строка трактуется как `3600` с �
 `tenant_*` — при первом обращении к store): создаёт 7 таблиц `work_*` и 20
 индексов, не меняя существующие данные; миграция идемпотентна, повторный запуск
 ничего не делает. После успешного применения `meta.pg_schema_version`
-становится `'5'` (в текущем коде после миграции v6 — `'6'`, см. следующий
-раздел). Проверка:
+становится `'5'` (в текущем коде после миграций v6 и v7 — `'7'`, см. следующие
+разделы). Проверка:
 
 ```sql
 SELECT value FROM meta WHERE key = 'pg_schema_version';   -- 5
@@ -1026,7 +1032,9 @@ AI-автоизвлечения задач из диалога и автомат
 
 **История и место в БД.** SQLite: `facts.use_count`, `facts.last_used_at`;
 миграция `_migrate()` добавляет их при старте. PostgreSQL: схема v6,
-`_pg_migrate_schema_v6`; после успешного старта `meta.pg_schema_version = '6'`.
+`_pg_migrate_schema_v6`; после успешного старта шага v6
+`meta.pg_schema_version = '6'` (в актуальном коде после v7 — `'7'`, см.
+раздел «Политики извлечения (этап 7)»).
 Обе миграции аддитивны, старые записи получают `0`/`''` без backfill. Проверка
 после обновления:
 
@@ -1070,3 +1078,106 @@ SELECT count(*) FILTER (WHERE use_count > 0) AS used,
 флаг без контроля качества и не используйте его как единственный сигнал
 истины; защищённые kind и `pinned` не наказываются, а множитель ограничен
 `0.3…1.5`.
+
+## Политики извлечения (этап 7)
+
+Политики задают `include`/`exclude`, лимиты, язык, предпочтительные
+`kind`/`topic`, категории и дополнительный контекст для извлечения фактов.
+Документ хранится в control plane (`platform_policy`, версии неизменяемы);
+формат, области, наследование и права — в [policies.md](policies.md).
+`/policy/extraction` отдаёт эффективную политику текущего store: в контексте
+команды профильная политика участника важнее командной; отключённая политика
+(`enabled:false`) не откатывается к родительской, а даёт
+`applied:false, reason:"disabled"`. Без документа `applied:false,
+reason:"no_policy"`.
+
+**По умолчанию поведение прежнее.** Пока политика не опубликована, сервер,
+LLM intake/Dream и `session_ingest` работают по старым правилам. Сервер
+применяет политику к LLM intake и Dream автоматически, как только у store
+появилась действующая политика. `session_ingest` не запрашивает её без
+`INGEST_POLICY=1` (также принимаются `true/yes/on/auto`) или флага `--policy`.
+`INGEST_TEAM` задаёт команду для `X-Context-Team`; `--decisions-out PATH` пишет
+JSON решений. Если политика включена, но запрос `/policy/extraction` завершился
+ошибкой, CLI возвращает код 1 и оставляет транскрипт необработанным (в inbox);
+если политики нет или она отключена, используется прежний промпт с
+предупреждением в stderr. Ручные `/remember` и `/ingest` политику не
+применяют: это разметка и провенанс, а не ACL.
+
+**Включение и проверка.** Нужен admin-токен своей области (root может управлять
+любой). Пример для тенанта `default`:
+
+```bash
+# 1. Посмотреть текущую собственную политику (exists:false, если её нет)
+curl -s -G "$ANAMNESIS_URL/platform/policy" \
+  -H "X-Context-Token: $ADMIN_TOKEN" \
+  --data-urlencode 'scope=tenant' --data-urlencode 'id=default'
+
+# 2. Опубликовать версию 1; expected_version защищает от параллельной правки
+curl -s -X PUT "$ANAMNESIS_URL/platform/policy" \
+  -H "X-Context-Token: $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"scope":"tenant","id":"default","expected_version":0,"policy":{
+       "enabled":true,"include":["deploy","rollback"],"exclude":["secret"],
+       "max_facts_per_message":3,"max_facts_per_session":20,
+       "preferred_kind":"decision","preferred_topic":"ops/release",
+       "categories":[{"name":"runbook","description":"Как запускать и откатывать"}]}}'
+
+# 3. История версий и эффективная политика глазами read-токена
+curl -s -G "$ANAMNESIS_URL/platform/policy/versions" \
+  -H "X-Context-Token: $ADMIN_TOKEN" \
+  --data-urlencode 'scope=tenant' --data-urlencode 'id=default'
+curl -s -H "X-Context-Token: $READ_TOKEN" "$ANAMNESIS_URL/policy/extraction"
+
+# 4. Пробный ingest с политикой, без записи
+INGEST_POLICY=1 python server/session_ingest.py \
+  --file transcript.md --dry-run --decisions-out /tmp/decisions.json
+```
+
+Ожидания: `PUT` возвращает новую `version` и `created_at`; `GET` показывает
+последнюю версию и документ; `GET /platform/policy/versions` — список новых
+версий сначала; `GET /policy/extraction` — `applied:true`, `scope`, `id`,
+`store`, `ref`, `version` и `policy`. Неверный документ даёт `400`, чужая
+область — `403`/`404`, неподходящий `expected_version` — `409`. У `reader`
+нет доступа к `/platform/policy*`, а `/policy/extraction` доступен с read-скоупом.
+Подробные правила наследования и примеры политик — в [policies.md](policies.md).
+
+**Проверка БД после обновления.**
+
+```sql
+-- PostgreSQL (public; для tenant_* — то же имя схемы)
+SELECT value FROM meta WHERE key = 'pg_schema_version';            -- 7
+SELECT column_name, data_type, column_default
+  FROM information_schema.columns
+ WHERE table_schema = 'public' AND table_name = 'facts'
+   AND column_name IN ('category', 'policy_version', 'policy_ref'); -- 3 строки
+SELECT conname, convalidated FROM pg_constraint c
+  JOIN pg_class r ON r.oid = c.conrelid
+ WHERE r.relname = 'facts' AND c.conname = 'facts_policy_version_chk'; -- t
+SELECT table_name FROM information_schema.tables
+ WHERE table_schema = 'public' AND table_name = 'platform_policy';   -- 1
+SELECT indexname FROM pg_indexes
+ WHERE schemaname = 'public'
+   AND indexname IN ('ix_facts_category', 'ix_platform_policy_scope'); -- 2
+```
+
+```sql
+-- SQLite (файл default и, при необходимости, u_*.db/t_*.db)
+PRAGMA table_info(facts);  -- есть category, policy_version, policy_ref
+SELECT name FROM sqlite_master
+ WHERE name IN ('platform_policy', 'ix_facts_category',
+                'ix_platform_policy_scope');                        -- 3 строки
+```
+
+Проверка кода и миграций: `tests/test_extraction_policy.py`,
+`tests/test_policy_apply.py`, `tests/test_postgres_backend.py::test_pg_schema_v7_policy_columns_and_migration`
+на одноразовой БД, SDK-тесты `tests/test_sdk.py` и `sdk/javascript/test.mjs`.
+
+**Откат.** Чтобы выключить поведение без отката кода, опубликуйте новую версию
+той же области с `"enabled":false` (`PUT` с актуальным `expected_version`):
+`/policy/extraction` вернёт `applied:false` и `reason:"disabled"`, LLM
+intake/Dream и `session_ingest` перейдут на прежние правила. Уже записанные
+категории и провенанс сохраняются; удалять политики и колонки не нужно.
+Откат кода безопасен: старый код не читает `platform_policy` и новые колонки
+`facts`, а миграция v7 аддитивна. Новый `session_ingest.py` требует
+`extraction_policy.py` рядом; при откате кода откатите и его. Полный откат
+схемы — восстановление дампа, снятого до обновления; отдельного шага «убрать
+v7» нет.

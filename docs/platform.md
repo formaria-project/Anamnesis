@@ -287,6 +287,10 @@ token_role, teams}`. Работает с любым действующим то�
 | `GET/POST/DELETE /platform/accounts/{id}/identities…`, `GET/DELETE /platform/accounts/{id}/sessions…` | только root-токен | OIDC-identity и сессии аккаунта |
 | `GET /platform/auth/events` | только root-токен | Аудит входов и административных действий |
 | `GET/POST /platform/group-map`, `PATCH/DELETE /platform/group-map/{id}` | только root-токен | Правила групп Authentik → команды/root |
+| `GET /platform/policy?scope=&id=` | root или admin области | Собственная политика области (без наследования); `exists:false`, если её нет |
+| `PUT /platform/policy` `{policy,scope?,id?,expected_version?}` | root или admin области | Опубликовать новую неизменяемую версию; конфликт версии — `409` |
+| `GET /platform/policy/versions?scope=&id=&limit=` | root или admin области | История версий, новые сначала |
+| `GET /policy/extraction` | любой токен со scope `read` | Эффективная политика текущего store (профиль → команда для team-store) |
 
 Маршруты `/platform/accounts*`, `/platform/auth/events` и
 `/platform/group-map*` — root-only и **не принимают браузерную сессию**: без
@@ -295,6 +299,17 @@ token_role, teams}`. Работает с любым действующим то�
 (`is_root=true`) — доступ. `platform_account.is_root` — свойство аккаунта, а
 не токен; root-аккаунт не даёт доступа к этому API через сессию. Полные
 контракты, коды и ограничения — [auth.md](auth.md) и [api.md](api.md).
+
+Политики извлечения (`/platform/policy*`, `/policy/extraction`) — этап 7.
+`PUT` создаёт новую версию, старые версии остаются в истории; `expected_version`
+даёт оптимистичную блокировку (`409` при расхождении). `admin` тенанта управляет
+только своим тенантом; участник команды с ролью `admin` в команде и scope
+`admin` — политикой этой команды; профиль — только своей политикой. Root может
+управлять любой областью. Политика тенанта не наследуется командами и
+профилями, а профильная политика переопределяет командную целиком; отключённая
+политика не откатывается к родительской. Эффективную политику можно прочитать
+read-токеном только для своего store. Формат, лимиты, примеры и модель угроз —
+в [policies.md](policies.md).
 
 Пример:
 
@@ -323,7 +338,10 @@ Python SDK предоставляет методы `whoami()`, `list_tenants()`,
 методы команд/профилей `list_teams()`, `create_team()`, `get_team()`,
 `update_team()`, `list_profiles()`, `create_profile()`, `update_profile()`,
 `list_team_members()`, `add_team_member()`, `update_team_member()`,
-`remove_team_member()`; в JavaScript — `camelCase`-аналоги и snake_case-алиасы.
+`remove_team_member()`, а также `get_extraction_policy()`,
+`get_platform_policy()`, `list_platform_policy_versions()` и
+`put_platform_policy()`; в JavaScript — `camelCase`-аналоги и
+snake_case-алиасы.
 Конструктор клиента принимает `team`; MCP/hook/CLI читают `ANAMNESIS_TEAM`. См.
 [`sdk/README.md`](../sdk/README.md) и [teamwork.md](teamwork.md).
 
@@ -351,6 +369,13 @@ Python SDK предоставляет методы `whoami()`, `list_tenants()`,
   скора и пул кандидатов. По умолчанию выключен; подробности —
   [retrieval.md](retrieval.md#затухание-по-обращениям-этап-6) и
   [ops.md](ops.md).
+- Этап 7 добавляет control-plane таблицу `platform_policy` с неизменяемыми
+  версиями политик и в `facts` каждого store поля `category`, `policy_version`,
+  `policy_ref` (SQLite — аддитивная миграция при старте, PostgreSQL — схема v7
+  для `public` и всех `tenant_*`). Политика применяется к извлечению
+  (`session_ingest`, LLM intake, Dream), но не к ручной записи и не является
+  ACL; категория — отдельная ось рядом с `topic`/`kind`. Подробности —
+  [policies.md](policies.md), [storage.md](storage.md) и [postgres.md](postgres.md).
 - **Нет переноса существующих данных в нового тенанта** автоматически. Чтобы
   завести отдельного тенанта для старой инсталляции, сделайте новый экземпляр
   с его БД/схемой default либо перенесите данные отдельным скриптом. Создание
@@ -394,3 +419,7 @@ Python SDK предоставляет методы `whoami()`, `list_tenants()`,
 SQLite-миграция), `tests/test_postgres_backend.py::test_pg_schema_v5_work_tables_indexes_and_migration`
 (одноразовая БД PostgreSQL), а также в тестах MCP и SDK
 (`tests/test_mcp_new_tools.py`, `tests/test_sdk.py`, `sdk/javascript/test.mjs`).
+Этап 7 проверяется в `tests/test_extraction_policy.py`,
+`tests/test_policy_apply.py`,
+`tests/test_postgres_backend.py::test_pg_schema_v7_policy_columns_and_migration`,
+а методы SDK — в `tests/test_sdk.py` и `sdk/javascript/test.mjs`.

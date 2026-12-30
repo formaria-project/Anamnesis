@@ -39,6 +39,10 @@ CREATE TABLE facts(
   source_line INTEGER,        -- строка начала чанка, 1-based
   episode_id TEXT,            -- сессия или документ целиком
   source_hash TEXT,           -- хеш версии файла-источника
+  category TEXT NOT NULL DEFAULT '',  -- этап 7: категория ('' = не задана)
+  policy_version INTEGER NOT NULL DEFAULT 0 CHECK(policy_version >= 0),
+                              -- этап 7: версия политики (0 = без политики)
+  policy_ref TEXT NOT NULL DEFAULT '', -- этап 7: tenant|team|profile:<slug>
   archived_at TEXT NOT NULL DEFAULT ''  -- когда запись убрана в архив ('' = активна)
 );
 CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text, source_path)
@@ -50,6 +54,7 @@ CREATE INDEX ix_facts_episode_scope ON facts(episode_id);
 CREATE INDEX ix_facts_created ON facts(created_at);
 CREATE INDEX ix_facts_priority ON facts(priority DESC);
 CREATE INDEX ix_facts_archived ON facts(archived_at);
+CREATE INDEX ix_facts_category ON facts(category) WHERE category <> '';
 
 -- Нормализованный metadata: одна строка на (факт, ключ). Значение — (тип,
 -- канонический текст): s — строка, n — число, b — boolean, z — null.
@@ -117,6 +122,25 @@ UTC-текст ISO с `+00:00`, в PostgreSQL — `TIMESTAMPTZ`. Пусто/`NUL
 не пишут. При точном слиянии дублей счётчики суммируются, а `last_used_at`
 берётся более поздний. История версий и провенанс отдают эти поля как
 остальные счётчики, а не как содержимое версии.
+
+**`category`, `policy_version`, `policy_ref` — разметка и провенанс политики
+(этап 7).** `category` — отдельная от `topic`/`kind` ось категории; пустая
+строка означает «не задана». Формат `^[a-z0-9][a-z0-9_.-]{0,31}$` проверяется
+API (невалидное значение — `422`), но категория не входит в ключ
+дедупликации и не обязана быть объявлена в текущей политике: ручной
+`POST /remember`, `/ingest` и старые записи политику не применяют.
+`policy_version` (целое ≥ 0) и `policy_ref` (`tenant:<slug>`,
+`team:<slug>`, `profile:<slug>`) фиксируют, под какой **версией** политики
+появилась запись; `0` и `''` — без политики. Неполная пара (версия без
+валидной ссылки или ссылка без версии) при записи обнуляется. Старые записи
+получают `''`/`0`/`''` без backfill.
+Дубли, конфликты и слияния дозаполняют только пустые поля и не затирают уже
+заполненные; в истории версий поля наследуются от предыдущей версии, если
+новая их не задала. Смена политики не переписывает прошлые записи; см.
+[policies.md](policies.md).
+
+Индекс `ix_facts_category` — частичный (`WHERE category <> ''`) в обоих
+бэкендах; его использует фильтр `category=` в `/recall` и `/memories`.
 
 **`topic` — тоже часть идентичности.** Exact-, `sha`- и near-dup проверки
 идут только внутри текущего store, `topic` и `kind`. Одинаковый или похожий
@@ -434,18 +458,27 @@ CHECK `jsonb_typeof(metadata) = 'object'` или `NULL`, таблицу `fact_me
 членства получают `'manual'`. Миграция 5 (`_pg_migrate_schema_v5`, этап 4)
 создаёт `work_*` из `_PG_WORK_TABLES` и
 `_PG_WORK_INDEXES`; она аддитивна, данные не меняет, а таблицы/индексы
-создаются через `IF NOT EXISTS`. Миграция 6 (`_pg_migrate_schema_v6`, текущая
-`PG_SCHEMA_VERSION = 6`, этап 6) добавляет `facts.use_count INTEGER NOT NULL
+создаются через `IF NOT EXISTS`. Миграция 6 (`_pg_migrate_schema_v6`, этап 6)
+добавляет `facts.use_count INTEGER NOT NULL
 DEFAULT 0`, `facts.last_used_at TEXT NOT NULL DEFAULT ''` и CHECK
 `facts_use_count_chk (use_count >= 0)` через `NOT VALID` + `VALIDATE`; старые
-записи получают `0`/`''` без backfill, шаг идемпотентен. Подробности — в
-[postgres.md](postgres.md) и [ops.md](ops.md). SQLite добавляет
+записи получают `0`/`''` без backfill, шаг идемпотентен. Миграция 7
+(`_pg_migrate_schema_v7`, текущая `PG_SCHEMA_VERSION = 7`, этап 7) добавляет
+`facts.category TEXT NOT NULL DEFAULT ''`, `facts.policy_version INTEGER NOT
+NULL DEFAULT 0` с CHECK `facts_policy_version_chk (policy_version >= 0)` и
+`facts.policy_ref TEXT NOT NULL DEFAULT ''`, частичный индекс
+`ix_facts_category`, таблицу `platform_policy` и индекс
+`ix_platform_policy_scope`; старые записи не переписываются, шаг идемпотентен.
+Подробности — в [postgres.md](postgres.md), [policies.md](policies.md) и
+[ops.md](ops.md). SQLite добавляет
 `occurred_at`, `agent_id`, `metadata`, `use_count` и `last_used_at` в
 `_migrate()` (`ALTER TABLE` +
 `CREATE INDEX IF NOT EXISTS`); этап 3 добавляет туда же
 `platform_member.source` (только если колонки ещё нет); таблицы `work_*`
 этапа 4 попадают в SQLite из `SCHEMA` при `init_db()`, без шагов в
-`_migrate()`. Все миграции обязаны оставаться
+`_migrate()`. Этап 7 добавляет в `_migrate()` колонки `category`,
+`policy_version`, `policy_ref` и индекс `ix_facts_category` после проверки
+наличия колонок (таблица `platform_policy` приходит из `SCHEMA`). Все миграции обязаны оставаться
 идемпотентными: SQLite
 проверяет колонки и индексы, PostgreSQL — фактический тип, наличие
 ограничений и запись версии.
@@ -593,6 +626,14 @@ Control-plane (только default):
   role, scopes, created_at, last_used_at, expires_at, revoked_at)` — sha256
   сырого `ana_`-токена; сам токен не хранится. `scopes` — CSV-подмножество
   роли, пусто = скоупы роли. `revoked_at` — мягкий отзыв.
+- `platform_policy(id, scope_kind, scope_id, version, policy, created_at,
+  updated_by)` — неизменяемые версии политик извлечения (этап 7):
+  `scope_kind` ∈ `tenant|team|profile`, `version > 0`,
+  `UNIQUE(scope_kind, scope_id, version)`, `policy` — канонический JSON
+  документа, `updated_by` — кто опубликовал. Версии только добавляются;
+  индекс `ix_platform_policy_scope(scope_kind, scope_id, version DESC)`.
+  Как и другие `platform_*`, таблица создаётся в тенантных SQLite-файлах и
+  схемах PostgreSQL пустой копией, но читается только из default/`public`.
 
 В именованном тенанте все таблицы памяти/графа/LLM/кода — свои. SQLite:
 `TENANT_DIR/<slug>.db` (по умолчанию `tenants/` рядом с `ANAMNESIS_DB`);

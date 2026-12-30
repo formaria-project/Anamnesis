@@ -206,6 +206,10 @@ try {
 | `add_team_member(team, profile, role="reader")` | `addTeamMember(team, profile, role = "reader")` | `POST /platform/teams/{team}/members` |
 | `update_team_member(team, profile, role)` | `updateTeamMember(team, profile, role)` | `PATCH /platform/teams/{team}/members/{profile}` |
 | `remove_team_member(team, profile)` | `removeTeamMember(team, profile)` | `DELETE /platform/teams/{team}/members/{profile}` |
+| `get_extraction_policy()` | `getExtractionPolicy()` / `get_extraction_policy()` | `GET /policy/extraction` |
+| `get_platform_policy(scope="", id="")` | `getPlatformPolicy(scopeOrOptions, id)` / `get_platform_policy(...)` | `GET /platform/policy` |
+| `list_platform_policy_versions(scope="", id="", limit=50)` | `listPlatformPolicyVersions(options = {})` / `list_platform_policy_versions(...)` | `GET /platform/policy/versions` |
+| `put_platform_policy(policy, scope="", id="", expected_version=None)` | `putPlatformPolicy(policy, { scope, id, expectedVersion })` / `put_platform_policy(...)` | `PUT /platform/policy` |
 | `profile_slot_get(topic, sub_topic)` | `profileSlotGet(topic, subTopic)` | `GET /profile/slot` |
 | `profile_slot_set(topic, sub_topic, value, kind=None, confidence=None, source=None, source_fact_id=None)` | `profileSlotSet(topic, subTopic, value, { kind, confidence, source, sourceFactId })` | `POST /profile/slot` |
 | `profile_slot_delete(topic, sub_topic)` | `profileSlotDelete(topic, subTopic)` | `DELETE /profile/slot` |
@@ -235,6 +239,15 @@ try {
 `source_path`, `source_line`, `episode_id`, `occurred_at` и др. (значения
 `None`/`null` опускаются). `remember_bulk` принимает готовый список словарей и
 не дополняет их значениями по умолчанию — это делает сервер.
+
+Через те же `**extra`/`...extra` (и в словарях `remember_bulk`/`rememberBulk`)
+передаются поля этапа 7: `category`, `policy_version`, `policy_ref`. Сервер
+проверяет формат категории и пару провенанса, но политику к ручной записи не
+применяет. Методы политик работают через admin-токен области (кроме
+`get_extraction_policy`, которому достаточно read); JS-формы
+`getPlatformPolicy({ scope, id })`, `putPlatformPolicy(policy, { scope, id,
+expectedVersion })` и snake_case-алиасы возвращают JSON API как есть. Формат
+документа и права — в [docs/policies.md](../docs/policies.md).
 
 `recall(..., **params)` / `recall(query, { ...params })` передают параметры
 `/recall` как есть, включая временную основу `time_basis`, опорную дату

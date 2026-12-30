@@ -73,6 +73,8 @@ API-токенах; см. раздел «Вход в веб-консоль». AP
 | GET/POST/PATCH/DELETE | `/platform/accounts*` | root-токен: аккаунты, identity, сброс пароля, сессии |
 | GET | `/platform/auth/events` | root-токен: аудит входов и административных действий |
 | GET/POST/PATCH/DELETE | `/platform/group-map*` | root-токен: правила групп Authentik -> команды/root |
+| GET/PUT | `/platform/policy`, `/platform/policy/versions` | политики извлечения этапа 7: собственная политика области, публикация версии, история версий — [policies.md](policies.md) |
+| GET | `/policy/extraction` | эффективная политика извлечения текущего store (read-скоуп) |
 
 ## GET /health
 
@@ -159,6 +161,9 @@ curl -s -X POST localhost:8090/remember \
 | `expires_at` | ISO-8601 | — | явная дата истечения срока, перебивает `ttl_days` |
 | `review_after` | ISO-8601 | по `kind` | когда показать запись на ревью |
 | `occurred_at` | строка или `null` | — | когда произошло событие, а не когда запись попала в память: `YYYY-MM-DD` (полночь UTC) или timestamp с `Z`/смещением; пусто — неизвестно |
+| `category` | str, ≤64 | `""` | категория этапа 7: после нормализации `^[a-z0-9][a-z0-9_.-]{0,31}$`; невалидная — `422`; это не ACL и не `topic` |
+| `policy_version` | int 0…1000000 | `0` | версия политики, под которой появилась запись; `0` — без политики |
+| `policy_ref` | str, ≤128 | `""` | ссылка на политику `tenant\|team\|profile:<slug>`; невалидная строка отбрасывается, а пара без второй части обнуляется |
 
 TTL по умолчанию ставится только для «состояний мира»: `config`/`preference` —
 90 дней, `decision`/`discovery`/`pattern` — 180, `architecture`/`bugfix`/`policy` —
@@ -174,6 +179,15 @@ TTL по умолчанию ставится только для «состоя�
 `sha-duplicate` и объединение дозаполняют только пустую дату события и не
 затирают уже известную. У записей, созданных до появления поля, оно остаётся
 `NULL` (backfill не делается).
+
+`category`, `policy_version` и `policy_ref` — разметка и провенанс политики,
+отдельные от `topic`/`kind` и от провенанса источника. Ручной `/remember`
+**не применяет** `include`/`exclude` и не сверяет категорию со списком
+объявленных; сервер проверяет только формат. `policy_version` без валидной
+`policy_ref` (и наоборот) при записи обнуляет пару. Повторная запись,
+дубликаты и слияния дозаполняют только пустые поля и не перезаписывают
+заполненные; смена политики прошлые записи не меняет. Подробно —
+[policies.md](policies.md).
 
 ### Область и metadata
 
@@ -305,6 +319,8 @@ near-dup-поиск, семантическая консолидация и `ON 
 | `agent_id` | `""` | Логическая область агента (slug); пусто — не задана |
 | `metadata` | `null` | Плоский JSON-объект скаляров; те же ограничения и `422`, что у `/remember` |
 | `occurred_at` | `null` | Время события, как в `/remember`: дата или timestamp с зоной; пусто — неизвестно, не «сейчас» |
+| `category` | `""` | Категория: тот же формат, что у `/remember`; невалидная — `422` |
+| `policy_version`, `policy_ref` | `0`, `""` | Провенанс политики: версия и ссылка `tenant\|team\|profile:<slug>`; неполная/невалидная пара обнуляется |
 
 Ответ:
 
@@ -330,6 +346,12 @@ near-dup-поиск, семантическая консолидация и `ON 
 прежние. Формат и ограничения те же, что в [«Область и metadata»](#область-и-metadata)
 у `/remember`: область не меняет правила дублирования, а при повторной записи
 дозаполняет только пустые поля.
+
+`category`, `policy_version` и `policy_ref` в `/ingest` — такая же разметка и
+провенанс, как у `/remember`; очередь политику не применяет и категорию со
+списком не сверяет. Воркер переносит поля через `RememberIn`, поэтому
+невалидная категория отклоняется (`422` на входе), а неполная пара версии и
+ссылки обнуляется. Повторная запись дозаполняет только пустые поля.
 
 ## GET /recall
 
@@ -368,6 +390,7 @@ near-dup-поиск, семантическая консолидация и `ON 
 | `kind` | — | ≤128 | точное совпадение `kind`; явный `kind` включает следовые kind (`reasoning`, `tool`, `trace`) даже без `traces=true` |
 | `tags` | — | | теги через запятую и/или повторяемые параметры; должны совпасть **все** теги; тег ≤64 символов без пробелов, до 32 тегов |
 | `source` | — | ≤200 | точное совпадение `source` |
+| `category` | — | | точное совпадение категории этапа 7; пусто — без фильтра; невалидная категория → `422` |
 | `created_from` | — | ISO-8601 | нижняя граница по `created_at`, включительно; дата — полночь UTC |
 | `created_to` | — | ISO-8601 | верхняя граница по `created_at`; дата `YYYY-MM-DD` покрывает весь день UTC, timestamp включителен |
 | `metadata.<key>` | — | | равенство скалярному значению metadata; ключ и значение проверяются, см. [«Области памяти и фильтры»](#области-памяти-и-фильтры) |
@@ -415,6 +438,7 @@ near-dup-поиск, семантическая консолидация и `ON 
      "source": "skills-index", "source_path": "C:/skills/fdm-design-engineer/SKILL.md",
      "source_line": 42, "episode_id": "skill:fdm-design-engineer",
      "agent_id": "planner", "metadata": {"env": "prod", "n": 5},
+     "category": "settings", "policy_version": 2, "policy_ref": "tenant:default",
      "stale": false, "verified_at": "2026-11-28T10:00:00+00:00",
      "archived_at": "", "occurred_at": "2026-11-04T09:12:00+00:00",
      "duplicate_count": 2, "revision_count": 1,
@@ -518,13 +542,16 @@ near-dup-поиск, семантическая консолидация и `ON 
 
 ### Области памяти и фильтры
 
-Фильтры `agent_id`, `episode_id`, `kind`, `tags`, `source`, `created_from`,
-`created_to`, `occurred_from`, `occurred_to` и `metadata.<key>` сужают выдачу
+Фильтры `agent_id`, `episode_id`, `kind`, `tags`, `source`, `category`,
+`created_from`, `created_to`, `occurred_from`, `occurred_to` и `metadata.<key>`
+сужают выдачу
 `/recall`; они необязательны и комбинируются как AND. Точные поля (`agent_id`,
-`episode_id`, `kind`, `source`) сравниваются на равенство. `tags` принимает
+`episode_id`, `kind`, `source`, `category`) сравниваются на равенство. `tags` принимает
 повторяемые параметры и/или строку через запятую; должны совпасть **все**
 указанные теги; тег — до 64 символов без пробелов, тегов не больше 32.
-Невалидный slug, дата, тег или metadata дают `422`.
+Невалидный slug, дата, тег, категория или metadata дают `422`. `category` —
+отдельная ось разметки, а не ACL и не часть ключа дублирования; пустое
+значение фильтр не задаёт.
 
 `created_from`/`created_to` фильтруют по `created_at`, а
 `occurred_from`/`occurred_to` — только по явному `occurred_at` (старые записи
@@ -713,7 +740,7 @@ Read-only инспектор содержимого выбранного store: 
 |---|---|---|
 | `limit` | 20 | размер страницы, 1…200 |
 | `cursor` | `""` | непрозрачная строка из `next_cursor` предыдущей страницы; невалидный или неположительный курсор → `400` `"invalid cursor"` |
-| `agent_id`, `episode_id`, `kind`, `tags`, `source` | — | те же whitelisted-фильтры, что у `/recall`: точные `agent_id`/`episode_id`/`kind`/`source`, все теги в `tags` (повторяемые или через запятую) |
+| `agent_id`, `episode_id`, `kind`, `tags`, `source`, `category` | — | те же whitelisted-фильтры, что у `/recall`: точные `agent_id`/`episode_id`/`kind`/`source`/`category`, все теги в `tags` (повторяемые или через запятую) |
 | `created_from`, `created_to`, `occurred_from`, `occurred_to` | — | те же диапазоны дат, что у `/recall`; `occurred_*` только по явному `occurred_at`, дата в `*_to` покрывает весь день UTC |
 | `metadata.<key>=<value>` | — | равенство скалярному значению metadata; разбор и ошибки `422` — как у `/recall` |
 | `include_superseded` | false | вернуть и погашенные записи (`invalid_at`, `superseded_by`) |
@@ -732,7 +759,7 @@ kind (`reasoning`, `tool`, `trace`) в списке **не скрываются*
 предыдущей страницы. `next_cursor` пуст (`""`) на последней странице; в
 остальных случаях передайте его в `cursor`, чтобы получить следующую.
 `count` — размер **этой** страницы (`len(items)`), а не общее число совпадений.
-Невалидные фильтры (slug, дата, тег, `metadata.*`) дают `422`.
+Невалидные фильтры (slug, дата, тег, категория, `metadata.*`) дают `422`.
 
 ```bash
 # первая страница
@@ -764,7 +791,9 @@ curl -s -G "$ANAMNESIS_URL/memories" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
      "verified_at": "2026-12-30T10:00:00+00:00", "duplicate_count": 0,
      "revision_count": 0, "ent_at": "", "source_path": "", "source_line": 0,
      "episode_id": "session-42", "agent_id": "planner",
-     "metadata": {"env": "prod", "n": 5}, "source_hash": "", "archived_at": ""},
+     "metadata": {"env": "prod", "n": 5},
+     "category": "constraint", "policy_version": 2, "policy_ref": "team:t_ops",
+     "source_hash": "", "archived_at": ""},
     {"id": 9137, "topic": "print/petg", "kind": "settings",
      "text": "PETG печатать: сопло 240, стол 80", "tags": "", "source": "manual",
      "pinned": false, "priority": 65, "created_at": "2026-12-29T09:00:00+00:00",
@@ -775,7 +804,8 @@ curl -s -G "$ANAMNESIS_URL/memories" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
      "review_after": "2027-02-25T09:00:00+00:00", "verified_at": "2026-12-29T09:00:00+00:00",
      "duplicate_count": 0, "revision_count": 0, "ent_at": "",
      "source_path": "", "source_line": 0, "episode_id": "", "agent_id": null,
-     "metadata": null, "source_hash": "", "archived_at": ""}
+     "metadata": null, "category": "", "policy_version": 0, "policy_ref": "",
+     "source_hash": "", "archived_at": ""}
   ],
   "next_cursor": "eyJ2IjoxLCJpZCI6OTEzN30"
 }
@@ -784,10 +814,11 @@ curl -s -G "$ANAMNESIS_URL/memories" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
 `items` содержат полный сохранённый текст (без `cropped`/`max_chars`) и
 служебные поля записи: `source_path`, `source_line`, `episode_id`, `agent_id`,
 `metadata`, `archived_at`, `occurred_at`, `hits`, `use_count`, `last_used_at`,
-`duplicate_count`,
+`category`, `policy_version`, `policy_ref`, `duplicate_count`,
 `revision_count`, `ent_at` и т. д. Полей ранжирования (`score`, `layer`,
 `age_days`, `temporal`, `ent`, `graph_hops`) здесь нет. Старые записи
-возвращаются с `agent_id: null` и `metadata: null`.
+возвращаются с `agent_id: null`, `metadata: null`, `category: ""`,
+`policy_version: 0` и `policy_ref: ""`.
 
 ## POST /recall_hook
 
@@ -1040,7 +1071,9 @@ LLM-консолидации): линия тогда ветвится, но `chi
 
 `versions` идут от старой версии к новой (`order: "oldest_first"`). В каждой
 есть полный `text`, `topic`, `kind`, даты, провенанс, `revision_count` и другие
-поля `facts`, включая `occurred_at` (пусто/`null` — время события неизвестно);
+поля `facts`, включая `occurred_at` (пусто/`null` — время события неизвестно),
+`category`, `policy_version` и `policy_ref` (разметка и провенанс политики
+этапа 7); пустая новая версия наследует их от предыдущей;
 `parents` — id заменённых предшественников, `children` — id заменивших версий.
 `state`:
 
@@ -1327,6 +1360,17 @@ ADD/UPDATE/DELETE/NOOP, Dream и гарантии — [graph-llm.md](graph-llm.m
 `target_ids` из кандидатов и `confidence >= ANAMNESIS_LLM_MIN_CONF`.
 Dream создаёт выводы только с ≥2 свидетельствами и не переписывает старые
 факты; конфликты от LLM всегда остаются открытыми для решения человеком.
+
+При действующей политике извлечения store (этап 7) intake и Dream применяют её
+автоматически: `include`/`exclude` и лимиты, доверенный блок в system,
+категория только из объявленного списка и запись `category`/провенанса в
+пустые поля новой записи. В ответах появляются `policy_version`, `policy_ref`,
+`policy_decisions` (у intake также `category`); отклонённые элементы видны как
+`skip_new_fact`, `candidate_excluded`, `fact_excluded`, `category_rejected`,
+`insight_rejected`. Без политики или при `enabled:false` прежние промпты и
+решения сохраняются. Ранние отказы до выбора политики (например, «факт не
+найден» или «нет темы с двумя фактами») остаются краткими. Полное поведение —
+[graph-llm.md](graph-llm.md) и [policies.md](policies.md).
 
 ## GET /stale
 
@@ -2025,6 +2069,10 @@ sha256; открытый токен возвращается один раз п�
 | `POST /platform/teams/{team}/members` | root или team-admin | `{profile,role?:reader|editor|admin}` | `{ok,team,profile,role,...}`; `409` если уже участник |
 | `PATCH /platform/teams/{team}/members/{profile}` | root или team-admin | `{role}` | Обновлённое членство |
 | `DELETE /platform/teams/{team}/members/{profile}` | root или team-admin | — | `{ok,team,profile,deleted:true}`; профиль и его store остаются |
+| `GET /platform/policy` | root или admin области | `scope?`, `id?` | Собственная политика области (без наследования): `{ok,scope,id,scope_id,store,ref,exists,version,created_at,updated_by,policy}` |
+| `PUT /platform/policy` | root или admin области | `{policy, scope?, id?, expected_version?}` | Новая неизменяемая версия; `409` при конфликте `expected_version` |
+| `GET /platform/policy/versions` | root или admin области | `scope?`, `id?`, `limit=50` (1…500) | `{ok,scope,id,scope_id,store,ref,total,items:[{version,created_at,updated_by,policy}]}`; новые сначала |
+| `GET /policy/extraction` | любой токен со scope `read` | — | Эффективная политика текущего store: `{ok,applied,scope,id,scope_id,store,ref,version,created_at,updated_by,policy,reason}` |
 
 - `scopes` — непустое подмножество скоупов роли; `expires_at` — ISO-8601 в
   будущем; роль можно сузить только вниз. Неизвестный `ana_`, отозванный,
@@ -2055,6 +2103,43 @@ sha256; открытый токен возвращается один раз п�
   лидер (advisory lock в PostgreSQL, lock-файл в SQLite), остальные ждут и
   подхватывают роль после его ухода. Коннекторы/SDK см.
   [sdk/README.md](../sdk/README.md).
+
+**Политики извлечения (этап 7).** Подробный контракт, формат документа,
+примеры и модель угроз — в [policies.md](policies.md). `GET /platform/policy`,
+`PUT /platform/policy` и `GET /platform/policy/versions` требуют scope `admin`; root
+управляет любой областью, admin тенанта — своим тенантом, team-admin
+участник — своей командой, владелец профиля — своим профилем (и root — всеми).
+Для токена без явных `scope`/`id` область берётся из текущего store: `t_<team>`
+→ команда, `u_<profile>` → профиль, иначе тенант. В API `id` — короткий slug
+(`support`, `alice`, `default`), в ссылке провенанса и ответе `ref` —
+физический store (`team:t_support`, `profile:u_alice`, `tenant:default`).
+
+`GET /platform/policy` возвращает только собственную политику области: если её
+нет, `exists:false`, `version:0` и документ по умолчанию (`enabled:true`,
+пустые `include`/`exclude` и категории), но `applied` не выставляется — это не
+эффективная политика. `PUT` нормализует документ и добавляет версию
+`version+1`; старые версии остаются в `/platform/policy/versions`. Пустой
+`policy:{}` — валидная политика по умолчанию. `expected_version` сверяется с
+текущей максимальной версией области (`0` — политики ещё нет); несовпадение —
+`409` (в том числе при параллельной записи). Предельный размер документа —
+32768 байт. Неизвестные поля документа, неверные типы/диапазоны и нарушение
+лимитов — `400`; неизвестная область — `404`, чужая область или нехватка
+`admin` — `403`; невалидные `scope`/`id`, отсутствующий `id` или запрос
+политики для store команды/профиля под видом тенанта — `400`; неверные
+типы/границы query или лишние поля верхнего уровня `PUT` — `422`.
+
+`GET /policy/extraction` — единственный policy-маршрут для `read`-токена; он
+сам выбирает store по токену и `X-Context-Team`, чужой store выбрать нельзя.
+Наследование: в контексте команды (`t_<team>`) сначала ищется политика
+профиля участника, затем команды; для `u_<profile>` — только профильная, для
+тенанта — только тенантная. Тенантная политика не наследуется командами и
+профилями. Найденная, но отключённая (`enabled:false`) политика **не**
+откатывается к родительской: `applied:false`, `reason:"disabled"` (у неё всё
+равно есть `version`/`ref` и сам документ). Если политики нет совсем —
+`applied:false`, `policy:null`, `ref:""`, `version:0`, `reason:"no_policy"`.
+Публикация политики не меняет существующие факты; ручной `/remember` и
+`/ingest` её не применяют. В LLM intake/Dream политика действует автоматически
+при наличии `applied:true` (см. раздел «LLM-консолидация»).
 
 ## Задачи, сессии и журнал процесса (этап 4)
 

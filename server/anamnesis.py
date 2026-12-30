@@ -37,6 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 import auth
 import auth_oidc
+import extraction_policy as extract_policy
 import work
 from auth_oidc import OidcError
 from llm_consolidator import (
@@ -280,6 +281,12 @@ CREATE TABLE IF NOT EXISTS facts(
   -- Хеш версии источника: правка файла приносит новый, старые чанки гаснут,
   -- а не удаляются. Пусто — версия источника неизвестна (ручная запись, чат).
   source_hash TEXT NOT NULL DEFAULT '',
+  -- Политики извлечения (этап 7). Категория — отдельная ось, kind и topic
+  -- не переписываются. policy_version/policy_ref фиксируют, под какой
+  -- версией политики администратора появилась запись; 0 и '' — без политики.
+  category TEXT NOT NULL DEFAULT '',
+  policy_version INTEGER NOT NULL DEFAULT 0 CHECK(policy_version >= 0),
+  policy_ref TEXT NOT NULL DEFAULT '',
   -- Обратимый архив: пусто — запись активна, непустая метка (ISO-время) —
   -- запись скрыта из обычной выдачи, но остаётся в базе до /restore или
   -- жёсткого /forget. Архивная запись не участвует в дедупликации.
@@ -578,6 +585,20 @@ CREATE INDEX IF NOT EXISTS ix_platform_member_team
   ON platform_member(team_slug, id);
 CREATE INDEX IF NOT EXISTS ix_platform_member_profile
   ON platform_member(profile_slug, team_slug);
+-- Политики извлечения (этап 7): каждая строка — неизменяемая версия
+-- политики для области tenant/team/profile. Читается только default.
+CREATE TABLE IF NOT EXISTS platform_policy(
+  id INTEGER PRIMARY KEY,
+  scope_kind TEXT NOT NULL CHECK(scope_kind IN ('tenant','team','profile')),
+  scope_id TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK(version > 0),
+  policy TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_by TEXT NOT NULL DEFAULT '',
+  UNIQUE(scope_kind, scope_id, version)
+);
+CREATE INDEX IF NOT EXISTS ix_platform_policy_scope
+  ON platform_policy(scope_kind, scope_id, version DESC);
 -- Учётные записи людей, внешние/локальные identity и серверные сессии для
 -- браузерной консоли (/ui). API-токены продолжают работать как раньше.
 -- Эти таблицы читаются только из default-хранилища (control plane).
@@ -1341,6 +1362,7 @@ def _tags_norm(value) -> list[str]:
 
 
 def _parse_fact_filters(*, agent_id="", episode_id="", kind="", tags=None,
+                        category="",
                         source="", created_from="", created_to="",
                         occurred_from="", occurred_to="",
                         metadata_pairs=()) -> dict:
@@ -1358,6 +1380,10 @@ def _parse_fact_filters(*, agent_id="", episode_id="", kind="", tags=None,
     out["kind"] = k or None
     try:
         out["tags"] = _tags_norm(tags)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        out["category"] = extract_policy.normalize_category_name(category) or None
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     src = "" if source is None else str(source).strip()
@@ -1388,7 +1414,7 @@ def _parse_fact_filters(*, agent_id="", episode_id="", kind="", tags=None,
 def _filters_active(flt: dict) -> bool:
     return any((
         flt.get("agent_id"), flt.get("episode_id"), flt.get("kind"),
-        flt.get("tags"), flt.get("source"),
+        flt.get("tags"), flt.get("category"), flt.get("source"),
         flt.get("created_from"), flt.get("created_to"),
         flt.get("occurred_from"), flt.get("occurred_to"),
         flt.get("metadata"),
@@ -1413,6 +1439,9 @@ def _filter_sql_parts(flt: dict, alias: str = "") -> tuple[list[str], list]:
     if flt.get("kind"):
         conds.append(f"{p}kind = ?")
         params.append(flt["kind"])
+    if flt.get("category"):
+        conds.append(f"{p}category = ?")
+        params.append(flt["category"])
     if flt.get("source"):
         conds.append(f"{p}source = ?")
         params.append(flt["source"])
@@ -1463,6 +1492,8 @@ def _fact_passes_filters(fact, flt: dict) -> bool:
     if flt.get("episode_id") and (fact.get("episode_id") or "") != flt["episode_id"]:
         return False
     if flt.get("kind") and (fact.get("kind") or "") != flt["kind"]:
+        return False
+    if flt.get("category") and (fact.get("category") or "") != flt["category"]:
         return False
     if flt.get("source") and (fact.get("source") or "") != flt["source"]:
         return False
@@ -1548,6 +1579,9 @@ def _memory_item(row) -> dict:
         "agent_id": f.get("agent_id") or None,
         "metadata": _metadata_db_out(f.get("metadata")),
         "source_hash": f.get("source_hash") or "",
+        "category": f.get("category") or "",
+        "policy_version": int(f.get("policy_version") or 0),
+        "policy_ref": f.get("policy_ref") or "",
         "archived_at": _iso_out(f.get("archived_at")),
     }
 
@@ -2910,6 +2944,19 @@ def _migrate(con: sqlite3.Connection) -> None:
             con.commit()
             cols.add(name)
             LOG.info("миграция — facts.%s (обращения)", name)
+    # Этап 7: категория и провенанс применённой политики. Старые факты
+    # получают пустую категорию и версию 0 — задним числом политику не
+    # приписываем и содержимое не переписываем.
+    for name, ddl in (("category", "TEXT NOT NULL DEFAULT ''"),
+                      ("policy_version", "INTEGER NOT NULL DEFAULT 0"),
+                      ("policy_ref", "TEXT NOT NULL DEFAULT ''")):
+        if name not in cols:
+            con.execute(f"ALTER TABLE facts ADD COLUMN {name} {ddl}")
+            con.commit()
+            cols.add(name)
+            LOG.info("миграция — facts.%s (политика извлечения)", name)
+    con.execute("CREATE INDEX IF NOT EXISTS ix_facts_category ON facts(category) "
+                "WHERE category <> ''")
     # Области памяти этапа 2: agent_id и metadata. Старые записи получают NULL
     # (неизвестно / не задано), backfill не делается. metadata на SQLite —
     # TEXT с JSON-объектом; новый CHECK/триггеры описаны в SCHEMA.
@@ -4297,6 +4344,21 @@ class RememberIn(BaseModel):
     # Пусто/null = область и метаданные не заданы.
     agent_id: str = Field("", max_length=64)
     metadata: dict | None = None
+    # Этап 7: категория — отдельная ось (kind/topic не меняются), а
+    # policy_version/policy_ref — провенанс применённой политики извлечения.
+    category: str = Field("", max_length=64)
+    policy_version: int = Field(0, ge=0, le=1_000_000)
+    policy_ref: str = Field("", max_length=128)
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _check_category(cls, value):
+        return extract_policy.normalize_category_name(value)
+
+    @field_validator("policy_ref", mode="before")
+    @classmethod
+    def _check_policy_ref(cls, value):
+        return extract_policy.valid_policy_ref(value)
 
     @field_validator("occurred_at", mode="before")
     @classmethod
@@ -4838,16 +4900,22 @@ def _fill_provenance(con, fid: int, item: "RememberIn") -> None:
     строку, которых у записи не было (sha-дубль и «duplicate» выходят раньше
     основного INSERT). Затирать известный источник нельзя — только пустые.
     """
-    if not (item.source_path or item.source_line or item.episode_id or item.source_hash):
+    if not (item.source_path or item.source_line or item.episode_id or item.source_hash
+            or item.category or item.policy_version):
         return
     con.execute(
         "UPDATE facts SET "
         "source_path=CASE WHEN source_path='' THEN ? ELSE source_path END, "
         "source_line=CASE WHEN source_line=0 THEN ? ELSE source_line END, "
         "episode_id=CASE WHEN episode_id='' THEN ? ELSE episode_id END, "
-        "source_hash=CASE WHEN source_hash='' THEN ? ELSE source_hash END "
+        "source_hash=CASE WHEN source_hash='' THEN ? ELSE source_hash END, "
+        "category=CASE WHEN category='' THEN ? ELSE category END, "
+        "policy_version=CASE WHEN policy_version=0 THEN ? ELSE policy_version END, "
+        "policy_ref=CASE WHEN policy_ref='' THEN ? ELSE policy_ref END "
         "WHERE id=?",
-        (item.source_path, item.source_line, item.episode_id, item.source_hash, fid),
+        (item.source_path, item.source_line, item.episode_id, item.source_hash,
+         item.category or "", int(item.policy_version or 0),
+         extract_policy.valid_policy_ref(item.policy_ref), fid),
     )
 
 
@@ -4895,6 +4963,16 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
     topic = (item.topic or "general").strip() or "general"
     kind = (item.kind or "fact").strip() or "fact"
     tags = " ".join((item.tags or "").split())
+    try:
+        category = extract_policy.normalize_category_name(item.category)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    policy_ref = extract_policy.valid_policy_ref(item.policy_ref)
+    policy_version = int(item.policy_version or 0)
+    if policy_version <= 0 or not policy_ref:
+        # Провенанс без обеих частей бессмыслен: не позволяем записать
+        # полупустую ссылку или версию без области.
+        policy_version, policy_ref = 0, ""
     prio = _priority_for(kind, item.pinned)
     if item.priority is not None:
         prio = max(PRIORITY_MIN, min(PRIORITY_MAX, int(item.priority)))
@@ -4938,6 +5016,9 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
     ins_source_line = int(item.source_line or 0)
     ins_episode_id = item.episode_id or ""
     ins_source_hash = item.source_hash or ""
+    ins_category = category
+    ins_policy_version = policy_version
+    ins_policy_ref = policy_ref
     ins_occurred_at = occurred_at
     ins_agent_id = agent_id
     ins_metadata = metadata
@@ -5101,6 +5182,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                             "UPDATE facts SET invalid_at=NULL, superseded_by=NULL, "
                             "valid_from=?, revision_count=revision_count+1 "
                             "WHERE id=? AND invalid_at IS NOT NULL", (ts, old_id))
+                        _fill_provenance(con, old_id, item)
                         _apply_area_fill(con, old_id, agent_id, metadata)
                         _bind_hash(con, sha, old_id, kind, ts)
                         con.commit()
@@ -5118,6 +5200,11 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     ins_source_line = ins_source_line or int(old["source_line"] or 0)
                     ins_episode_id = ins_episode_id or (old["episode_id"] or "")
                     ins_source_hash = ins_source_hash or (old["source_hash"] or "")
+                    if not ins_category:
+                        ins_category = old["category"] or ""
+                    if not ins_policy_version:
+                        ins_policy_version = int(old["policy_version"] or 0)
+                        ins_policy_ref = old["policy_ref"] or ""
                     if not ins_agent_id:
                         ins_agent_id = old["agent_id"] or None
                     if ins_metadata is None:
@@ -5150,8 +5237,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "created_at,updated_at,occurred_at,valid_from,expires_at,"
                     "review_after,verified_at,"
                     "source_path,source_line,episode_id,source_hash,"
-                    "agent_id,metadata) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "agent_id,metadata,category,policy_version,policy_ref) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     f"ON CONFLICT{conflict_target} DO UPDATE SET "
                     "tags=excluded.tags, source=excluded.source, "
                     "pinned=CASE WHEN excluded.pinned > facts.pinned "
@@ -5180,6 +5267,14 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     # пришедший текст без хеша не должен стирать известную версию.
                     "source_hash=CASE WHEN excluded.source_hash<>'' "
                     "THEN excluded.source_hash ELSE facts.source_hash END, "
+                    # Категория и провенанс политики, как источник, только
+                    # дозаполняют пустое: повтор не переписывает историю.
+                    "category=CASE WHEN facts.category<>'' "
+                    "THEN facts.category ELSE excluded.category END, "
+                    "policy_version=CASE WHEN facts.policy_version>0 "
+                    "THEN facts.policy_version ELSE excluded.policy_version END, "
+                    "policy_ref=CASE WHEN facts.policy_ref<>'' "
+                    "THEN facts.policy_ref ELSE excluded.policy_ref END, "
                     # Область и metadata, как и occurred_at, только дозаполняют
                     # пустое: повтор из чужой области не переписывает владельца.
                     "agent_id=COALESCE(NULLIF(facts.agent_id,''), "
@@ -5189,9 +5284,10 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     (topic, kind, text, tags, ins_source, 1 if ins_pinned else 0,
                      prio, ts, ts, ins_occurred_at, ts, expires_at or None,
                      review_after or None, ts,
-                     ins_source_path, ins_source_line,
-                     ins_episode_id, ins_source_hash,
-                     ins_agent_id, _metadata_json(ins_metadata), ts),
+                      ins_source_path, ins_source_line,
+                      ins_episode_id, ins_source_hash,
+                      ins_agent_id, _metadata_json(ins_metadata),
+                      ins_category, ins_policy_version, ins_policy_ref, ts),
                 )
                 row = cur.fetchone()
                 fid = row["id"]
@@ -5300,7 +5396,8 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str, topic: str,
                 "SELECT f.id, f.text, f.tags, f.topic, f.priority, f.pinned, "
                 "f.source, f.source_path, f.source_line, f.episode_id, "
                 "f.source_hash, f.duplicate_count, f.occurred_at, "
-                "f.agent_id, f.metadata "
+                "f.agent_id, f.metadata, f.category, f.policy_version, "
+                "f.policy_ref "
                 "FROM fact_search fs "
                 "JOIN facts f ON f.id = fs.fact_id "
                 "WHERE fs.document @@ to_tsquery('simple', ?) AND f.kind = ? "
@@ -5316,7 +5413,8 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str, topic: str,
                 "SELECT f.id, f.text, f.tags, f.topic, f.priority, f.pinned, "
                 "f.source, f.source_path, f.source_line, f.episode_id, "
                 "f.source_hash, f.duplicate_count, f.occurred_at, "
-                "f.agent_id, f.metadata "
+                "f.agent_id, f.metadata, f.category, f.policy_version, "
+                "f.policy_ref "
                 "FROM facts_fts "
                 "JOIN facts f ON f.id = facts_fts.rowid "
                 "WHERE facts_fts MATCH ? AND f.kind = ? AND f.topic = ? "
@@ -5913,13 +6011,16 @@ def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
             return
         out[fid] = {"id": fid, "topic": row["topic"] or "",
                     "kind": row["kind"] or "fact",
-                    "text": _shorten(row["text"] or "", 2000)}
+                    "text": _shorten(row["text"] or "", 2000),
+                    "tags": row["tags"] or "",
+                    "category": row["category"] or ""}
 
     marks = ",".join("?" * len(CONSOLIDATE_KINDS))
     kinds = tuple(sorted(CONSOLIDATE_KINDS))
     topic = fact.get("topic") or ""
     for r in con.execute(
-            f"SELECT id, topic, kind, text FROM facts WHERE invalid_at IS NULL "
+            f"SELECT id, topic, kind, text, tags, category FROM facts "
+            f"WHERE invalid_at IS NULL "
             f"AND source<>'memfs' AND archived_at='' AND kind IN ({marks}) "
             f"AND id<>? AND topic=? "
             f"ORDER BY updated_at DESC, id DESC LIMIT ?",
@@ -5929,20 +6030,22 @@ def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
     # «редкости» и без ограничения одной темой — LLM сам решит, один ли объект.
     try:
         for r in con.execute(
-                "SELECT f.id, f.topic, f.kind, f.text, count(*) shared "
+                "SELECT f.id, f.topic, f.kind, f.text, f.tags, f.category, "
+                "count(*) shared "
                 "FROM fact_entity a JOIN fact_entity b ON b.entity=a.entity "
                 "AND b.fact_id<>a.fact_id JOIN facts f ON f.id=b.fact_id "
                 f"WHERE a.fact_id=? AND f.invalid_at IS NULL AND f.source<>'memfs' "
                 f"AND f.archived_at='' "
                 f"AND f.kind IN ({marks}) "
-                "GROUP BY f.id, f.topic, f.kind, f.text "
+                "GROUP BY f.id, f.topic, f.kind, f.text, f.tags, f.category "
                 "ORDER BY shared DESC, f.id DESC LIMIT ?",
                 (int(fact_id), *kinds, int(limit))):
             add(r, "entity")
     except DB_ERRORS as exc:
         LOG.debug("consolidation candidates by entity skipped: %s", exc)
     for r in con.execute(
-            "SELECT f.id, f.topic, f.kind, f.text FROM fact_link l "
+            "SELECT f.id, f.topic, f.kind, f.text, f.tags, f.category "
+            "FROM fact_link l "
             "JOIN facts f ON f.id=CASE WHEN l.src_id=? THEN l.dst_id ELSE l.src_id END "
             f"WHERE (l.src_id=? OR l.dst_id=?) AND l.invalid_at IS NULL "
             f"AND f.invalid_at IS NULL AND f.source<>'memfs' AND f.archived_at='' "
@@ -5958,7 +6061,8 @@ def _llm_candidates(con: sqlite3.Connection, fact_id: int, fact: dict,
             for cand in _vec_neighbors(
                     con, vec, fact.get("kind") or "fact",
                     limit=max(4, int(limit) // 2), exclude_id=int(fact_id)):
-                r = con.execute("SELECT id, topic, kind, text FROM facts WHERE id=? "
+                r = con.execute("SELECT id, topic, kind, text, tags, category "
+                                "FROM facts WHERE id=? "
                                 "AND invalid_at IS NULL AND source<>'memfs' "
                                 "AND archived_at=''",
                                 (int(cand["id"]),)).fetchone()
@@ -6017,10 +6121,50 @@ async def _llm_consolidate_fact(fact_id: int, dry_run: bool = False) -> dict:
             return {"status": "skipped",
                     "reason": "факт MemFS меняется только через /memfs/*",
                     "applied": False}
+        eff = _effective_extraction_policy()
+        policy = eff.get("policy") if eff.get("applied") else None
+        policy_text = extract_policy.policy_prompt_block(eff) if policy else ""
+        policy_decisions: list[dict] = []
+        allowed, why = extract_policy.policy_allows_text(
+            policy, fact.get("text") or "",
+            topic=fact.get("topic") or "", kind=fact.get("kind") or "",
+            tags=fact.get("tags") or "", category=fact.get("category") or ""
+        ) if policy else (True, "")
+        if not allowed:
+            return {
+                "candidate_ids": [], "dry_run": bool(dry_run),
+                "policy_version": int(eff.get("version") or 0),
+                "policy_ref": str(eff.get("ref") or ""),
+                "policy_decisions": [{"action": "skip_new_fact", "reason": why}],
+                "status": "skipped",
+                "reason": "политика извлечения: " + why,
+                "operation": "NOOP", "effective_operation": "NOOP",
+                "confidence": 0.0, "target_ids": [], "keep_ids": [],
+                "relations": [], "applied": False,
+            }
         candidates = _llm_candidates(con, int(fact_id), fact)
+        if policy:
+            filtered = []
+            for cand in candidates:
+                ok, cwhy = extract_policy.policy_allows_text(
+                    policy, cand.get("text") or "",
+                    topic=cand.get("topic") or "", kind=cand.get("kind") or "",
+                    tags=cand.get("tags") or "",
+                    category=cand.get("category") or "")
+                if ok:
+                    filtered.append(cand)
+                else:
+                    policy_decisions.append({
+                        "action": "candidate_excluded",
+                        "fact_id": int(cand["id"]), "reason": cwhy})
+            candidates = filtered
     finally:
         con.close()
-    base = {"candidate_ids": [c["id"] for c in candidates], "dry_run": bool(dry_run)}
+    base = {"candidate_ids": [c["id"] for c in candidates],
+            "dry_run": bool(dry_run),
+            "policy_version": int(eff.get("version") or 0),
+            "policy_ref": str(eff.get("ref") or ""),
+            "policy_decisions": policy_decisions, "category": ""}
     if not candidates:
         return {**base, "status": "done", "operation": "ADD", "effective_operation": "ADD",
                 "confidence": 0.0, "reason": "кандидатов нет: новая запись остаётся",
@@ -6029,11 +6173,35 @@ async def _llm_consolidate_fact(fact_id: int, dry_run: bool = False) -> dict:
     payload = {"id": int(fact_id), "topic": fact.get("topic") or "",
                "kind": fact.get("kind") or "fact",
                "text": _shorten(fact.get("text") or "", 2000)}
-    raw = await _llm_chat().chat_json(intake_messages(payload, candidates),
+    model_candidates = [{k: c[k] for k in ("id", "topic", "kind", "text")}
+                        for c in candidates]
+    intake_policy_text = policy_text
+    if policy and policy.get("categories"):
+        intake_policy_text += (
+            '\nДля этого ответа добавь в JSON-объект поле "category" — одну '
+            'строку из списка категорий политики; если ни одна не подходит, '
+            'оставь пустую строку.')
+    raw = await _llm_chat().chat_json(
+        intake_messages(payload, model_candidates, intake_policy_text),
                                       max_tokens=1200)
     operation = str(raw.get("operation") or "").strip().upper()
     if operation not in {"ADD", "UPDATE", "DELETE", "NOOP"}:
         raise LLMError("модель вернула неизвестную операцию")
+    chosen_category = ""
+    raw_category = str(raw.get("category") or "").strip().lower()
+    if policy and raw_category:
+        chosen_category, cat_note = extract_policy.choose_category(
+            policy, raw_category)
+        if chosen_category:
+            policy_decisions.append({
+                "action": "category_assigned",
+                "category": chosen_category, "reason": "accepted"})
+        else:
+            policy_decisions.append({
+                "action": "category_rejected",
+                "category": raw_category[:64],
+                "reason": cat_note or "category_invalid"})
+    base["category"] = chosen_category
     confidence = _llm_conf(raw.get("confidence"))
     reason = str(raw.get("reason") or "").strip()[:500]
     valid = {c["id"] for c in candidates}
@@ -6121,10 +6289,26 @@ async def _llm_consolidate_fact(fact_id: int, dry_run: bool = False) -> dict:
                                  rel["confidence"], rel["note"], "llm")
                     applied_relations.append(rel)
             if effective in {"ADD", "UPDATE", "DELETE"}:
+                # Провенанс ставим только новой записи (она остаётся при
+                # ADD/UPDATE), и только в пустые поля: категория и версия,
+                # приехавшие с /remember, не переписываются.
+                if effective in {"ADD", "UPDATE"} and policy:
+                    con.execute(
+                        "UPDATE facts SET "
+                        "category=CASE WHEN category='' THEN ? ELSE category END, "
+                        "policy_version=CASE WHEN policy_version=0 THEN ? "
+                        "ELSE policy_version END, "
+                        "policy_ref=CASE WHEN policy_ref='' THEN ? "
+                        "ELSE policy_ref END WHERE id=?",
+                        (chosen_category, int(eff.get("version") or 0),
+                         str(eff.get("ref") or ""), int(fact_id)))
                 _log_consolidation(
                     con, "llm-" + effective.lower(), int(fact_id),
                     (targets[0] if targets else (keep_ids[0] if keep_ids else None)),
-                    confidence, ("LLM: " + reason)[:500])
+                    confidence,
+                    ("LLM: " + (
+                        f"[policy {base['policy_ref']} v{base['policy_version']}] "
+                        if policy else "") + reason)[:500])
             con.commit()
             return {**base, "status": "done", "operation": operation,
                     "effective_operation": effective,
@@ -6285,7 +6469,8 @@ def _llm_dream_pick(con: sqlite3.Connection) -> dict | None:
     if offset >= total:
         offset = 0
     rows = [dict(r) for r in con.execute(
-        f"SELECT id, topic, kind, text FROM facts WHERE invalid_at IS NULL "
+        f"SELECT id, topic, kind, text, tags, category FROM facts "
+        f"WHERE invalid_at IS NULL "
         f"AND source<>'memfs' AND archived_at='' AND kind IN ({marks}) AND topic=? "
         f"ORDER BY id LIMIT ? OFFSET ?",
         (*kinds, chosen, LLM_DREAM_BATCH, offset))]
@@ -6293,7 +6478,8 @@ def _llm_dream_pick(con: sqlite3.Connection) -> dict | None:
         # Хвост меньше двух фактов — начинаем тему с начала.
         offset = 0
         rows = [dict(r) for r in con.execute(
-            f"SELECT id, topic, kind, text FROM facts WHERE invalid_at IS NULL "
+            f"SELECT id, topic, kind, text, tags, category FROM facts "
+            f"WHERE invalid_at IS NULL "
             f"AND source<>'memfs' AND archived_at='' AND kind IN ({marks}) AND topic=? "
             f"ORDER BY id LIMIT ? OFFSET 0",
             (*kinds, chosen, LLM_DREAM_BATCH))]
@@ -6304,6 +6490,21 @@ def _llm_dream_pick(con: sqlite3.Connection) -> dict | None:
         next_offset = 0
     return {"topic": chosen, "facts": rows, "offset": offset,
             "next_offset": next_offset, "offset_key": okey}
+
+
+def _policy_apply_and_log(items: list[dict], policy: dict,
+                          decisions: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Применить include/exclude/лимиты/категории к выводам Dream и записать решения."""
+    accepted, raw = extract_policy.apply_policy(items, policy)
+    for d in raw:
+        entry = {"action": "insight_" + str(d.get("action") or ""),
+                 "index": int(d.get("index") or 0),
+                 "reason": str(d.get("reason") or ""),
+                 "category": str(d.get("category") or "")}
+        if d.get("note"):
+            entry["note"] = d["note"]
+        decisions.append(entry)
+    return accepted, decisions
 
 
 async def _llm_dream_run(dry_run: bool = False) -> dict:
@@ -6322,13 +6523,52 @@ async def _llm_dream_run(dry_run: bool = False) -> dict:
         return {"status": "skipped", "reason": "нет темы с двумя живыми фактами",
                 "topic": "", "insights": [], "relations": [], "conflicts": [],
                 "applied": False}
+    eff = _effective_extraction_policy()
+    policy = eff.get("policy") if eff.get("applied") else None
+    policy_text = extract_policy.policy_prompt_block(eff) if policy else ""
+    policy_meta = extract_policy.policy_result_meta(eff) if policy else {
+        "policy_version": 0, "policy_ref": ""}
+    policy_decisions: list[dict] = []
     facts = picked["facts"]
+    if policy:
+        kept = []
+        for f in facts:
+            ok, why = extract_policy.policy_allows_text(
+                policy, f.get("text") or "",
+                topic=f.get("topic") or "", kind=f.get("kind") or "",
+                tags=f.get("tags") or "", category=f.get("category") or "")
+            if ok:
+                kept.append(f)
+            else:
+                policy_decisions.append({
+                    "action": "fact_excluded", "fact_id": int(f["id"]),
+                    "reason": why})
+        facts = kept
+        if len(facts) < 2:
+            return {"status": "skipped",
+                    "reason": "политика оставила меньше двух фактов для Dream",
+                    "topic": picked["topic"], "insights": [], "relations": [],
+                    "conflicts": [], "applied": False,
+                    "policy_version": int(policy_meta["policy_version"]),
+                    "policy_ref": policy_meta["policy_ref"],
+                    "policy_decisions": policy_decisions}
     by_id = {int(f["id"]): f for f in facts}
     valid = set(by_id)
     topic = picked["topic"]
+    dream_policy_text = policy_text
+    if policy and policy.get("categories"):
+        dream_policy_text += (
+            '\nВ каждом объекте массива "insights" добавь поле "category" — '
+            'одну строку из списка категорий политики; если ни одна не '
+            'подходит, оставь пустую строку.')
     payload = [{"id": int(f["id"]), "topic": f["topic"], "kind": f["kind"],
                 "text": _shorten(f["text"] or "", 1600)} for f in facts]
-    raw = await _llm_chat().chat_json(dream_messages(topic, payload), max_tokens=2000)
+    if policy:
+        payload = [{**p, "tags": f.get("tags") or "",
+                    "category": f.get("category") or ""}
+                   for p, f in zip(payload, facts)]
+    raw = await _llm_chat().chat_json(
+        dream_messages(topic, payload, dream_policy_text), max_tokens=2000)
     raw_insights = raw.get("insights", [])
     raw_relations = raw.get("relations", [])
     raw_conflicts = raw.get("conflicts", [])
@@ -6359,8 +6599,12 @@ async def _llm_dream_run(dry_run: bool = False) -> dict:
         seen_text.add(norm)
         insights.append({"text": text, "kind": kind,
                          "tags": " ".join(str(item.get("tags") or "").split())[:200],
+                         "category": str(item.get("category") or "").strip().lower()[:64],
                          "confidence": round(conf, 3), "evidence_ids": ev,
                          "reason": reason})
+    if policy:
+        insights, policy_decisions = _policy_apply_and_log(
+            insights, policy, policy_decisions)
     relations: list[dict] = []
     for item in raw_relations[:30]:
         if not isinstance(item, dict):
@@ -6393,7 +6637,10 @@ async def _llm_dream_run(dry_run: bool = False) -> dict:
         return {"status": "done", "dry_run": True, "topic": topic,
                 "candidate_ids": [int(f["id"]) for f in facts],
                 "insights": insights, "relations": relations,
-                "conflicts": conflicts, "applied": False, "planned": True}
+                "conflicts": conflicts, "applied": False, "planned": True,
+                "policy_version": int(policy_meta["policy_version"]),
+                "policy_ref": policy_meta["policy_ref"],
+                "policy_decisions": policy_decisions}
     applied_insights: list[dict] = []
     # Сначала связи и конфликты между уже существующими фактами.
     con = _conn()
@@ -6411,8 +6658,12 @@ async def _llm_dream_run(dry_run: bool = False) -> dict:
     for ins in insights:
         try:
             res = await _remember_one(
-                RememberIn(text=ins["text"], topic=topic, kind=ins["kind"],
-                           tags=ins["tags"], source="llm-dream", embed=True),
+                RememberIn(text=ins["text"],
+                           topic=ins.get("topic") or topic, kind=ins["kind"],
+                           tags=ins["tags"], source="llm-dream", embed=True,
+                           category=ins.get("category") or "",
+                           policy_version=int(policy_meta["policy_version"]),
+                           policy_ref=policy_meta["policy_ref"]),
                 strict=True)
         except Exception as exc:
             LOG.warning("dream insert failed (%s)", type(exc).__name__)
@@ -6429,7 +6680,11 @@ async def _llm_dream_run(dry_run: bool = False) -> dict:
                     _link_upsert(con, int(iid), int(ev), "derived_from",
                                  ins["confidence"], ins["reason"][:300], "llm-dream")
                 _log_consolidation(con, "llm-dream", int(iid), ins["evidence_ids"][0],
-                                   ins["confidence"], ("LLM Dream: " + ins["reason"])[:500])
+                                   ins["confidence"],
+                                   ("LLM Dream: " + (
+                                       f"[policy {policy_meta['policy_ref']} "
+                                       f"v{policy_meta['policy_version']}] "
+                                       if policy else "") + ins["reason"])[:500])
                 con.commit()
         finally:
             con.close()
@@ -6446,7 +6701,10 @@ async def _llm_dream_run(dry_run: bool = False) -> dict:
     return {"status": "done", "topic": topic,
             "candidate_ids": [int(f["id"]) for f in facts],
             "insights": applied_insights, "relations": relations,
-            "conflicts": conflicts, "applied": True}
+            "conflicts": conflicts, "applied": True,
+            "policy_version": int(policy_meta["policy_version"]),
+            "policy_ref": policy_meta["policy_ref"],
+            "policy_decisions": policy_decisions}
 
 
 async def _llm_worker() -> None:
@@ -6986,7 +7244,8 @@ async def remember_bulk(body: BulkIn):
 
 PAYLOAD_KEYS = ("text", "topic", "kind", "tags", "source", "pinned", "priority",
                 "embed", "source_path", "source_line", "episode_id", "source_hash",
-                "occurred_at", "agent_id", "metadata")
+                "occurred_at", "agent_id", "metadata",
+                "category", "policy_version", "policy_ref")
 
 
 class IngestItem(BaseModel):
@@ -7005,6 +7264,19 @@ class IngestItem(BaseModel):
     occurred_at: str | None = None
     agent_id: str = Field("", max_length=64)
     metadata: dict | None = None
+    category: str = Field("", max_length=64)
+    policy_version: int = Field(0, ge=0, le=1_000_000)
+    policy_ref: str = Field("", max_length=128)
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _check_category(cls, value):
+        return extract_policy.normalize_category_name(value)
+
+    @field_validator("policy_ref", mode="before")
+    @classmethod
+    def _check_policy_ref(cls, value):
+        return extract_policy.valid_policy_ref(value)
 
     @field_validator("occurred_at", mode="before")
     @classmethod
@@ -7453,6 +7725,7 @@ async def _recall_run(
     episode_id: str = "",
     kind: str = "",
     tags=None,
+    category: str = "",
     source: str = "",
     created_from: str = "",
     created_to: str = "",
@@ -7494,6 +7767,7 @@ async def _recall_run(
     # Разбор и проверка — один раз здесь; SQL-условия одинаковы на SQLite и PG.
     flt = _parse_fact_filters(
         agent_id=agent_id, episode_id=episode_id, kind=kind, tags=tags,
+        category=category,
         source=source, created_from=created_from, created_to=created_to,
         occurred_from=occurred_from, occurred_to=occurred_to,
         metadata_pairs=metadata_pairs)
@@ -8236,6 +8510,7 @@ async def recall(
     episode_id: str = Query("", max_length=128),
     kind: str = Query("", max_length=128),
     tags: list[str] | None = Query(None),
+    category: str = Query("", max_length=64),
     source: str = Query("", max_length=200),
     created_from: str = Query("", max_length=40),
     created_to: str = Query("", max_length=40),
@@ -8258,7 +8533,7 @@ async def recall(
                              reference_date=reference_date, time_basis=time_basis,
                              occurred_from=occurred_from, occurred_to=occurred_to,
                              agent_id=agent_id, episode_id=episode_id, kind=kind,
-                             tags=tags, source=source,
+                             tags=tags, category=category, source=source,
                              created_from=created_from, created_to=created_to,
                              metadata_pairs=metadata_pairs,
                              include_superseded=include_superseded,
@@ -8277,6 +8552,7 @@ async def memories(
     episode_id: str = Query("", max_length=128),
     kind: str = Query("", max_length=128),
     tags: list[str] | None = Query(None),
+    category: str = Query("", max_length=64),
     source: str = Query("", max_length=200),
     created_from: str = Query("", max_length=40),
     created_to: str = Query("", max_length=40),
@@ -8301,6 +8577,7 @@ async def memories(
     """
     flt = _parse_fact_filters(
         agent_id=agent_id, episode_id=episode_id, kind=kind, tags=tags,
+        category=category,
         source=source, created_from=created_from, created_to=created_to,
         occurred_from=occurred_from, occurred_to=occurred_to,
         metadata_pairs=_metadata_pairs_from_query(request.query_params.multi_items()))
@@ -8869,7 +9146,7 @@ _FACT_HISTORY_COLUMNS = (
     "updated_at, occurred_at, hits, valid_from, invalid_at, superseded_by, expires_at, "
     "review_after, verified_at, duplicate_count, revision_count, ent_at, "
     "source_path, source_line, episode_id, source_hash, archived_at, "
-    "use_count, last_used_at"
+    "use_count, last_used_at, category, policy_version, policy_ref"
 )
 
 
@@ -12742,6 +13019,317 @@ def _require_root_identity() -> Identity:
     if not ident.is_root:
         raise HTTPException(status_code=403, detail="root token required")
     return ident
+
+
+# --- политики извлечения (этап 7) -------------------------------------------
+
+def _policy_target(scope: str, scope_id: str,
+                   ident: Identity) -> tuple[str, str, str]:
+    """Логическая область API -> (scope_kind, id, physical store slug).
+
+    scope_id в БД — физический store (``acme``, ``t_support``, ``u_alice``):
+    политика неразрывно связана с данными, к которым применяется. В API
+    команда/профиль адресуются коротким slug без префикса.
+    """
+    kind = (scope or "").strip().lower()
+    sid = (scope_id or "").strip().lower()
+    store = _current_tenant()
+    if not kind:
+        if store.startswith("t_"):
+            kind, sid = "team", sid or store[2:]
+        elif store.startswith("u_"):
+            kind, sid = "profile", sid or store[2:]
+        else:
+            kind, sid = "tenant", sid or store
+    elif not sid:
+        if kind == "team" and store.startswith("t_"):
+            sid = store[2:]
+        elif kind == "profile" and store.startswith("u_"):
+            sid = store[2:]
+        elif kind == "tenant":
+            sid = store
+    if kind not in extract_policy.POLICY_SCOPES:
+        raise HTTPException(status_code=400,
+                            detail="scope: ожидается tenant, team или profile")
+    if not sid:
+        raise HTTPException(status_code=400, detail="id области обязателен")
+    if kind == "tenant":
+        if not _TENANT_SLUG_RE.fullmatch(sid):
+            raise HTTPException(status_code=400, detail="invalid tenant id")
+        store_slug = sid
+    else:
+        if not _WORKSPACE_SLUG_RE.fullmatch(sid) or sid == "default":
+            raise HTTPException(status_code=400, detail=f"invalid {kind} id")
+        store_slug = (_team_store_tenant(sid) if kind == "team"
+                      else _profile_store_tenant(sid))
+    return kind, sid, store_slug
+
+
+def _authorize_policy_target(ident: Identity, kind: str, sid: str,
+                             store_slug: str, con) -> None:
+    """Проверить право менять/читать политику выбранной области."""
+    if kind == "tenant":
+        if con.execute(
+                "SELECT 1 FROM platform_team WHERE tenant_slug=? UNION ALL "
+                "SELECT 1 FROM platform_profile WHERE tenant_slug=? LIMIT 1",
+                (store_slug, store_slug)).fetchone():
+            raise HTTPException(
+                status_code=400,
+                detail="для store команды/профиля используйте scope=team или profile")
+        if not con.execute("SELECT 1 FROM platform_tenant WHERE slug=?",
+                           (store_slug,)).fetchone():
+            raise HTTPException(status_code=404, detail="tenant not found")
+        if not ident.is_root and ident.tenant != store_slug:
+            raise HTTPException(status_code=403,
+                                detail="cannot manage another tenant's policy")
+        return
+    if kind == "team":
+        row = con.execute("SELECT slug, status, tenant_slug FROM platform_team "
+                          "WHERE slug=?", (sid,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="team not found")
+        if ident.is_root or ident.tenant == store_slug:
+            return
+        if _require_team_manager(ident, sid, con=con) is None:
+            raise HTTPException(status_code=403, detail="team admin required")
+        return
+    row = con.execute("SELECT slug, status, tenant_slug FROM platform_profile "
+                      "WHERE slug=?", (sid,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="profile not found")
+    if ident.is_root or ident.tenant == store_slug or ident.profile == sid:
+        return
+    raise HTTPException(status_code=403, detail="cannot manage another profile's policy")
+
+
+def _policy_row_policy(row) -> dict | None:
+    """Разобрать и провалидировать сохранённый JSON; битый — None."""
+    try:
+        raw = json.loads(row["policy"])
+    except (TypeError, ValueError):
+        LOG.warning("platform_policy id=%s: повреждён JSON", row["id"])
+        return None
+    try:
+        return extract_policy.normalize_policy(raw)
+    except extract_policy.PolicyError as exc:
+        LOG.warning("platform_policy id=%s: невалидная политика (%s)",
+                    row["id"], exc)
+        return None
+
+
+def _policy_latest_row(con, kind: str, scope_id: str):
+    return con.execute(
+        "SELECT id, version, policy, created_at, updated_by FROM platform_policy "
+        "WHERE scope_kind=? AND scope_id=? ORDER BY version DESC LIMIT 1",
+        (kind, scope_id)).fetchone()
+
+
+def _policy_actor(ident: Identity) -> str:
+    if ident.profile:
+        who = ident.profile
+    elif ident.token_name:
+        who = ident.token_name
+    elif ident.token_id:
+        who = f"token:{ident.token_id}"
+    elif ident.legacy:
+        who = "legacy-admin"
+    else:
+        who = "admin"
+    return who[:128]
+
+
+def _effective_extraction_policy(store_slug: str | None = None,
+                                 ident: Identity | None = None) -> dict:
+    """Эффективная политика для текущего store и идентичности.
+
+    Приоритет: профильная политика участника (если он в контексте команды) →
+    командная политика → политика обычного тенанта. Найденная, но отключённая
+    (enabled=false) политика остаётся выбранной и НЕ откатывается к родителю:
+    так профиль может явно выключить командные правила. Без политики
+    возвращается applied=false и policy=null — поведение прежнее.
+    """
+    store = (store_slug or _current_tenant() or "default").strip()
+    ident = ident if ident is not None else _IDENTITY.get()
+    candidates: list[tuple[str, str, str, str]] = []
+    if store.startswith("t_"):
+        team_slug = store[2:]
+        if ident is not None and ident.profile:
+            prof_store = _profile_store_tenant(ident.profile)
+            candidates.append(("profile", ident.profile, prof_store,
+                               "profile:" + prof_store))
+        candidates.append(("team", team_slug, store, "team:" + store))
+    elif store.startswith("u_"):
+        candidates.append(("profile", store[2:], store, "profile:" + store))
+    else:
+        candidates.append(("tenant", store, store, "tenant:" + store))
+    con = _control_conn()
+    try:
+        for kind, sid, scope_id, ref in candidates:
+            row = _policy_latest_row(con, kind, scope_id)
+            if row is None:
+                continue
+            policy = _policy_row_policy(row)
+            if policy is None:
+                continue
+            applied = bool(policy.get("enabled", True))
+            return {
+                "applied": applied,
+                "scope": kind, "id": sid, "scope_id": sid,
+                "store": store, "ref": ref,
+                "version": int(row["version"]),
+                "created_at": row["created_at"],
+                "updated_by": row["updated_by"] or "",
+                "policy": policy,
+                "reason": "applied" if applied else "disabled",
+            }
+    finally:
+        con.close()
+    kind, sid, scope_id, ref = candidates[0]
+    return {
+        "applied": False, "scope": kind, "id": sid, "scope_id": sid,
+        "store": store, "ref": "", "version": 0, "created_at": "",
+        "updated_by": "", "policy": None, "reason": "no_policy",
+    }
+
+
+def _policy_api_payload(con, kind: str, sid: str, store_slug: str) -> dict:
+    row = _policy_latest_row(con, kind, store_slug)
+    base = {
+        "ok": True, "scope": kind, "id": sid, "scope_id": sid,
+        "store": store_slug, "ref": f"{kind}:{store_slug}",
+    }
+    if row is None:
+        return {**base, "exists": False, "version": 0, "created_at": "",
+                "updated_by": "", "policy": extract_policy.default_policy()}
+    policy = _policy_row_policy(row)
+    if policy is None:
+        return {**base, "exists": False, "version": 0, "created_at": "",
+                "updated_by": "", "policy": extract_policy.default_policy()}
+    return {**base, "exists": True, "version": int(row["version"]),
+            "created_at": row["created_at"],
+            "updated_by": row["updated_by"] or "", "policy": policy}
+
+
+class PolicyPutIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope: str = Field("", max_length=16)
+    id: str = Field("", max_length=64)
+    policy: dict = Field(default_factory=dict)
+    expected_version: int | None = Field(None, ge=0, le=1_000_000)
+
+
+@app.get("/platform/policy", dependencies=[Depends(require_token)])
+def platform_get_policy(scope: str = Query("", max_length=16),
+                        id: str = Query("", max_length=64)):
+    """Текущая политика области (без наследования); права admin/root."""
+    ident = _require_identity_scope("admin")
+    kind, sid, store = _policy_target(scope, id, ident)
+    con = _control_conn()
+    try:
+        _authorize_policy_target(ident, kind, sid, store, con)
+        return _policy_api_payload(con, kind, sid, store)
+    finally:
+        con.close()
+
+
+@app.get("/platform/policy/versions", dependencies=[Depends(require_token)])
+def platform_policy_versions(scope: str = Query("", max_length=16),
+                             id: str = Query("", max_length=64),
+                             limit: int = Query(50, ge=1, le=500)):
+    """История версий политики области, новые сначала."""
+    ident = _require_identity_scope("admin")
+    kind, sid, store = _policy_target(scope, id, ident)
+    con = _control_conn()
+    try:
+        _authorize_policy_target(ident, kind, sid, store, con)
+        total = con.execute(
+            "SELECT count(*) c FROM platform_policy WHERE scope_kind=? AND scope_id=?",
+            (kind, store)).fetchone()["c"]
+        items = []
+        for row in con.execute(
+                "SELECT id, version, policy, created_at, updated_by "
+                "FROM platform_policy WHERE scope_kind=? AND scope_id=? "
+                "ORDER BY version DESC LIMIT ?", (kind, store, limit)):
+            items.append({
+                "version": int(row["version"]),
+                "created_at": row["created_at"],
+                "updated_by": row["updated_by"] or "",
+                "policy": _policy_row_policy(row),
+            })
+        return {"ok": True, "scope": kind, "id": sid, "scope_id": sid,
+                "store": store, "ref": f"{kind}:{store}", "total": int(total),
+                "items": items}
+    finally:
+        con.close()
+
+
+@app.put("/platform/policy", dependencies=[Depends(require_token)])
+def platform_put_policy(body: PolicyPutIn):
+    """Создать новую версию политики; старые версии остаются в истории."""
+    ident = _require_identity_scope("admin")
+    kind, sid, store = _policy_target(body.scope, body.id, ident)
+    try:
+        policy = extract_policy.normalize_policy(body.policy)
+    except extract_policy.PolicyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    con = _control_conn()
+    try:
+        _authorize_policy_target(ident, kind, sid, store, con)
+        now = _now()
+        actor = _policy_actor(ident)
+        doc = json.dumps(policy, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"))
+        with _lock:
+            for attempt in range(3):
+                cur = con.execute(
+                    "SELECT COALESCE(MAX(version),0) AS v FROM platform_policy "
+                    "WHERE scope_kind=? AND scope_id=?", (kind, store)).fetchone()
+                current = int(cur["v"] or 0)
+                if body.expected_version is not None and \
+                        int(body.expected_version) != current:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"policy version conflict: current {current}, "
+                               f"expected {body.expected_version}")
+                try:
+                    row = con.execute(
+                        "INSERT INTO platform_policy(scope_kind,scope_id,version,"
+                        "policy,created_at,updated_by) VALUES(?,?,?,?,?,?) "
+                        "RETURNING version, created_at, updated_by",
+                        (kind, store, current + 1, doc, now, actor)).fetchone()
+                    con.commit()
+                    return {
+                        "ok": True, "scope": kind, "id": sid, "scope_id": sid,
+                        "store": store, "ref": f"{kind}:{store}",
+                        "exists": True, "version": int(row["version"]),
+                        "created_at": row["created_at"],
+                        "updated_by": row["updated_by"] or "",
+                        "policy": policy,
+                    }
+                except DB_ERRORS:
+                    con.rollback()
+                    if body.expected_version is not None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="policy version conflict: concurrent update"
+                        ) from None
+                    if attempt == 2:
+                        raise
+        raise HTTPException(status_code=409,
+                            detail="policy version conflict: concurrent update")
+    finally:
+        con.close()
+
+
+@app.get("/policy/extraction", dependencies=[Depends(require_token)])
+def extraction_policy_read():
+    """Эффективная политика для текущего store; доступна read-токенам.
+
+    Нужна извлекателям (session_ingest) и диагностике. Токен не может
+    выбрать чужой store: область определяется его тенантом и X-Context-Team.
+    """
+    _require_identity_scope("read")
+    return {"ok": True, **_effective_extraction_policy()}
 
 
 def _platform_tenant_dict(row) -> dict:

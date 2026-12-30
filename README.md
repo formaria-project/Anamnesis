@@ -57,6 +57,12 @@ backend comparison see [postgres.md](docs/postgres.md).
   scope. Scopes are logical labels inside one store, not an ACL; see
   [docs/api.md](docs/api.md), [docs/retrieval.md](docs/retrieval.md) and
   [docs/storage.md](docs/storage.md).
+- **Extraction policies and categories.** Administrators can publish versioned
+  policies for a tenant, team or profile: include/exclude rules, fact limits,
+  language, preferred kind/topic, declared categories and extra instructions.
+  They are enforced by `session_ingest` (opt-in) and by LLM intake/Dream;
+  manual writes still work and only carry category/provenance markup. Nothing
+  changes until a policy is published; see [docs/policies.md](docs/policies.md).
 - **Memory without prompt-cache invalidation.** The `pre_llm_call` hook inserts
   retrieved memory into the user message, not into the system prompt.
 - **Works without an LLM.** `ANAMNESIS_LLM_URL` and `ANAMNESIS_LLM_MODEL` are
@@ -235,7 +241,7 @@ auto-provisioning and group-to-team/root mapping). Startup with
 `ANAMNESIS_UI=1` requires at least one sign-in method: a local account, valid
 OIDC, or `ANAMNESIS_TOKEN` as break-glass. See [docs/auth.md](docs/auth.md) for
 the sign-in model, [docs/ops.md](docs/ops.md) for operating it, and
-[docs/update.md](docs/update.md) for the schema v4/v5 upgrade steps.
+[docs/update.md](docs/update.md) for the current upgrade steps and rollback notes.
 
 ## Tasks and sessions (stage 4)
 
@@ -269,6 +275,7 @@ The full contract, route list, error codes and SDK/MCP mapping are in
 | **stdio MCP server** | `python server/anamnesis_mcp.py`; set `ANAMNESIS_URL`, `ANAMNESIS_TOKEN` and optionally `ANAMNESIS_TEAM`; see [docs/ingestion.md](docs/ingestion.md) |
 | **CLI helpers** | [`clients/ctx.sh`](clients/ctx.sh), [`scripts/ctx.py`](scripts/ctx.py) and [`scripts/ctx_memfs.py`](scripts/ctx_memfs.py); read `~/.anamnesis.env` or environment variables |
 | **Batch and connectors** | `POST /ingest` queues batches for the in-process worker; `POST /source/version` publishes versioned chunks; document and code connectors live in the SDKs; see [docs/ingestion.md](docs/ingestion.md) |
+| **Extraction policies** | `GET/PUT /platform/policy` and `/platform/policy/versions` manage versioned policies; `GET /policy/extraction` returns the effective policy; see [docs/policies.md](docs/policies.md) |
 | **DSH auto-ingest plugin** | [`clients/dsh/ctxagent-auto-ingest/`](clients/dsh/ctxagent-auto-ingest/README.md): a DSH Host plugin that waits for a completed `turn/end` and sends the new session messages to `POST /ingest`; the generic client-plugin contract is in [docs/api.md](docs/api.md#клиентский-плагин-запись-после-завершения-ответа) |
 
 Client-side plugins are being expanded gradually: the DeepSeek Harness auto-ingest
@@ -396,7 +403,8 @@ The rest of the guides cover [graph and LLM consolidation](docs/graph-llm.md),
 [MemFS](docs/memfs.md), [teams](docs/teamwork.md) and
 [platform](docs/platform.md), plus [accounts and sign-in](docs/auth.md) for
 local accounts, sessions and OIDC/Authentik, and [tasks and sessions](docs/work.md)
-for stage 4. For day-to-day work, see
+for stage 4. Extraction policies and categories are covered in
+[docs/policies.md](docs/policies.md). For day-to-day work, see
 [writing memory](docs/writing.md), [ingestion and client integration](docs/ingestion.md),
 [operations](docs/ops.md) and [updating](docs/update.md).
 

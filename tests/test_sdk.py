@@ -620,6 +620,49 @@ def test_platform_whoami_tenants():
     assert transport.calls[5]["body"] == {"status": "active"}
 
 
+def test_extraction_policy_and_platform_policy_methods():
+    client, transport = make_client(*[json_response({"ok": True}) for _ in range(6)])
+    client.get_extraction_policy()
+    assert transport.calls[0]["method"] == "GET"
+    assert transport.calls[0]["url"] == BASE + "/policy/extraction"
+
+    client.get_platform_policy()
+    assert transport.calls[1]["url"] == BASE + "/platform/policy"
+    client.get_platform_policy("team", "support")
+    assert query_of(transport.calls[2]["url"]) == {
+        "scope": "team", "id": "support"}
+
+    client.list_platform_policy_versions("team", "support", 10)
+    call = transport.calls[3]
+    assert call["method"] == "GET"
+    assert path_of(call["url"]) == "/platform/policy/versions"
+    assert query_of(call["url"]) == {"scope": "team", "id": "support", "limit": "10"}
+
+    client.put_platform_policy(
+        {"include": ["deploy"], "categories": [{"name": "runbook"}]},
+        "team", "support", expected_version=3)
+    call = transport.calls[4]
+    assert call["method"] == "PUT"
+    assert path_of(call["url"]) == "/platform/policy"
+    assert call["body"] == {
+        "policy": {"include": ["deploy"],
+                   "categories": [{"name": "runbook"}]},
+        "scope": "team", "id": "support", "expected_version": 3}
+    client.put_platform_policy({"enabled": False})
+    assert transport.calls[5]["body"] == {"policy": {"enabled": False}}
+
+    # category/policy_* передаются через **extra и с пустыми значениями не шлются.
+    client2, transport2 = make_client(json_response({"ok": True}))
+    client2.remember("deploy uses helm", category="runbook",
+                     policy_version=3, policy_ref="team:t_support",
+                     priority=None)
+    body = transport2.calls[0]["body"]
+    assert body["category"] == "runbook" and body["policy_version"] == 3
+    assert body["policy_ref"] == "team:t_support" and "priority" not in body
+    with pytest.raises(TypeError):
+        client.put_platform_policy(["not", "an", "object"])
+
+
 def test_platform_tokens():
     client, transport = make_client(
         json_response({"id": "tok_1", "token": "one-time-secret", "role": "editor"}),

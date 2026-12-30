@@ -427,6 +427,15 @@ class AnamnesisClient:
             normalized.append(dict(item))
         return self._request("POST", "/remember_bulk", body={"items": normalized})
 
+    def get_extraction_policy(self) -> Any:
+        """GET /policy/extraction — эффективная политика текущего store.
+
+        Доступна любому read-токену; store определяется тенантом токена и
+        заголовком X-Context-Team. Если политика не задана, ``applied`` будет
+        False, а ``policy`` — None.
+        """
+        return self._request("GET", "/policy/extraction")
+
     def recall(self, query: str = "", **params: Any) -> Any:
         """GET /recall: ``query`` -> ``q``; остальные параметры (``limit``,
         ``budget``, ``as_of``, ``agent_id``, ``episode_id``, ``kind``, ``tags``,
@@ -822,6 +831,50 @@ class AnamnesisClient:
     def whoami(self) -> Any:
         """GET /platform/whoami."""
         return self._request("GET", "/platform/whoami")
+
+    def get_platform_policy(self, scope: str = "", id: str = "") -> Any:
+        """GET /platform/policy — текущая политика области (нужен admin).
+
+        ``scope``: tenant, team или profile; пустые значения означают область
+        текущего store. Для team/profile в БД хранится физический store
+        (``t_<slug>``/``u_<slug>``), но в API передаётся короткий slug.
+        """
+        params: dict[str, Any] = {}
+        if scope:
+            params["scope"] = scope
+        if id:
+            params["id"] = id
+        return self._request("GET", "/platform/policy", params=params or None)
+
+    def list_platform_policy_versions(self, scope: str = "", id: str = "",
+                                      limit: int = 50) -> Any:
+        """GET /platform/policy/versions — история версий политики (новые сначала)."""
+        params: dict[str, Any] = {"limit": limit}
+        if scope:
+            params["scope"] = scope
+        if id:
+            params["id"] = id
+        return self._request("GET", "/platform/policy/versions", params=params)
+
+    def put_platform_policy(self, policy: Mapping[str, Any],
+                            scope: str = "", id: str = "",
+                            expected_version: Optional[int] = None) -> Any:
+        """PUT /platform/policy — создать новую версию политики области.
+
+        ``expected_version`` включает оптимистичную блокировку: при
+        расхождении сервер вернёт 409 и ничего не изменит. Старые версии
+        остаются в истории; отключение — ``{"enabled": False}``.
+        """
+        if not isinstance(policy, Mapping):
+            raise TypeError("policy must be a mapping (JSON object)")
+        body: dict[str, Any] = {"policy": dict(policy)}
+        if scope:
+            body["scope"] = scope
+        if id:
+            body["id"] = id
+        if expected_version is not None:
+            body["expected_version"] = expected_version
+        return self._request("PUT", "/platform/policy", body=body)
 
     def list_tenants(self) -> Any:
         """GET /platform/tenants."""

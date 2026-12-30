@@ -547,6 +547,15 @@ export class AnamnesisClient {
   }
 
   /**
+   * GET /policy/extraction — эффективная политика извлечения текущего store.
+   * Доступна любому read-токену; store задаётся тенантом токена и заголовком
+   * X-Context-Team. Без политики `applied` = false, `policy` = null.
+   */
+  async getExtractionPolicy() {
+    return this.#request("GET", "/policy/extraction");
+  }
+
+  /**
    * GET /recall. recall(query, { limit, budget, agent_id, episode_id, kind,
    * tags, source, created_from, occurred_from, metadata, ...params })
    * или recall({ q, limit, ... }). `metadata: { env: "prod", n: 5 }`
@@ -1143,6 +1152,53 @@ export class AnamnesisClient {
   /** GET /platform/whoami. */
   async whoami() {
     return this.#request("GET", "/platform/whoami");
+  }
+
+  /**
+   * GET /platform/policy — текущая политика области (нужен admin).
+   * getPlatformPolicy({ scope, id }) или getPlatformPolicy(scope, id).
+   * Пустые scope/id означают область текущего store.
+   */
+  async getPlatformPolicy(scopeOrOptions = "", id = "") {
+    const options = scopeOrOptions !== null && typeof scopeOrOptions === "object"
+      ? scopeOrOptions
+      : { scope: scopeOrOptions, id };
+    const params = {};
+    if (options.scope) params.scope = options.scope;
+    if (options.id) params.id = options.id;
+    return this.#request("GET", "/platform/policy", { params });
+  }
+
+  /**
+   * GET /platform/policy/versions — история версий политики, новые сначала.
+   * listPlatformPolicyVersions({ scope, id, limit }).
+   */
+  async listPlatformPolicyVersions(options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const params = {};
+    if (opts.scope) params.scope = opts.scope;
+    if (opts.id) params.id = opts.id;
+    if (opts.limit !== undefined && opts.limit !== null) params.limit = opts.limit;
+    return this.#request("GET", "/platform/policy/versions", { params });
+  }
+
+  /**
+   * PUT /platform/policy — создать новую версию политики области.
+   * putPlatformPolicy(policy, { scope, id, expectedVersion })
+   * (также принимается expected_version). Старые версии остаются в истории.
+   */
+  async putPlatformPolicy(policy, options = {}) {
+    if (!policy || typeof policy !== "object" || Array.isArray(policy)) {
+      throw new TypeError("putPlatformPolicy: policy must be an object");
+    }
+    const opts = options && typeof options === "object" ? options : {};
+    const body = { policy };
+    if (opts.scope) body.scope = opts.scope;
+    if (opts.id) body.id = opts.id;
+    const expected = opts.expectedVersion !== undefined
+      ? opts.expectedVersion : opts.expected_version;
+    if (expected !== undefined && expected !== null) body.expected_version = expected;
+    return this.#request("PUT", "/platform/policy", { body });
   }
 
   /** GET /platform/tenants. */
@@ -1805,6 +1861,7 @@ export class AnamnesisClient {
 // snake_case-алиасы, совпадающие с именами методов Python SDK.
 const SNAKE_ALIASES = {
   remember_bulk: "rememberBulk",
+  get_extraction_policy: "getExtractionPolicy",
   fact_history: "factHistory",
   context_response: "contextResponse",
   graph_search: "graphSearch",
@@ -1846,6 +1903,9 @@ const SNAKE_ALIASES = {
   memfs_export: "memfsExport",
   memfs_import: "memfsImport",
   list_tenants: "listTenants",
+  get_platform_policy: "getPlatformPolicy",
+  list_platform_policy_versions: "listPlatformPolicyVersions",
+  put_platform_policy: "putPlatformPolicy",
   create_tenant: "createTenant",
   update_tenant: "updateTenant",
   create_token: "createToken",

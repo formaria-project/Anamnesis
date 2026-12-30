@@ -157,22 +157,36 @@ def parse_json_object(content: str) -> dict:
     return obj
 
 
-def intake_messages(new_fact: dict, candidates: list[dict]) -> list[dict]:
-    """Сообщения для решения ADD/UPDATE/DELETE по новой записи."""
+def intake_messages(new_fact: dict, candidates: list[dict],
+                    policy_text: str = "") -> list[dict]:
+    """Сообщения для решения ADD/UPDATE/DELETE по новой записи.
+
+    policy_text — только доверенный блок из control plane (уже
+    сформированный сервером). Текст новой записи и кандидатов остаётся в
+    user JSON как данные; сюда он не подставляется. Без политики запрос
+    побайтно прежний.
+    """
     user = json.dumps({"new": new_fact, "candidates": candidates},
                       ensure_ascii=False, separators=(",", ":"))
+    system = INTAKE_SYSTEM + (("\n\n" + policy_text) if policy_text else "")
     return [
-        {"role": "system", "content": INTAKE_SYSTEM},
+        {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
 
 
-def dream_messages(topic: str, facts: list[dict]) -> list[dict]:
-    """Сообщения для одного тематического батча Dream."""
+def dream_messages(topic: str, facts: list[dict],
+                   policy_text: str = "") -> list[dict]:
+    """Сообщения для одного тематического батча Dream.
+
+    policy_text, как и в intake_messages, добавляется только в system.
+    Факты и тема остаются недоверенными данными в user JSON.
+    """
     user = json.dumps({"topic": topic, "facts": facts},
                       ensure_ascii=False, separators=(",", ":"))
+    system = DREAM_SYSTEM + (("\n\n" + policy_text) if policy_text else "")
     return [
-        {"role": "system", "content": DREAM_SYSTEM},
+        {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
 

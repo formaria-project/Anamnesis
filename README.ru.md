@@ -58,6 +58,13 @@ Anamnesis — самохостируемый сервис долговремен
   `/expire` можно сузить по области. Области — логическая разметка внутри
   одного store, а не ACL; см. [docs/api.md](docs/api.md),
   [docs/retrieval.md](docs/retrieval.md) и [docs/storage.md](docs/storage.md).
+- **Политики извлечения и категории.** Администратор может опубликовать
+  версионируемую политику для тенанта, команды или профиля: include/exclude,
+  лимиты фактов, язык, предпочтительные kind/topic, объявленные категории и
+  дополнительные инструкции. Их соблюдают `session_ingest` (по явному
+  включению) и LLM intake/Dream; ручная запись работает как раньше и лишь
+  получает разметку категории и провенанс. Без опубликованной политики ничего
+  не меняется; см. [docs/policies.md](docs/policies.md).
 - **Память без инвалидации кеша промпта.** Хук `pre_llm_call` добавляет
   найденную память в пользовательское сообщение, а не в system prompt.
 - **Работа без LLM.** `ANAMNESIS_LLM_URL` и `ANAMNESIS_LLM_MODEL` по умолчанию не
@@ -236,7 +243,7 @@ OIDC (Authorization Code + PKCE) для Authentik настраивается п�
 `ANAMNESIS_UI=1` требует хотя бы одного способа входа: локального аккаунта,
 корректного OIDC или `ANAMNESIS_TOKEN` как break-glass. Модель входа — в
 [docs/auth.md](docs/auth.md), эксплуатация — в [docs/ops.md](docs/ops.md),
-порядок обновления схемы v4/v5 — в [docs/update.md](docs/update.md).
+актуальный порядок обновления и отката — в [docs/update.md](docs/update.md).
 
 ## Задачи и сессии (этап 4)
 
@@ -271,6 +278,7 @@ API работает только по токенам (`/work/*`); есть пя
 | **stdio MCP-сервер** | `python server/anamnesis_mcp.py`; задайте `ANAMNESIS_URL`, `ANAMNESIS_TOKEN` и при необходимости `ANAMNESIS_TEAM`; см. [docs/ingestion.md](docs/ingestion.md) |
 | **CLI-помощники** | [`clients/ctx.sh`](clients/ctx.sh), [`scripts/ctx.py`](scripts/ctx.py) и [`scripts/ctx_memfs.py`](scripts/ctx_memfs.py); читают `~/.anamnesis.env` или переменные окружения |
 | **Пачки и коннекторы** | `POST /ingest` ставит пачки в очередь для воркера в том же процессе; `POST /source/version` публикует версионные чанки; коннекторы документов и кода есть в SDK; см. [docs/ingestion.md](docs/ingestion.md) |
+| **Политики извлечения** | `GET/PUT /platform/policy` и `/platform/policy/versions` управляют версиями политик; `GET /policy/extraction` отдаёт эффективную политику; см. [docs/policies.md](docs/policies.md) |
 | **DSH-плагин автозаписи** | [`clients/dsh/ctxagent-auto-ingest/`](clients/dsh/ctxagent-auto-ingest/README.md): Host-плагин DeepSeek Harness ждёт завершённый `turn/end` и отправляет новые реплики сессии в `POST /ingest`; общий контракт для других клиентов — в [docs/api.md](docs/api.md#клиентский-плагин-запись-после-завершения-ответа) |
 
 Клиентские плагины развиваются постепенно: плагин автозаписи для DeepSeek
@@ -401,7 +409,8 @@ LLM-консолидация и dream выключены, пока не зада
 [MemFS](docs/memfs.md), [команды](docs/teamwork.md) и
 [платформа](docs/platform.md), а также [аккаунты и вход](docs/auth.md) —
 локальные аккаунты, сессии и OIDC/Authentik, и [задачи и сессии](docs/work.md)
-для этапа 4. В повседневной работе пригодятся
+для этапа 4. Политики извлечения и категории описаны в
+[docs/policies.md](docs/policies.md). В повседневной работе пригодятся
 [как писать в память](docs/writing.md),
 [наполнение и интеграция клиента](docs/ingestion.md),
 [эксплуатация](docs/ops.md) и [обновление](docs/update.md).

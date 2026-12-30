@@ -3,6 +3,41 @@
 ## Unreleased (branch `schema-temporal`)
 
 ### Added
+- Extraction policies and categories (stage 7), **inactive until an
+  administrator publishes a policy**. A versioned policy document sets
+  `include`/`exclude` rules, per-message and per-session fact limits, language,
+  preferred `kind`/`topic`, declared categories and extra instructions. New
+  control-plane table `platform_policy` keeps immutable versions for `tenant`,
+  `team` and `profile` scopes; `GET/PUT /platform/policy`,
+  `GET /platform/policy/versions` require an admin of that scope, and
+  `GET /policy/extraction` returns the effective policy to any read token
+  (profile override → team; tenant policy is not inherited; a disabled policy
+  does not fall back). `facts` gains `category`, `policy_version` and
+  `policy_ref`; duplicates fill only empty fields, `/recall` and `/memories`
+  accept exact `category`, and history exposes the fields. `/remember`,
+  `/remember_bulk`, `/source/version` and `/ingest` accept
+  `category`/`policy_version`/`policy_ref` as data markup and provenance;
+  manual writes do not apply include/exclude or check declared categories.
+  `session_ingest` optionally fetches the policy (`--policy` or
+  `INGEST_POLICY`, **off by default**, plus `INGEST_TEAM`), fails closed on a
+  policy fetch/apply error, supports `--decisions-out` and enforces rules
+  again server-side; LLM intake and Dream apply the active policy
+  automatically, validate model-proposed categories, filter candidates/facts
+  and report `category`/`policy_version`/`policy_ref`/`policy_decisions` and
+  `[policy <ref> v<version>]` in `consolidation_log`. SQLite `_migrate()` adds
+  the columns and `ix_facts_category`; PostgreSQL raises
+  `PG_SCHEMA_VERSION` to `7` with `_pg_migrate_schema_v7` (three `facts`
+  columns, `facts_policy_version_chk`, partial `ix_facts_category`,
+  `platform_policy` and `ix_platform_policy_scope`; existing rows get
+  `''`/`0`/`''` without backfill, `PG_SEARCH_SCHEMA_VERSION` stays `"4"`).
+  Python/JavaScript SDKs gain `get_extraction_policy`/`getExtractionPolicy`,
+  `get_platform_policy`/`getPlatformPolicy`,
+  `list_platform_policy_versions`/`listPlatformPolicyVersions` and
+  `put_platform_policy`/`putPlatformPolicy` (with snake_case aliases).
+  Covered by `tests/test_extraction_policy.py`, `tests/test_policy_apply.py`,
+  `test_pg_schema_v7_policy_columns_and_migration`, SDK tests and
+  [docs/policies.md](docs/policies.md); upgrade guide is
+  [docs/update.md](docs/update.md).
 - Usage-based memory decay (stage 6), **off by default**. `facts` now stores
   `use_count` and `last_used_at`; a real `/recall` with `track_hits=true`
   updates `hits`, `use_count` and `last_used_at` in one batch. `ANAMNESIS_DECAY=1`

@@ -89,6 +89,7 @@ def _wipe() -> None:
         con.execute("DELETE FROM platform_identity")
         con.execute("DELETE FROM platform_account")
         con.execute("DELETE FROM platform_group_map")
+        con.execute("DELETE FROM platform_policy")
         con.execute("DELETE FROM platform_member")
         con.execute("DELETE FROM platform_profile")
         con.execute("DELETE FROM platform_team")

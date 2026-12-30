@@ -81,7 +81,7 @@ def test_pg_schema_v6_usage_columns_and_migration(api):
         assert "''" in (cols["last_used_at"]["column_default"] or "")
         assert str(con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"]) == "6" == str(pg_store.PG_SCHEMA_VERSION)
+).fetchone()["value"]) == "7" == str(pg_store.PG_SCHEMA_VERSION)
         checks = {
             r["conname"]: r["convalidated"] for r in con.execute(
                 "SELECT c.conname, c.convalidated FROM pg_constraint c "
@@ -120,7 +120,7 @@ def test_pg_schema_v6_usage_columns_and_migration(api):
         assert row["use_count"] == 0 and row["last_used_at"] == ""
         assert str(con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"]) == "6"
+).fetchone()["value"]) == "7"
         checks = {
             r["conname"]: r["convalidated"] for r in con.execute(
                 "SELECT c.conname, c.convalidated FROM pg_constraint c "
@@ -150,6 +150,112 @@ def test_pg_schema_v6_usage_columns_and_migration(api):
             f"SELECT use_count, last_used_at FROM {schema}.facts WHERE id=?",
             (fid2,)).fetchone())
         assert updated["use_count"] == 3 and updated["last_used_at"] == ts
+    finally:
+        try:
+            con.execute("SET search_path TO public")
+            con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            con.commit()
+        finally:
+            con.close()
+
+
+def test_pg_schema_v7_policy_columns_and_migration(api):
+    """Схема v7: категория/провенанс политики, platform_policy и миграция v6→v7."""
+    import pg_store
+
+    schema = "schema_v7_policy"
+    con = anamnesis._control_conn()
+    ts = "2026-12-30T12:00:00+00:00"
+    try:
+        con.execute("SET search_path TO public")
+        con.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        con.execute(f"CREATE SCHEMA {schema}")
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+        assert str(con.execute(
+            f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
+        ).fetchone()["value"]) == "7" == str(pg_store.PG_SCHEMA_VERSION)
+
+        def _cols() -> dict[str, dict]:
+            rows = con.execute(
+                "SELECT column_name, data_type, is_nullable, column_default "
+                "FROM information_schema.columns "
+                "WHERE table_schema=? AND table_name='facts'", (schema,)).fetchall()
+            return {r["column_name"]: dict(r) for r in rows}
+
+        cols = _cols()
+        assert cols["category"]["data_type"] == "text"
+        assert cols["category"]["is_nullable"] == "NO"
+        assert "''" in (cols["category"]["column_default"] or "")
+        assert cols["policy_version"]["data_type"] == "integer"
+        assert cols["policy_version"]["is_nullable"] == "NO"
+        assert "0" in (cols["policy_version"]["column_default"] or "")
+        assert cols["policy_ref"]["data_type"] == "text"
+        assert cols["policy_ref"]["is_nullable"] == "NO"
+        assert "''" in (cols["policy_ref"]["column_default"] or "")
+        checks = {
+            r["conname"]: r["convalidated"] for r in con.execute(
+                "SELECT c.conname, c.convalidated FROM pg_constraint c "
+                "JOIN pg_class r ON r.oid = c.conrelid "
+                "JOIN pg_namespace n ON n.oid = r.relnamespace "
+                "WHERE n.nspname = ? AND r.relname = 'facts' "
+                "AND c.contype = 'c'", (schema,))
+        }
+        assert checks.get("facts_policy_version_chk") is True, checks
+        indexes = {r["indexname"] for r in con.execute(
+            "SELECT indexname FROM pg_indexes WHERE schemaname=?", (schema,))}
+        assert "ix_facts_category" in indexes
+        pcols = {r["column_name"] for r in con.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema=? AND table_name='platform_policy'", (schema,))}
+        assert {"scope_kind", "scope_id", "version", "policy", "created_at",
+                "updated_by"} <= pcols
+
+        # Откатываем схему к v6: колонок и таблицы политик ещё нет, а старый
+        # факт должен пережить миграцию без выдуманной категории/версии.
+        fid = int(con.execute(
+            f"INSERT INTO {schema}.facts(topic,kind,text,created_at,updated_at) "
+            "VALUES('m','fact','v7-legacy-fact',?,?) RETURNING id",
+            (ts, ts)).fetchone()["id"])
+        con.execute(f"ALTER TABLE {schema}.facts "
+                    "DROP CONSTRAINT facts_policy_version_chk")
+        con.execute(f"DROP INDEX {schema}.ix_facts_category")
+        con.execute(f"ALTER TABLE {schema}.facts DROP COLUMN category")
+        con.execute(f"ALTER TABLE {schema}.facts DROP COLUMN policy_version")
+        con.execute(f"ALTER TABLE {schema}.facts DROP COLUMN policy_ref")
+        con.execute(f"DROP TABLE {schema}.platform_policy")
+        con.execute(f"UPDATE {schema}.meta SET value='6' "
+                    "WHERE key='pg_schema_version'")
+        con.commit()
+        assert "category" not in _cols()
+
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+        anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
+        cols = _cols()
+        assert cols["category"]["data_type"] == "text"
+        assert cols["policy_version"]["data_type"] == "integer"
+        assert cols["policy_ref"]["data_type"] == "text"
+        legacy = dict(con.execute(
+            f"SELECT category, policy_version, policy_ref FROM {schema}.facts "
+            "WHERE id=?", (fid,)).fetchone())
+        assert legacy == {"category": "", "policy_version": 0, "policy_ref": ""}
+        con.execute(
+            f"INSERT INTO {schema}.platform_policy(scope_kind,scope_id,version,"
+            "policy,created_at,updated_by) VALUES('tenant','default',1,?,?,?)",
+            ('{"include":["deploy"]}', ts, "test"))
+        con.commit()
+        row = con.execute(
+            f"SELECT policy, version FROM {schema}.platform_policy "
+            "WHERE scope_kind='tenant' AND scope_id='default'").fetchone()
+        assert row["version"] == 1 and '"deploy"' in row["policy"]
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.facts(topic,kind,text,policy_version,"
+                "created_at,updated_at) VALUES('m','fact','bad-policy-version',"
+                "-3,?,?)", (ts, ts))
+        with pytest.raises(anamnesis.DB_ERRORS):
+            con.execute(
+                f"INSERT INTO {schema}.platform_policy(scope_kind,scope_id,version,"
+                "policy,created_at) VALUES('other','x',1,?,?)", ("{}", ts))
     finally:
         try:
             con.execute("SET search_path TO public")
@@ -998,7 +1104,7 @@ def test_pg_schema_v2_occurred_at_migration(api):
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
         ).fetchone()["value"] == str(pg_store.PG_SCHEMA_VERSION)
-        assert str(pg_store.PG_SCHEMA_VERSION) == "6"
+        assert str(pg_store.PG_SCHEMA_VERSION) == "7"
         assert con.execute(
             "SELECT 1 FROM pg_indexes WHERE schemaname=? "
             "AND indexname='ix_facts_occurred'", (schema,)).fetchone()
@@ -1069,7 +1175,7 @@ def test_pg_schema_v3_scopes_fact_meta_indexes_and_migration(api):
         assert cols["metadata"] == ("jsonb", "YES")
         assert str(con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"]) == "6" == str(pg_store.PG_SCHEMA_VERSION)
+).fetchone()["value"]) == "7" == str(pg_store.PG_SCHEMA_VERSION)
 
         idx = {r["indexname"] for r in con.execute(
             "SELECT indexname FROM pg_indexes WHERE schemaname=?", (schema,))}
@@ -1169,7 +1275,7 @@ def test_pg_schema_v3_scopes_fact_meta_indexes_and_migration(api):
         assert row["agent_id"] is None and row["metadata"] is None
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"] == "6"
+).fetchone()["value"] == "7"
         assert con.execute(
             "SELECT count(*) c FROM information_schema.tables "
             "WHERE table_schema=? AND table_name='fact_meta'",
@@ -1408,7 +1514,7 @@ def test_pg_schema_v4_auth_tables_indexes_and_migration(api):
         anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"] == "6" == str(pg_store.PG_SCHEMA_VERSION)
+).fetchone()["value"] == "7" == str(pg_store.PG_SCHEMA_VERSION)
         present = {r["table_name"] for r in con.execute(
             "SELECT table_name FROM information_schema.tables WHERE table_schema=?",
             (schema,))}
@@ -1505,7 +1611,7 @@ def test_pg_schema_v5_work_tables_indexes_and_migration(api):
         assert set(work_tables) <= present
         assert str(con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"]) == "6" == str(pg_store.PG_SCHEMA_VERSION)
+).fetchone()["value"]) == "7" == str(pg_store.PG_SCHEMA_VERSION)
 
         # BIGINT IDENTITY у суррогатных ключей.
         for table in ("work_project", "work_task", "work_session",
@@ -1788,7 +1894,7 @@ def test_pg_schema_v5_work_tables_indexes_and_migration(api):
         anamnesis.init_pg(con, dim=anamnesis.EMBED_DIM, schema=schema)
         assert con.execute(
             f"SELECT value FROM {schema}.meta WHERE key='pg_schema_version'"
-        ).fetchone()["value"] == "6" == str(pg_store.PG_SCHEMA_VERSION)
+).fetchone()["value"] == "7" == str(pg_store.PG_SCHEMA_VERSION)
         after = {r["table_name"] for r in con.execute(
             "SELECT table_name FROM information_schema.tables WHERE table_schema=?",
             (schema,))}
