@@ -260,6 +260,10 @@ CREATE TABLE IF NOT EXISTS facts(
   -- выдачи. У старых записей 0 и '' — историю обращений не выдумываем.
   use_count INTEGER NOT NULL DEFAULT 0 CHECK(use_count >= 0),
   last_used_at TEXT NOT NULL DEFAULT '',
+  -- Явная оценка полезности (P1 поиска): /feedback useful|wrong. Счётчики
+  -- участвуют в ранжировании отдельным множителем, а не через hits/use_count.
+  useful_count INTEGER NOT NULL DEFAULT 0 CHECK(useful_count >= 0),
+  wrong_count INTEGER NOT NULL DEFAULT 0 CHECK(wrong_count >= 0),
   valid_from TEXT NOT NULL DEFAULT '',
   invalid_at TEXT,
   superseded_by INTEGER,
@@ -1564,6 +1568,8 @@ def _memory_item(row) -> dict:
         "hits": int(f.get("hits") or 0),
         "use_count": int(f.get("use_count") or 0),
         "last_used_at": _iso_out(f.get("last_used_at")),
+        "useful_count": int(f.get("useful_count") or 0),
+        "wrong_count": int(f.get("wrong_count") or 0),
         "valid_from": _iso_out(f.get("valid_from")),
         "invalid_at": _iso_out(f.get("invalid_at")),
         "superseded_by": f.get("superseded_by"),
@@ -2487,6 +2493,14 @@ DECAY_POOL_BASE_FACTOR = 2
 DECAY_POOL_MIN = max(1, int(os.environ.get("ANAMNESIS_DECAY_POOL_MIN", "50")))
 DECAY_PROTECTED_KINDS = ("constraint", "decision")
 
+# --- P1 поиска: явная полезность и порог выдачи ------------------------------
+# /feedback useful|wrong даёт собственный, не зависящий от поисковых выдач
+# сигнал. Множитель ограничен 0.5…1.5: одна оценка меняет скор на ±25 %,
+# серия — до ±50 %, но не переворачивает выдачу бесконечно.
+FEEDBACK_WEIGHT = 0.5
+FEEDBACK_MIN_MULTIPLIER = 0.5
+FEEDBACK_MAX_MULTIPLIER = 1.5
+
 # Отсев частых термов в FTS-запросе: доля базы, выше которой слово считается
 # шумом и в MATCH не попадает. 0 — выключить фильтр. Обоснование — в docstring
 # `_fts_match`.
@@ -2864,6 +2878,26 @@ def _usage_decay_multiplier(fact: dict, ref_dt: datetime | None = None) -> float
     return max(DECAY_MIN_MULTIPLIER, min(DECAY_MAX_MULTIPLIER, mult))
 
 
+def _feedback_multiplier(fact: dict) -> float:
+    """Множитель явной полезности факта, 0.5…1.5; без оценок — 1.0.
+
+    useful и wrong — счётчики конкретной записи (не версии и не темы):
+      quality = (useful - wrong) / (useful + wrong + 1)
+      mult    = 1 + 0.5 * quality
+    Одна useful даёт 1.25, одна wrong — 0.75, равное число оценок — 1.0.
+    Нейтральная запись не меняет порядок; множитель применяется после
+    релевантностного score и decay, поэтому не влияет на min_score.
+    """
+    useful = max(0, int(fact.get("useful_count") or 0))
+    wrong = max(0, int(fact.get("wrong_count") or 0))
+    if useful == 0 and wrong == 0:
+        return 1.0
+    quality = (useful - wrong) / (useful + wrong + 1.0)
+    return max(FEEDBACK_MIN_MULTIPLIER,
+               min(FEEDBACK_MAX_MULTIPLIER,
+                   1.0 + FEEDBACK_WEIGHT * quality))
+
+
 def _decay_pool(limit: int, base: int, decay: bool | None = None) -> int:
     """Пул кандидатов канала: при decay не меньше 2×base, top_k×3, pool_min."""
     if decay is None:
@@ -2944,6 +2978,15 @@ def _migrate(con: sqlite3.Connection) -> None:
             con.commit()
             cols.add(name)
             LOG.info("миграция — facts.%s (обращения)", name)
+    # Явная оценка полезности: у старых записей 0/0, множитель 1.0.
+    for name, ddl in (
+            ("useful_count", "INTEGER NOT NULL DEFAULT 0 CHECK(useful_count >= 0)"),
+            ("wrong_count", "INTEGER NOT NULL DEFAULT 0 CHECK(wrong_count >= 0)")):
+        if name not in cols:
+            con.execute(f"ALTER TABLE facts ADD COLUMN {name} {ddl}")
+            con.commit()
+            cols.add(name)
+            LOG.info("миграция — facts.%s (обратная связь)", name)
     # Этап 7: категория и провенанс применённой политики. Старые факты
     # получают пустую категорию и версию 0 — задним числом политику не
     # приписываем и содержимое не переписываем.
@@ -3324,6 +3367,143 @@ def _tokens(text: str) -> int:
 
 _WORD = re.compile(r"[\w\.]+", re.UNICODE)
 
+# --- P1 поиска: морфология запроса ---------------------------------------------
+# Индекс хранит слова как есть: SQLite FTS5 unicode61 и PostgreSQL simple не
+# приводят словоформы к основе. Внешних стеммеров в зависимостях нет, поэтому
+# основа считается здесь и применяется к ЗАПРОСУ: «токенами» -> «токен»*, и
+# префикс находит «токен», «токена», «токену», «токенами» в обоих бэкендах без
+# пересборки индекса. Это компромисс: ловятся словоизменения, а не однокоренные
+# derivation-пары («настройка»/«настроить»); для них остаётся старое усечение.
+_RU_ENDINGS = tuple(sorted({
+    # падежные и родовые окончания существительных/прилагательных
+    "иями", "ями", "ами", "иях", "ях", "иям", "ям", "ием", "ией",
+    "ого", "его", "ому", "ему", "ими", "ыми", "ую", "юю", "ая", "яя",
+    "ое", "ее", "ые", "ие", "ий", "ый", "ой", "ия", "ии", "ию",
+    "ов", "ев", "ей", "ом", "ем", "им", "ым", "ах", "ам",
+    # глагольные окончания: достаточно длинные, чтобы не резать «совет»
+    "ируется", "ируются", "ировали", "ировать", "ирует", "ируют",
+    "ается", "аются", "яется", "яются", "уется", "уются",
+    "ает", "яет", "ует", "ают", "яют", "уют",
+    # инфинитив — только «ть»/«ться»: «-ять» резало бы «память» до «пам»
+    "ться", "тся", "ть", "ешь", "ишь", "ете", "ите",
+    "у", "ю", "а", "я", "ы", "и", "е", "о", "ь", "й",
+}, key=len, reverse=True))
+
+_EN_ENDINGS = tuple(sorted({
+    "izations", "ization", "ational", "ations", "ation", "ments", "ment",
+    "ities", "ity", "nesses", "ness", "ingly", "ings", "ing", "ied", "ies",
+    "ers", "er", "est", "ed", "es", "s", "ly", "ally", "al", "ous", "ive",
+    "ize", "ise", "tion", "sion", "ance", "ence", "able", "ible",
+}, key=len, reverse=True))
+
+
+def _stem_word(word: str) -> str:
+    """Грубая основа слова: отсечь словоизменительное окончание.
+
+    Это не словарь и не Snowball: список окончаний подобран под частые
+    русские падежи/роды и английские словоизменения. Задача — не получить
+    каноническую лемму, а укоротить ЗАПРОС до префикса, общего со всеми его
+    формами в тексте. Короткие слова и термины с цифрами/пунктуацией не
+    трогаем: «PRN1», «PSU450», «state.json» должны искаться как есть.
+    """
+    w = (word or "").lower().replace("ё", "е")
+    if len(w) < 3:
+        return w
+    if w.isascii() and w.isalpha():
+        endings = _EN_ENDINGS
+    elif w.isalpha() and all("\u0400" <= ch <= "\u04ff" for ch in w):
+        endings = _RU_ENDINGS
+    else:
+        return w
+    for suffix in endings:
+        if w.endswith(suffix) and len(w) - len(suffix) >= 3:
+            return w[:-len(suffix)]
+    return w
+
+
+def _query_forms(word: str, prefix: bool | None = None) -> tuple[list[str], str]:
+    """Формы одного слова запроса и основная форма для ранжирования.
+
+    Возвращает ``(forms, primary)``: OR-набор для MATCH (само слово и основа;
+    если стеммер ничего не снял — прежнее усечение) и форму, по которой
+    строится префиксный запрос в FTS-скоре. ``prefix=None`` означает
+    глобальный ``FTS_PREFIX``; при ``False`` формы — точные словоформы.
+    """
+    w = (word or "").lower()
+    forms = [w]
+    primary = w
+    use_prefix = FTS_PREFIX if prefix is None else bool(prefix)
+    if use_prefix and w:
+        stem = _stem_word(w)
+        if stem and stem != w and len(stem) >= 3:
+            forms.append(stem)
+            primary = stem
+        else:
+            # Старое усечение — запасной вариант, когда стеммер не дал новой
+            # формы («manim» -> «mani»); с настоящей основой оно лишнее и
+            # только добавляло шумных совпадений.
+            trunc = w[:-2] if len(w) >= 6 else (w[:-1] if len(w) == 5 else "")
+            if trunc and trunc not in forms and len(trunc) >= 3:
+                forms.append(trunc)
+    return forms, primary
+
+
+def _prefix_df(con, prefix: str) -> int:
+    """Сколько документов содержат слово, начинающееся с ``prefix``.
+
+    SQLite читает сумму ``doc`` по диапазону словаря fts5vocab, PostgreSQL —
+    ``count(*)`` по ``to_tsquery('simple', '<prefix>:*')``. Кеш общий на
+    _DF_TTL; при ошибке возвращается 0 (фильтр не должен ронять поиск).
+    """
+    if not prefix:
+        return 0
+    key = _db_key(con)
+    now = time.monotonic()
+    ck = (key, "p:" + prefix.lower())
+    hit = _DF_CACHE.get(ck)
+    if hit and now - hit[0] < _DF_TTL:
+        return hit[1]
+    if BACKEND == "postgres":
+        try:
+            doc = _pg_term_count(con, prefix, prefix=True)
+        except DB_ERRORS as exc:
+            _bump("df_fail")
+            LOG.warning("df недоступен (%s: %s)", type(exc).__name__, exc)
+            return 0
+    else:
+        doc = 0
+        try:
+            _vocab(con)
+            lo = prefix.lower()
+            doc = int(con.execute(
+                "SELECT coalesce(sum(doc), 0) FROM temp.facts_vocab "
+                "WHERE term >= ?1 AND term < ?2", (lo, lo + "\uffff"),
+            ).fetchone()[0] or 0)
+        except DB_ERRORS as exc:
+            _bump("df_fail")
+            LOG.warning("df недоступен (%s: %s)", type(exc).__name__, exc)
+            return 0
+    if len(_DF_CACHE) >= _DF_CACHE_MAX:
+        _DF_CACHE.clear()
+    _DF_CACHE[ck] = (now, doc)
+    return doc
+
+
+def _forms_df(con, forms: list[str]) -> int:
+    """df группы запроса: максимум по точному слову и префиксным основам.
+
+    Судить по точной словоформе нельзя: «locale» есть в одной записи, а его
+    усечение «loca» — в тысяче. При выключенном FTS_PREFIX группы состоят
+    только из точных словоформ, и префиксное расширение не считается.
+    """
+    if not forms:
+        return 0
+    doc = _term_df(con, forms[0])
+    if FTS_PREFIX:
+        for form in forms:
+            doc = max(doc, _prefix_df(con, form))
+    return doc
+
 
 def _shorten(text: str, limit: int) -> str:
     """Обрезает длинный факт по границе слова.
@@ -3406,7 +3586,7 @@ def _term_df(con: sqlite3.Connection | None, term: str, stem: str | None = None)
         try:
             doc = _pg_term_count(con, term)
             if stem and stem != term:
-                doc = max(doc, _pg_term_count(con, stem, True))
+                doc = max(doc, _prefix_df(con, stem))
         except DB_ERRORS as exc:
             _bump("df_fail")
             LOG.warning("df недоступен (%s: %s)", type(exc).__name__, exc)
@@ -3422,19 +3602,7 @@ def _term_df(con: sqlite3.Connection | None, term: str, stem: str | None = None)
                           (term.lower(),)).fetchone()
         doc = int(row[0]) if row else 0
         if stem and stem != term:
-            sk = (key, "s:" + stem)
-            sh = _DF_CACHE.get(sk)
-            if sh and now - sh[0] < _DF_TTL:
-                total = sh[1]
-            else:
-                lo = stem.lower()
-                total = int(con.execute(
-                    "SELECT coalesce(sum(doc), 0) FROM temp.facts_vocab "
-                    "WHERE term >= ?1 AND term < ?2", (lo, lo + "\uffff"),
-                ).fetchone()[0] or 0)
-                if len(_DF_CACHE) < _DF_CACHE_MAX:
-                    _DF_CACHE[sk] = (now, total)
-            doc = max(doc, total)
+            doc = max(doc, _prefix_df(con, stem))
     except DB_ERRORS as exc:
         # Не кешируем неудачу: иначе «словарь не скомпилирован» тихо выключает
         # фильтр на пять минут и снаружи неотличим от «фильтр не нужен».
@@ -3573,11 +3741,10 @@ def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
     фильтра не осталось ни одного терма — возвращаем исходный список: пустой
     MATCH означает не «ничего не нашлось», а «поиск не выполнялся».
     """
-    # Слово и его усечённая основа — одна группа. Судим по максимуму из двух
-    # частот: `locale` есть в 0,2 % базы, а основа `loca*` — в 72 %, и
-    # префиксный MATCH по основе матчит всё. Обратный случай тоже ловим: если
-    # слова нет в словаре вовсе, основа всё равно проверяется сама.
-    groups: list[tuple[str, list[str]]] = []
+    # Слово и его основа (плюс запасное усечение) — одна группа. Судим по
+    # максимуму df всех её форм: `locale` есть в одной записи, а усечение
+    # `loca*` — в тысяче, и префиксный MATCH по нему матчит всё.
+    groups: list[tuple[list[str], str]] = []
     for raw in _WORD.findall(q)[:12]:
         # `_WORD` тащит точку в токен («local.», «2026.»). В словаре FTS такого
         # терма нет → df=0 → фильтр молчит, и шумное слово возвращается через
@@ -3585,13 +3752,8 @@ def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
         t = raw.strip(".")
         if not t:
             continue
-        forms = [t]
-        if FTS_PREFIX:
-            if len(t) >= 6:
-                forms.append(t[:-2])
-            elif len(t) == 5:
-                forms.append(t[:-1])
-        groups.append((t, forms))
+        forms, primary = _query_forms(t)
+        groups.append((forms, primary))
     kept_groups = groups
     if con is not None and DF_MAX > 0:
         total = _fts_total(con)
@@ -3600,11 +3762,11 @@ def _fts_match(q: str, con: sqlite3.Connection | None = None) -> str:
             # df=20 — это уже 20 %, но выкидывать его нельзя, там весь корпус
             # мал. Фильтр включается, когда база достаточно большая.
             limit = max(DF_MAX * total, DF_MIN)
-            kept_groups = [(b, f) for b, f in groups
-                           if _term_df(con, b, f[1] if len(f) > 1 else None) <= limit]
+            kept_groups = [(f, p) for f, p in groups
+                           if _forms_df(con, f) <= limit]
             if not kept_groups:
                 kept_groups = groups
-    kept = [form for _base, forms in kept_groups for form in forms]
+    kept = [form for forms, _primary in kept_groups for form in forms]
     if BACKEND == "postgres":
         return pg_tsquery(kept, prefix=FTS_PREFIX, con=con)
     star = "*" if FTS_PREFIX else ""
@@ -3630,36 +3792,32 @@ def _pg_fts_rank_plan(con, q: str, max_df: int = 2000) -> tuple[str, list]:
     total = _fts_total(con)
     if not total:
         return "", []
-    groups: list[tuple[str, list[str]]] = []
+    groups: list[tuple[list[str], str]] = []
     for raw in _WORD.findall(q)[:12]:
         t = raw.strip(".")
         if not t:
             continue
-        forms = [t]
-        if FTS_PREFIX:
-            if len(t) >= 6:
-                forms.append(t[:-2])
-            elif len(t) == 5:
-                forms.append(t[:-1])
-        groups.append((t, forms))
+        forms, primary = _query_forms(t)
+        groups.append((forms, primary))
     if DF_MAX > 0:
         limit = max(DF_MAX * total, DF_MIN)
-        kept = [(b, f) for b, f in groups
-                if _term_df(con, b, f[1] if len(f) > 1 else None) <= limit]
+        kept = [(f, p) for f, p in groups if _forms_df(con, f) <= limit]
         if kept:
             groups = kept
     parts: list[str] = []
     params: list = []
-    for base, forms in groups:
-        # Для скора берём только полное слово, без усечённой основы: форма
-        # с :* расширяет совпадение, но размывает IDF-вес rare-term'ов.
-        df = _term_df(con, base)
+    for forms, primary in groups:
+        # Скор считаем по основной форме (основе запроса), а не по точной
+        # словоформе: у «deployments» точной лексемы в тексте может не быть,
+        # а префикс 'deploy':* находит deploy/deployed/deployments. IDF — по
+        # df группы, потому что префикс матчит шире одной словоформы.
+        df = _forms_df(con, forms)
         if df <= 0 or df > max_df:
             continue
         idf = math.log(1.0 + (total - df + 0.5) / (df + 0.5))
         if idf <= 0:
             continue
-        tq = pg_tsquery([base], prefix=False, con=con)
+        tq = pg_tsquery([primary], prefix=FTS_PREFIX, con=con)
         if not tq:
             continue
         parts.append("ts_rank_cd(fs.document, to_tsquery('simple', ?), 4) * ?")
@@ -3739,18 +3897,17 @@ def _pg_bm25_rerank(con, q: str, rows: list, avgdl: float | None = None,
     if not total:
         return rows
     forms: list[tuple[list[str], float]] = []
+    use_prefix = bool(prefix_forms and FTS_PREFIX)
     for raw in _WORD.findall(q)[:12]:
         base = raw.strip(".")
         if not base:
             continue
-        variants = [base]
-        if prefix_forms and FTS_PREFIX:
-            if len(base) >= 6:
-                variants.append(base[:-2])
-            elif len(base) == 5:
-                variants.append(base[:-1])
+        # Те же формы, что у _fts_match: слово, основа стеммера, запасное
+        # усечение. Ранжирование обязано видеть ровно те термы, по которым
+        # шёл MATCH, иначе вес BM25 разойдётся с SQLite.
+        variants, _primary = _query_forms(base, prefix=use_prefix)
         for form in variants:
-            parts, idf = _pg_bm25_form_info(con, form, total, prefix=prefix_forms)
+            parts, idf = _pg_bm25_form_info(con, form, total, prefix=use_prefix)
             if parts and idf > 0:
                 forms.append((parts, idf))
     if not forms:
@@ -3780,7 +3937,7 @@ def _pg_bm25_rerank(con, q: str, rows: list, avgdl: float | None = None,
         for parts, idf in forms:
             if len(parts) == 1:
                 pref = parts[0]
-                if prefix_forms:
+                if use_prefix:
                     tf = sum(len(poss) for lex, poss in lexmap.items()
                              if lex.startswith(pref))
                 else:
@@ -3793,7 +3950,7 @@ def _pg_bm25_rerank(con, q: str, rows: list, avgdl: float | None = None,
                     for j, part in enumerate(parts):
                         at = posmap.get(st + j)
                         # FTS5: в фразе "a b"* префикс только у последнего токена.
-                        want_prefix = prefix_forms and j == n - 1
+                        want_prefix = use_prefix and j == n - 1
                         if not at or not any(
                                 lex.startswith(part) if want_prefix else lex == part
                                 for lex in at):
@@ -4591,7 +4748,7 @@ def _merge_duplicate_pair(con: sqlite3.Connection, keep_id: int, drop_id: int,
     """
     rows = {int(r["id"]): dict(r) for r in con.execute(
         "SELECT id, text, tags, hits, use_count, last_used_at, pinned, "
-        "duplicate_count, source, topic, kind, "
+        "useful_count, wrong_count, duplicate_count, source, topic, kind, "
         "archived_at "
         "FROM facts "
         "WHERE id IN (?,?)", (int(keep_id), int(drop_id)))}
@@ -4612,11 +4769,14 @@ def _merge_duplicate_pair(con: sqlite3.Connection, keep_id: int, drop_id: int,
     last_used = max(str(keep.get("last_used_at") or ""),
                     str(drop.get("last_used_at") or ""))
     cur = con.execute(
-        "UPDATE facts SET text=?, tags=?, hits=?, use_count=?, last_used_at=?, pinned=?, "
+        "UPDATE facts SET text=?, tags=?, hits=?, use_count=?, last_used_at=?, "
+        "useful_count=?, wrong_count=?, pinned=?, "
         "duplicate_count=duplicate_count+?, updated_at=?, verified_at=? WHERE id=?",
         (text, tags, int(keep["hits"] or 0) + int(drop["hits"] or 0),
          int(keep.get("use_count") or 0) + int(drop.get("use_count") or 0),
          last_used,
+         int(keep.get("useful_count") or 0) + int(drop.get("useful_count") or 0),
+         int(keep.get("wrong_count") or 0) + int(drop.get("wrong_count") or 0),
          1 if (keep["pinned"] or drop["pinned"]) else 0,
          int(drop["duplicate_count"] or 0) + 1, now_iso, now_iso, int(keep_id)))
     if cur.rowcount != 1:
@@ -7714,7 +7874,8 @@ async def _recall_run(
     include_superseded: bool = False,
     include_expired: bool = False,
     include_archived: bool = False,
-    track_hits: bool = True,
+    track_hits: bool = False,
+    min_score: float | None = None,
     layered: bool = LAYER_MODE_DEFAULT,
     chat_max_chars: int = CHAT_MAX_CHARS,
     reference_date: str = "",
@@ -7832,6 +7993,12 @@ async def _recall_run(
         epar_f = epar_b = (effective_now,)
     fts_hits = vec_hits = rare_hits = 0
     ent_map: dict[int, float] = {}
+    # P1 поиска: причина, по которой векторный канал не участвовал в этой
+    # выдаче. До блока вектора здесь «ок»; ниже он заменяется конкретным кодом.
+    vector_reason = ("empty_query" if not q.strip()
+                     else ("vec_w_zero" if vec_w <= 0 else "ok"))
+    vector_error = ""
+    vector_used = False
     con = _conn()
     try:
         match = _fts_match(q, con)
@@ -8001,57 +8168,69 @@ async def _recall_run(
         # иначе найденные вектором записи вливаются в выдачу со скором 0 и молча
         # вытесняют лексические хиты, а эмбеддинг запроса всё равно считается.
         vec = await _embed(q)
-        if vec is not None:
+        if vec is None:
+            vector_reason = ("embed_not_configured" if not EMBED_URL
+                             else "embed_failed")
+        elif not _vec_ready:
+            vector_reason = "index_unavailable"
+            vector_error = redact_secrets(_vec_error or "")[:300]
+        else:
             hits: list = []
-            if not hits and _vec_ready:
+            con = None
+            try:
                 con = _conn()
-                try:
-                    # При активных фильтрах добираем больше соседей: часть
-                    # отсеется проверкой видимости/фильтром после KNN.
-                    knn_n = _decay_pool(
-                        limit,
-                        max(limit * 2, POOL_MIN) * (
-                            2 if _filters_active(flt) else 1))
-                    if BACKEND == "postgres":
-                        pg_apply_hnsw_search(con)
-                        vec_op = pg_vector_operator()
-                        if filt_f:
-                            # Фильтр области/метаданных — до LIMIT: иначе чужие
-                            # ближайшие соседи вытеснили бы всю выборку.
-                            cur = con.execute(
-                                f"SELECT fv.fact_id, (fv.embedding {vec_op} ?::vector) "
-                                "AS distance FROM fact_vec fv "
-                                "JOIN facts f ON f.id=fv.fact_id "
-                                "WHERE 1=1" + filt_f +
-                                " ORDER BY distance LIMIT ?",
-                                (pg_vec_literal(vec), *filt_f_params, knn_n),
-                            )
-                        else:
-                            cur = con.execute(
-                                f"SELECT fact_id, (embedding {vec_op} ?::vector) AS distance "
-                                "FROM fact_vec ORDER BY distance LIMIT ?",
-                                (pg_vec_literal(vec), knn_n),
-                            )
+                # При активных фильтрах добираем больше соседей: часть
+                # отсеется проверкой видимости/фильтром после KNN.
+                knn_n = _decay_pool(
+                    limit,
+                    max(limit * 2, POOL_MIN) * (
+                        2 if _filters_active(flt) else 1))
+                if BACKEND == "postgres":
+                    pg_apply_hnsw_search(con)
+                    vec_op = pg_vector_operator()
+                    if filt_f:
+                        # Фильтр области/метаданных — до LIMIT: иначе чужие
+                        # ближайшие соседи вытеснили бы всю выборку.
+                        cur = con.execute(
+                            f"SELECT fv.fact_id, (fv.embedding {vec_op} ?::vector) "
+                            "AS distance FROM fact_vec fv "
+                            "JOIN facts f ON f.id=fv.fact_id "
+                            "WHERE 1=1" + filt_f +
+                            " ORDER BY distance LIMIT ?",
+                            (pg_vec_literal(vec), *filt_f_params, knn_n),
+                        )
                     else:
-                        vec_blob = struct.pack(f"{len(vec)}f", *vec)
-                        if filt_b:
-                            cur = con.execute(
-                                "SELECT fact_id, distance FROM fact_vec "
-                                "WHERE embedding MATCH ? AND k = ? AND fact_id IN "
-                                "(SELECT id FROM facts WHERE 1=1" + filt_b + ") "
-                                "ORDER BY distance",
-                                (vec_blob, knn_n, *filt_b_params),
-                            )
-                        else:
-                            cur = con.execute(
-                                "SELECT fact_id, distance FROM fact_vec "
-                                "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-                                (vec_blob, knn_n),
-                            )
-                    hits = [(int(r["fact_id"]), 1.0 - float(r["distance"])) for r in cur]
-                except Exception as exc:
-                    LOG.warning("vector search failed (%s)", exc)
-                finally:
+                        cur = con.execute(
+                            f"SELECT fact_id, (embedding {vec_op} ?::vector) AS distance "
+                            "FROM fact_vec ORDER BY distance LIMIT ?",
+                            (pg_vec_literal(vec), knn_n),
+                        )
+                else:
+                    vec_blob = struct.pack(f"{len(vec)}f", *vec)
+                    if filt_b:
+                        cur = con.execute(
+                            "SELECT fact_id, distance FROM fact_vec "
+                            "WHERE embedding MATCH ? AND k = ? AND fact_id IN "
+                            "(SELECT id FROM facts WHERE 1=1" + filt_b + ") "
+                            "ORDER BY distance",
+                            (vec_blob, knn_n, *filt_b_params),
+                        )
+                    else:
+                        cur = con.execute(
+                            "SELECT fact_id, distance FROM fact_vec "
+                            "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+                            (vec_blob, knn_n),
+                        )
+                hits = [(int(r["fact_id"]), 1.0 - float(r["distance"])) for r in cur]
+                vector_used = True
+                vector_reason = "ok"
+            except Exception as exc:
+                vector_reason = "search_failed"
+                vector_error = redact_secrets(
+                    f"{type(exc).__name__}: {exc}")[:300]
+                LOG.warning("vector search failed (%s)", exc)
+            finally:
+                if con is not None:
                     con.close()
             vec_hits = len(hits)
             for rank, (fid, _score) in enumerate(hits):
@@ -8148,11 +8327,19 @@ async def _recall_run(
                             max_rrf=max_rrf, prio_w=prio_w,
                             time_basis=time_basis, ref_dt=ref_dt)
 
+    def _feedback_mult(fact) -> float:
+        return _feedback_multiplier(fact)
+
     def _score(pair):
         # Затухание — уже после весов и порогов релевантности, но до финального
         # order/limit: множитель не отбрасывает запись, только меняет порядок.
         score = _score_plain(pair)
-        return score * _decay_mult(pair[0]) if use_decay else score
+        if use_decay:
+            score *= _decay_mult(pair[0])
+        # Явная полезность — отдельный множитель 0.5…1.5; при нулях он 1.0,
+        # поэтому поведение по умолчанию не меняется. score_no_decay остаётся
+        # релевантностью до decay и feedback: по нему работает min_score.
+        return score * _feedback_mult(pair[0])
 
     ordered = sorted(merged.values(), key=lambda x: -_score(x))
 
@@ -8162,6 +8349,21 @@ async def _recall_run(
         if scores:
             order = sorted(range(len(head)), key=lambda i: -scores[i])
             ordered = [head[i] for i in order] + ordered[len(head):]
+    candidates_total = len(ordered)
+    dropped_score = 0
+    if min_score is not None:
+        # Та же семантика, что у /recall_hook: порог по score_no_decay и
+        # точные хиты сущностей (ent: 1) его не боятся. Фильтр идёт до слоёв,
+        # чтобы limit мог добраться до следующих подходящих кандидатов.
+        min_floor = float(min_score)
+        kept = []
+        for pair in ordered:
+            if (int(pair[0]["id"]) in ent_map
+                    or _score_plain(pair) >= min_floor):
+                kept.append(pair)
+            else:
+                dropped_score += 1
+        ordered = kept
     # --- слои: роль записи в ответе, а не возрастная корзина -------------------
     # Бюджет 800 делится 270/330/140/60. Смысл в том, что cluster `chat` — это
     # 25 % базы, и без кэпа он вытесняет правила и рабочую память просто потому,
@@ -8296,9 +8498,12 @@ async def _recall_run(
                 # тот же score до множителя, чтобы это не было «магией».
                 "score_no_decay": round(_score_plain((fact, rrf)), 5),
                 "decay_multiplier": round(_decay_mult(fact), 4),
+                "feedback_multiplier": round(_feedback_mult(fact), 4),
                 # Состояние обращения на момент скоринга (до инкремента ниже).
                 "use_count": int(fact.get("use_count") or 0),
                 "last_used_at": _iso_out(fact.get("last_used_at")),
+                "useful_count": int(fact.get("useful_count") or 0),
+                "wrong_count": int(fact.get("wrong_count") or 0),
                 # RRF до веса приоритета: иначе не отличить «поднялось по
                 # релевантности» от «поднялось приоритетом».
                 "base_score": round(rrf, 5),
@@ -8425,11 +8630,15 @@ async def _recall_run(
         "items": items,
         "tokens_est": used,
         "budget": budget,
+        "min_score": min_score,
         "dropped": {"dup": dropped_dup, "topic": dropped_topic,
                     "layer": dropped_layer, "budget": dropped_budget,
-                    "cands": len(ordered)},
+                    "score": dropped_score, "cands": candidates_total},
         "temporal_w": temporal_w,
         "vectors": bool(EMBED_URL and _vec_ready),
+        "vector_reason": vector_reason,
+        "vector_error": vector_error,
+        "vector_used": vector_used,
         "as_of": as_of or "",
         # Опорная дата свежести и выбранная основа времени. reference_date —
         # не снимок знаний (as_of), а «сегодня» для возраста/temporal-буста.
@@ -8450,6 +8659,11 @@ async def _recall_run(
             "pool_min": DECAY_POOL_MIN,
             "protected_kinds": list(DECAY_PROTECTED_KINDS),
             "protected_pinned": True,
+        },
+        "feedback": {
+            "weight": FEEDBACK_WEIGHT,
+            "min_multiplier": FEEDBACK_MIN_MULTIPLIER,
+            "max_multiplier": FEEDBACK_MAX_MULTIPLIER,
         },
         "occurred_from": occurred_from_norm,
         "occurred_to": occurred_to_norm,
@@ -8517,7 +8731,8 @@ async def recall(
     include_superseded: bool = Query(False),
     include_expired: bool = Query(False),
     include_archived: bool = Query(False),
-    track_hits: bool = Query(True),
+    track_hits: bool = Query(False),
+    min_score: float | None = Query(None, ge=0.0, le=1.0),
     chat_max_chars: int = Query(CHAT_MAX_CHARS, ge=0, le=4000),
 ):
     metadata_pairs = _metadata_pairs_from_query(request.query_params.multi_items())
@@ -8540,7 +8755,48 @@ async def recall(
                              include_expired=include_expired,
                              include_archived=include_archived,
                              chat_max_chars=chat_max_chars,
-                             track_hits=track_hits)
+                             track_hits=track_hits, min_score=min_score)
+
+
+class FeedbackIn(BaseModel):
+    id: int = Field(..., ge=1)
+    verdict: str = Field(..., pattern="^(useful|wrong)$")
+
+
+@app.post("/feedback", dependencies=[Depends(require_token)])
+async def feedback(body: FeedbackIn):
+    """Явная полезность факта: useful поднимает, wrong опускает в /recall.
+
+    Счётчики useful_count/wrong_count принадлежат конкретной записи (версии),
+    не теме и не store. Повторный вызов добавляет ещё одну оценку; оценки не
+    трогают hits/use_count/last_used_at и не пишутся в историю версий.
+    Множитель ранжирования — 0.5…1.5, без оценок он равен 1.0.
+    """
+    column = "useful_count" if body.verdict == "useful" else "wrong_count"
+    con = _conn()
+    try:
+        with _lock:
+            cur = con.execute(
+                f"UPDATE facts SET {column}={column}+1 WHERE id=?", (body.id,))
+            if cur.rowcount != 1:
+                con.rollback()
+                raise HTTPException(status_code=404,
+                                    detail=f"fact {body.id} not found")
+            row = con.execute(
+                "SELECT useful_count, wrong_count FROM facts WHERE id=?",
+                (body.id,)).fetchone()
+            con.commit()
+    finally:
+        con.close()
+    fact = dict(row) if row is not None else {}
+    return {
+        "ok": True,
+        "id": body.id,
+        "verdict": body.verdict,
+        "useful_count": int(fact.get("useful_count") or 0),
+        "wrong_count": int(fact.get("wrong_count") or 0),
+        "feedback_multiplier": round(_feedback_multiplier(fact), 4),
+    }
 
 
 @app.get("/memories", dependencies=[Depends(require_token)])
@@ -8960,7 +9216,8 @@ async def source_version(path: str = Query(..., min_length=3, max_length=512),
     con = _conn()
     try:
         old = [dict(r) for r in con.execute(
-            "SELECT id, source_line, hits, use_count, last_used_at, pinned FROM facts "
+            "SELECT id, source_line, hits, use_count, last_used_at, "
+            "useful_count, wrong_count, pinned FROM facts "
             "WHERE source_path=? AND invalid_at IS NULL AND archived_at=''", (path,))]
     finally:
         con.close()
@@ -9010,6 +9267,8 @@ async def source_version(path: str = Query(..., min_length=3, max_length=512),
                         "pinned=CASE WHEN ? > pinned THEN ? ELSE pinned END, "
                         "hits=CASE WHEN ? > hits THEN ? ELSE hits END, "
                         "use_count=CASE WHEN ? > use_count THEN ? ELSE use_count END, "
+                        "useful_count=CASE WHEN ? > useful_count THEN ? ELSE useful_count END, "
+                        "wrong_count=CASE WHEN ? > wrong_count THEN ? ELSE wrong_count END, "
                         "last_used_at=CASE WHEN ?<>'' AND (?>last_used_at OR last_used_at='') "
                         "THEN ? ELSE last_used_at END, "
                         "source_hash=CASE WHEN ?<>'' THEN ? ELSE source_hash END "
@@ -9017,6 +9276,8 @@ async def source_version(path: str = Query(..., min_length=3, max_length=512),
                         (int(prev["pinned"] or 0), int(prev["pinned"] or 0),
                          int(prev["hits"] or 0), int(prev["hits"] or 0),
                          int(prev.get("use_count") or 0), int(prev.get("use_count") or 0),
+                         int(prev.get("useful_count") or 0), int(prev.get("useful_count") or 0),
+                         int(prev.get("wrong_count") or 0), int(prev.get("wrong_count") or 0),
                          str(prev.get("last_used_at") or ""),
                          str(prev.get("last_used_at") or ""),
                          str(prev.get("last_used_at") or ""),
@@ -9146,7 +9407,8 @@ _FACT_HISTORY_COLUMNS = (
     "updated_at, occurred_at, hits, valid_from, invalid_at, superseded_by, expires_at, "
     "review_after, verified_at, duplicate_count, revision_count, ent_at, "
     "source_path, source_line, episode_id, source_hash, archived_at, "
-    "use_count, last_used_at, category, policy_version, policy_ref"
+    "use_count, last_used_at, useful_count, wrong_count, category, "
+    "policy_version, policy_ref"
 )
 
 
@@ -9714,15 +9976,18 @@ def _mf_reconcile(con, doc_id: int, path: str, blocks: list[dict], now: str) -> 
         expires = b.get("expires_at") or None
         review = b.get("review_after") or None
         valid_from = b.get("valid_from") or now
-        old_hits = old_rev = old_use = 0
+        old_hits = old_rev = old_use = old_useful = old_wrong = 0
         old_used_at = ""
         if old_fid:
             o = con.execute(
-                "SELECT hits, use_count, last_used_at, revision_count FROM facts WHERE id=?",
+                "SELECT hits, use_count, last_used_at, revision_count, "
+                "useful_count, wrong_count FROM facts WHERE id=?",
                 (old_fid,)).fetchone()
             if o:
                 old_hits, old_rev = int(o["hits"] or 0), int(o["revision_count"] or 0)
                 old_use = int(o["use_count"] or 0)
+                old_useful = int(o["useful_count"] or 0)
+                old_wrong = int(o["wrong_count"] or 0)
                 old_used_at = str(o["last_used_at"] or "")
         if fr is None:
             cur = con.execute(
@@ -9735,8 +10000,9 @@ def _mf_reconcile(con, doc_id: int, path: str, blocks: list[dict], now: str) -> 
             fid = int(cur.fetchone()["id"])
             if old_fid:
                 con.execute(
-                    "UPDATE facts SET hits=?, use_count=?, last_used_at=? WHERE id=?",
-                    (old_hits, old_use, old_used_at, fid))
+                    "UPDATE facts SET hits=?, use_count=?, last_used_at=?, "
+                    "useful_count=?, wrong_count=? WHERE id=?",
+                    (old_hits, old_use, old_used_at, old_useful, old_wrong, fid))
             changed = True
         else:
             fid = int(fr["id"])
@@ -9747,9 +10013,10 @@ def _mf_reconcile(con, doc_id: int, path: str, blocks: list[dict], now: str) -> 
                     "UPDATE facts SET tags=?, pinned=?, priority=?, expires_at=?, "
                     "review_after=?, valid_from=?, updated_at=?, invalid_at=NULL, "
                     "superseded_by=NULL, source='memfs', source_hash='', "
-                    "revision_count=?, hits=?, use_count=?, last_used_at=? WHERE id=?",
+                    "revision_count=?, hits=?, use_count=?, last_used_at=?, "
+                    "useful_count=?, wrong_count=? WHERE id=?",
                     (tags, pinned, prio, expires, review, valid_from, now,
-                     rev, old_hits, old_use, old_used_at, fid))
+                     rev, old_hits, old_use, old_used_at, old_useful, old_wrong, fid))
             else:
                 con.execute(
                     "UPDATE facts SET tags=?, pinned=?, priority=?, expires_at=?, "

@@ -295,6 +295,22 @@ test("recall accepts query string, params object and object form", async () => {
   assert.deepEqual(queryOf(calls[3].url), { q: "fresh", budget: "400", flag: "false" });
 });
 
+test("feedback posts id and verdict forms", async () => {
+  const { client, calls } = makeClient(
+    ok({ ok: true, id: 7, verdict: "useful" }),
+    ok({ ok: true, id: 7, verdict: "wrong" }),
+    ok({ ok: true, id: 8, verdict: "useful" }),
+  );
+  await client.feedback(7);
+  assert.equal(calls[0].method, "POST");
+  assert.equal(pathOf(calls[0].url), "/feedback");
+  assert.deepEqual(calls[0].body, { id: 7, verdict: "useful" });
+  await client.feedback(7, "wrong");
+  assert.deepEqual(calls[1].body, { id: 7, verdict: "wrong" });
+  await client.feedback({ id: 8, verdict: "useful" });
+  assert.deepEqual(calls[2].body, { id: 8, verdict: "useful" });
+});
+
 test("factHistory builds path and context_lines", async () => {
   const { client, calls } = makeClient(
     ok({ ok: true, versions: [] }),

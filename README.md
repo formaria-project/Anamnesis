@@ -44,6 +44,14 @@ backend comparison see [postgres.md](docs/postgres.md).
   graph channels with Reciprocal Rank Fusion, then applies per-topic caps,
   near-duplicate removal and the `budget`. The response reports `tokens_est`,
   `budget` and `dropped`.
+- **Search quality controls.** `/recall` supports an optional `min_score`, a
+  query-side stemmer for inflected word forms (works on both SQLite and
+  PostgreSQL without rebuilding the FTS index), a diagnostic `vector_reason`
+  when the vector channel cannot contribute, and explicit usefulness feedback:
+  `POST /feedback` with `useful`/`wrong` shifts a fact's rank within
+  `0.5×…1.5×`. Plain `/recall` no longer updates usage unless
+  `track_hits=true` is passed. See [docs/retrieval.md](docs/retrieval.md) and
+  [docs/api.md](docs/api.md).
 - **Event time as well as write time.** An optional `occurred_at` records when
   the event happened, separately from when the fact was stored. `/recall`
   supports `time_basis=occurred`, a `reference_date` for freshness and an
@@ -367,8 +375,8 @@ LLM consolidation and dream are disabled until both `ANAMNESIS_LLM_URL` and
 `ANAMNESIS_LLM_MODEL` are set.
 
 **Usage-based decay (stage 6, opt-in).** Facts now carry `use_count` and
-`last_used_at`; a real `/recall` with `track_hits=true` updates them in one
-batch. `ANAMNESIS_DECAY=1` enables an experimental `0.3…1.5` score multiplier
+`last_used_at`; a `/recall` with explicit `track_hits=true` (the default is
+`false`) updates them in one batch. `ANAMNESIS_DECAY=1` enables an experimental `0.3…1.5` score multiplier
 by freshness and frequency of use, protects `pinned`/`constraint`/`decision`,
 and expands the candidate pool. The flag is off by default, is global to the
 process and is read at import. Hook, `/context` and `/memories` never update

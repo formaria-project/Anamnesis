@@ -574,6 +574,21 @@ export class AnamnesisClient {
   }
 
   /**
+   * POST /feedback: feedback(id, verdict = "useful") или
+   * feedback({ id, verdict }). verdict — "useful"|"wrong". Оценка меняет
+   * ранжирование recall множителем 0.5…1.5; id и verdict проверяет сервер.
+   */
+  async feedback(idOrOptions, verdict = "useful") {
+    let body;
+    if (idOrOptions !== null && typeof idOrOptions === "object") {
+      body = { ...idOrOptions };
+    } else {
+      body = { id: idOrOptions, verdict };
+    }
+    return this.#request("POST", "/feedback", { body });
+  }
+
+  /**
    * GET /memories: страница фактов и те же фильтры, что у recall.
    * Возвращает { ok, count, items, next_cursor }; для следующей страницы
    * передайте cursor: page.next_cursor. Пустой next_cursor — конец списка.

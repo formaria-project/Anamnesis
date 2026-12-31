@@ -35,6 +35,25 @@ def test_single_fact_history(client):
     assert h["changes"] == []
 
 
+def test_short_near_duplicate_from_review_stays_two_single_version_facts(client):
+    """Пример из отзыва на 0.2.0: у короткого текста меньше 5 основ, поэтому
+    Jaccard 0.375 не запускает near-dup и обе записи остаются активными."""
+    short = "Деплой на прод только по команде."
+    long = "Деплой на прод только по прямой команде Евгения, через GitLab CI."
+    a = _remember(client, text=short, topic="fact-history/deploy", kind="fact")
+    b = _remember(client, text=long, topic="fact-history/deploy", kind="fact")
+    assert a["action"] == b["action"] == "inserted", (a, b)
+    assert a["id"] != b["id"]
+
+    for fid, text in ((a["id"], short), (b["id"], long)):
+        h = _history(client, fid)
+        assert h["count"] == 1 and h["head_id"] == fid
+        assert len(h["versions"]) == 1
+        assert h["versions"][0]["state"] == "active"
+        assert h["versions"][0]["text"] == text
+        assert h["changes"] == []
+
+
 def test_merged_fact_lineage_and_diff(client):
     a = _remember(client, text=SHORT, topic="fact-history/queue", kind="fact")
     b = _remember(client, text=LONG, topic="fact-history/queue", kind="fact")

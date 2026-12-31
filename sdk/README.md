@@ -163,6 +163,7 @@ try {
 | `remember(text, topic="general", kind="fact", tags="", source="sdk", pinned=False, agent_id=None, metadata=None, **extra)` | `remember(text, { topic, kind, tags, source, pinned, agent_id, metadata, ...extra })` | `POST /remember` |
 | `remember_bulk(items)` | `rememberBulk(items)` / `remember_bulk(items)` | `POST /remember_bulk` |
 | `recall(query="", **params)` | `recall(query = "", params = {})` | `GET /recall` |
+| `feedback(fact_id=None, verdict="useful", **extra)` (или `feedback(id=7, verdict="wrong")`) | `feedback(id, verdict = "useful")` / `feedback({ id, verdict })` | `POST /feedback` |
 | `memories(limit=20, cursor=None, **filters)` | `memories(options = {})` | `GET /memories` |
 | `fact_history(fact_id, context_lines=2)` | `factHistory(factId, contextLines = 2)` / `fact_history(...)` | `GET /fact/{id}/history` |
 | `context(budget=800)` → `str` | `context(budget = 800)` → `string` | `GET /context` |
@@ -264,8 +265,34 @@ expectedVersion })` и snake_case-алиасы возвращают JSON API к�
 `decay_multiplier`, `use_count` и `last_used_at`, а в ответе есть блок `decay`
 (см. [docs/api.md](../docs/api.md#get-recall)); `memories` отдаёт `use_count` и
 `last_used_at`. Флаг `ANAMNESIS_DECAY` действует на сервере и по умолчанию
-выключен. Передавайте `track_hits=False` (JS: `track_hits: false`) для
-read-only сравнений, чтобы вызовы не меняли usage.
+выключен. `track_hits` по умолчанию **`false`**: обычный `recall` больше не
+меняет `hits`/usage. Передайте `track_hits=True` (JS: `track_hits: true`) там,
+где нужна статистика обращений.
+
+Для качества поиска (P1) `recall` принимает `min_score=0…1` (отсечка по
+`score_no_decay`; `ent: 1` не отсекается) и возвращает поля `min_score`,
+`vector_reason`/`vector_error`/`vector_used`, `feedback_multiplier`,
+`useful_count`, `wrong_count` и блок `feedback`. Явная оценка полезности:
+
+```python
+client.feedback(7, "useful")      # или client.feedback(id=7, verdict="wrong")
+found = client.recall("доставка заказов", min_score=0.02, track_hits=True)
+```
+
+```js
+await client.feedback(7, "useful");          // или feedback({ id: 7, verdict: "wrong" })
+const found = await client.recall("order delivery", {
+  min_score: 0.02, track_hits: true,
+});
+```
+
+`feedback` возвращает `{ok, id, verdict, useful_count, wrong_count,
+feedback_multiplier}`; `useful`/`wrong` — единственные допустимые значения
+`verdict`, неизвестный id даёт `404`, другой verdict — `422`. Оценки не
+меняют `hits`, `use_count` и `last_used_at`; сервер применяет множитель
+`0.5…1.5` при ранжировании. Подробности — в
+[docs/api.md](../docs/api.md#post-feedback) и
+[docs/retrieval.md](../docs/retrieval.md#явная-полезность-post-feedback).
 
 `metadata` в Python-`remember` должен быть `Mapping` (иначе `TypeError`), а
 `recall`/`memories` раскладывают mapping в `metadata.<key>=...` с JSON-типами:

@@ -47,6 +47,7 @@ API-токенах; см. раздел «Вход в веб-консоль». AP
 | POST | `/ingest` | событие в очередь; эмбеддинги считает воркер |
 | GET | `/ingest/stats` | глубина и состав очереди, последние ошибки |
 | GET | `/recall` | гибридный поиск в бюджете |
+| POST | `/feedback` | явная оценка полезности факта: `useful` или `wrong` |
 | GET | `/memories` | read-only список фактов с фильтрами и keyset-пагинацией; инспектор/отладка, не замена `/recall` |
 | GET | `/fact/{fact_id}/history` | история версий факта: цепочка замен и unified diff |
 | POST | `/recall_hook` | блок памяти, готовый к вставке в промпт |
@@ -398,7 +399,20 @@ near-dup-поиск, семантическая консолидация и `ON 
 | `include_superseded` | false | | вернуть и погашенные, с полями `invalid_at` / `superseded_by` |
 | `include_expired` | false | | вернуть и записи с истёкшим TTL (по умолчанию скрыты) |
 | `include_archived` | false | | вернуть и архивные записи (`archived_at<>''`); с ними приходит поле `archived_at` |
-| `track_hits` | true | | учитывать реальную выдачу: увеличивать `hits`, `use_count` и ставить `last_used_at` у возвращённых записей (одним батчем); `false` — для сравнений и read-only прогонов, не меняет ни одно из полей |
+| `min_score` | — | 0…1 | отсечь кандидатов с `score_no_decay` ниже порога; `ent: 1` не отсекается, см. ниже |
+| `track_hits` | false | | `true` — учитывать реальную выдачу: увеличивать `hits`, `use_count` и ставить `last_used_at` у возвращённых записей (одним батчем); по умолчанию не меняет ни одно из полей |
+
+`track_hits=false` — дефолт: обычный `/recall` не искажает статистику
+использования, для замеров его больше не нужно выключать явно. Явный
+`track_hits=true` обновляет `hits`, `use_count` и `last_used_at` одним
+батчем; счётчики обратной связи (`useful_count`/`wrong_count`) он не трогает.
+
+`min_score` (0…1, по умолчанию не задан) отсекает кандидатов с
+`score_no_decay < min_score` после rerank, но до слоёв, лимита и бюджета.
+Порог считается по релевантности до затухания и обратной связи; точные хиты
+канала сущностей (`ent: 1`) не отсекаются. Число отсечённых — `dropped.score`,
+всего кандидатов до порога — `dropped.cands`. Без `min_score` поведение
+прежнее.
 
 Погашенные записи (`invalid_at IS NOT NULL`) в обычную выдачу не идут: их место
 заняла новая версия того же решения. Из базы они не исчезают — `as_of=` и
@@ -445,11 +459,14 @@ near-dup-поиск, семантическая консолидация и `ON 
      "ent": 0, "temporal": 0.95, "base_score": 0.01237,
      "score_no_decay": 0.03211, "decay_multiplier": 1.0,
      "use_count": 4, "last_used_at": "2026-12-28T18:05:00+00:00",
+     "useful_count": 1, "wrong_count": 0, "feedback_multiplier": 1.25,
      "layer": "L1", "crop_limit": 220, "age_days": 12.4}
   ],
   "tokens_est": 18,
   "budget": 800,
-  "dropped": {"dup": 0, "topic": 0, "layer": 1, "budget": 0, "cands": 14},
+  "min_score": null,
+  "dropped": {"dup": 0, "topic": 0, "layer": 1, "budget": 0, "score": 0,
+              "cands": 14},
   "temporal_w": 0.03,
   "reference_date": "2026-12-30T00:00:00+00:00", "time_basis": "created",
   "occurred_from": "", "occurred_to": "",
@@ -461,7 +478,9 @@ near-dup-поиск, семантическая консолидация и `ON 
             "freq_cap": 10, "pool_min": 50,
             "protected_kinds": ["constraint", "decision"],
             "protected_pinned": true},
-  "vectors": true
+  "vectors": true,
+  "vector_reason": "ok", "vector_error": "", "vector_used": true,
+  "feedback": {"weight": 0.5, "min_multiplier": 0.5, "max_multiplier": 1.5}
 }
 ```
 
@@ -682,9 +701,9 @@ L1, при `budget < 240` остаются только L0/L1. Внутри L0 `
 скорости. Сравнивайте на своей базе.
 
 `dropped` — сколько кандидатов дошло до сортировки (`cands`) и сколько
-кандидатов отбросил каждый ограничитель: `dup` — почти-дубли, `topic` —
-`per_topic`, `layer` — квота слоя в режиме `context` (в `search` всегда 0),
-`budget` — общий бюджет ответа.
+кандидатов отбросил каждый ограничитель: `score` — порог `min_score`, `dup` —
+почти-дубли, `topic` — `per_topic`, `layer` — квота слоя в режиме `context`
+(в `search` всегда 0), `budget` — общий бюджет ответа.
 Кандидат считается один раз: добор до `limit` лимит на тему снимает (иначе
 второй проход не находит ничего, кроме уже взятых), но отброшенных заново не
 пересчитывает. `temporal_w` в ответе — фактический
@@ -702,11 +721,12 @@ L1, при `budget < 240` остаются только L0/L1. Внутри L0 `
 ### Затухание по обращениям (этап 6)
 
 `use_count` и `last_used_at` — счётчик и время последней **реальной выдачи**
-(`track_hits=true`). В элементе `/recall` они показывают состояние **до**
-инкремента этой выдачи; `last_used_at` — пустая строка, если запись ещё не
-использовалась. `/memories`, `/context`, `/recall_hook` и любой запрос с
-`track_hits=false` usage не пишут. `/recall_hook` вызывает recall с
-`track_hits=false`, поэтому его вызовы не искажают статистику.
+(явный `track_hits=true`; по умолчанию `false`). В элементе `/recall` они
+показывают состояние **до** инкремента этой выдачи; `last_used_at` — пустая
+строка, если запись ещё не использовалась. `/memories`, `/context`,
+`/recall_hook` и любой запрос без `track_hits=true` usage не пишут.
+`/recall_hook` вызывает recall с `track_hits=false`, поэтому его вызовы не
+искажают статистику.
 
 `score` всегда остаётся итоговым RRF-скором с учётом весов и, если флаг
 `ANAMNESIS_DECAY` включён, множителя затухания. Контракт не сломан: без флага
@@ -726,6 +746,59 @@ L1, при `budget < 240` остаются только L0/L1. Внутри L0 `
 `pinned`, `constraint` и `decision` получают `1.0` и не наказываются. Битый
 `last_used_at` при `use_count > 0` тоже даёт `1.0`. Подробная формула, примеры и
 результаты измерения — в [retrieval.md](retrieval.md#затухание-по-обращениям-этап-6).
+
+### Векторный канал и обратная связь (P1 поиска)
+
+`vector_reason` объясняет, участвовал ли векторный канал в этой выдаче:
+`ok` — да; `empty_query` — пустой запрос; `vec_w_zero` — вес `vec_w=0`;
+`embed_not_configured` — не задан эндпоинт эмбеддингов; `embed_failed` —
+ошибка эмбеддинга запроса; `index_unavailable` — векторов/индекса нет
+(например, `sqlite_vec` не загрузился или `pgvector` недоступен);
+`search_failed` — сам поиск по индексу бросил исключение. `vector_used`
+равен `true`, только если канал реально прочитал кандидатов, а `vector_error` —
+короткий (≤300 символов) текст ошибки с замаскированными секретами; он
+заполняется для `index_unavailable` и `search_failed`, в остальных случаях
+пуст. Поле `vectors` по-прежнему означает, что канал настроен и готов
+(`EMBED_URL` и модуль/таблица), а не то, что он дал хиты.
+
+`useful_count`/`wrong_count` в элементе и в `/memories` — счётчики явных
+оценок именно этой записи. `feedback_multiplier` — применённый к ней
+множитель `0.5…1.5` (у записи без оценок `1.0`). В `score` он входит вместе
+с `decay`, а `score_no_decay` и порог `min_score` остаются релевантностью до
+обоих множителей. Блок `feedback` в ответе отдаёт текущие `weight`,
+`min_multiplier`, `max_multiplier` (по умолчанию 0.5 и 1.5). Контракт
+подробнее — в [retrieval.md](retrieval.md#явная-полезность-post-feedback).
+
+## POST /feedback
+
+Явная оценка полезности факта. Нужен токен (`X-Context-Token`) — как у
+`/remember`.
+
+```bash
+curl -s -X POST "$ANAMNESIS_URL/feedback" \
+  -H "X-Context-Token: $ANAMNESIS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"id": 9137, "verdict": "useful"}'
+```
+
+| Поле | Смысл |
+|---|---|
+| `id` | id факта (целое ≥ 1); неизвестный id → `404` `"fact N not found"` |
+| `verdict` | `useful` или `wrong`; другое значение → `422` |
+
+Ответ:
+
+```json
+{"ok": true, "id": 9137, "verdict": "useful",
+ "useful_count": 1, "wrong_count": 0, "feedback_multiplier": 1.25}
+```
+
+Оценка принадлежит конкретной записи (версии), не теме и не store. Повторный
+вызов добавляет ещё одну оценку; противоположные оценки суммируются.
+`useful` поднимает запись в `/recall` множителем до 1.5, `wrong` опускает до
+0.5; при равном числе оценок множитель возвращается к 1.0. Оценки не меняют
+`hits`, `use_count` и `last_used_at` и не пишутся в историю версий; при
+слиянии точных дублей счётчики суммируются. `/memories` показывает
+`useful_count`/`wrong_count` без изменения ранжирования.
 
 ## GET /memories
 
@@ -785,6 +858,7 @@ curl -s -G "$ANAMNESIS_URL/memories" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
      "source": "manual", "pinned": false, "priority": 75,
      "created_at": "2026-12-30T10:00:00+00:00", "updated_at": "2026-12-30T10:00:00+00:00",
      "occurred_at": "", "hits": 3, "use_count": 2,
+     "useful_count": 1, "wrong_count": 0,
      "last_used_at": "2026-12-30T09:40:00+00:00",
      "valid_from": "2026-12-30T10:00:00+00:00",
      "invalid_at": "", "superseded_by": null, "expires_at": "", "review_after": "",
@@ -798,7 +872,8 @@ curl -s -G "$ANAMNESIS_URL/memories" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
      "text": "PETG печатать: сопло 240, стол 80", "tags": "", "source": "manual",
      "pinned": false, "priority": 65, "created_at": "2026-12-29T09:00:00+00:00",
      "updated_at": "2026-12-29T09:00:00+00:00", "occurred_at": "",
-      "hits": 0, "use_count": 0, "last_used_at": "",
+      "hits": 0, "use_count": 0, "useful_count": 0, "wrong_count": 0,
+      "last_used_at": "",
       "valid_from": "2026-12-29T09:00:00+00:00", "invalid_at": "",
      "superseded_by": null, "expires_at": "2027-03-29T09:00:00+00:00",
      "review_after": "2027-02-25T09:00:00+00:00", "verified_at": "2026-12-29T09:00:00+00:00",
@@ -814,7 +889,7 @@ curl -s -G "$ANAMNESIS_URL/memories" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
 `items` содержат полный сохранённый текст (без `cropped`/`max_chars`) и
 служебные поля записи: `source_path`, `source_line`, `episode_id`, `agent_id`,
 `metadata`, `archived_at`, `occurred_at`, `hits`, `use_count`, `last_used_at`,
-`category`, `policy_version`, `policy_ref`, `duplicate_count`,
+`useful_count`, `wrong_count`, `category`, `policy_version`, `policy_ref`, `duplicate_count`,
 `revision_count`, `ent_at` и т. д. Полей ранжирования (`score`, `layer`,
 `age_days`, `temporal`, `ent`, `graph_hops`) здесь нет. Старые записи
 возвращаются с `agent_id: null`, `metadata: null`, `category: ""`,

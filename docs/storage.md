@@ -27,6 +27,9 @@ CREATE TABLE facts(
   hits INTEGER NOT NULL DEFAULT 0,
   use_count INTEGER NOT NULL DEFAULT 0 CHECK(use_count >= 0), -- этап 6: реальные выдачи
   last_used_at TEXT NOT NULL DEFAULT '',  -- время последней реальной выдачи ('' = не было)
+  useful_count INTEGER NOT NULL DEFAULT 0 CHECK(useful_count >= 0),
+  wrong_count INTEGER NOT NULL DEFAULT 0 CHECK(wrong_count >= 0),
+                                          -- P1 поиска: /feedback useful|wrong
   valid_from TEXT NOT NULL DEFAULT '',   -- когда запись стала верной
   invalid_at TEXT,                        -- когда погашена (NULL = живая)
   superseded_by INTEGER,                  -- id записи, которая её заменила
@@ -113,15 +116,28 @@ UTC-текст ISO с `+00:00`, в PostgreSQL — `TIMESTAMPTZ`. Пусто/`NUL
 перезаписывают уже известные.
 
 **`use_count` и `last_used_at` — обращения (этап 6).** `use_count` — сколько раз
-запись реально выдавалась `/recall` с `track_hits=true`; `last_used_at` —
+запись реально выдавалась `/recall` с явным `track_hits=true` (по умолчанию
+`false`); `last_used_at` —
 время последней такой выдачи (UTC ISO-текст, пустая строка — не было). Оба
 поля обновляются одним батчем после выдачи, `CHECK(use_count >= 0)` не даёт
 отрицательный счётчик. Старые записи получают `0` и `''` — историю обращений
 не выдумываем, backfill из `hits` не делается. `hits` остаётся совместимым
-счётчиком; `/recall_hook`, `/context`, `/memories` и `track_hits=false` usage
-не пишут. При точном слиянии дублей счётчики суммируются, а `last_used_at`
+счётчиком; `/recall_hook`, `/context`, `/memories` и `/recall` без
+`track_hits=true` usage не пишут. При точном слиянии дублей счётчики
+суммируются, а `last_used_at`
 берётся более поздний. История версий и провенанс отдают эти поля как
 остальные счётчики, а не как содержимое версии.
+
+**`useful_count` и `wrong_count` — явная полезность (P1 поиска).**
+`POST /feedback` с `verdict=useful|wrong` увеличивает соответствующий счётчик
+конкретной записи (версии); `CHECK(... >= 0)` и `INTEGER NOT NULL DEFAULT 0`
+есть и в SQLite, и в PostgreSQL. Оценки не трогают `hits`/`use_count`/
+`last_used_at`, не пишутся в историю версий и при точном слиянии дублей
+суммируются вместе с usage. Множитель `0.5…1.5` (`1 + 0.5 * (useful - wrong) /
+(useful + wrong + 1)`) применяется при ранжировании `/recall` и не участвует
+в `score_no_decay`/`min_score`. Старые записи получают `0`/`0` без backfill;
+в SQLite `_migrate()` добавляет обе колонки через `ALTER TABLE` после
+проверки `PRAGMA table_info`, в PostgreSQL — миграция v8.
 
 **`category`, `policy_version`, `policy_ref` — разметка и провенанс политики
 (этап 7).** `category` — отдельная от `topic`/`kind` ось категории; пустая
@@ -151,6 +167,17 @@ API (невалидное значение — `422`), но категория �
 склеивает только точные одинаковые тексты в одной теме и одном `kind`; разные
 формулировки не трогает. Ручной `POST /dedupe` группирует по нормализованному
 ключу тоже только в пределах темы и `kind`.
+
+**Порог near-dup при записи.** Near-dup ищет кандидатов через FTS по основам
+слов в том же store, `topic` и `kind` и только для `fact`, `decision`,
+`constraint` и `settings`. Сравнение идёт, если в тексте не меньше 5 основ;
+цифровые основы в Jaccard не входят (числа сверяются отдельно). Слияние или
+новая версия происходят при Jaccard основ ≥ 0.9. Это не ограничитель выдачи
+`dedup`: он отбрасывает почти одинаковые записи в одном ответе при Jaccard
+основ ≥ 0.72 независимо от темы и `kind` и не меняет хранимые факты. Поэтому
+короткое «упоминание внутри» длинной записи, не набравшее 5 основ или не
+достигшее 0.9, остаётся отдельным фактом, даже если в одной выдаче его
+скроет `dedup`.
 
 **Секреты в тексте.** До вставки в `facts` (и до записи в `ingest_queue`)
 высокоуверенные секреты — приватные ключи, известные форматы токенов,
@@ -463,15 +490,21 @@ CHECK `jsonb_typeof(metadata) = 'object'` или `NULL`, таблицу `fact_me
 DEFAULT 0`, `facts.last_used_at TEXT NOT NULL DEFAULT ''` и CHECK
 `facts_use_count_chk (use_count >= 0)` через `NOT VALID` + `VALIDATE`; старые
 записи получают `0`/`''` без backfill, шаг идемпотентен. Миграция 7
-(`_pg_migrate_schema_v7`, текущая `PG_SCHEMA_VERSION = 7`, этап 7) добавляет
+(`_pg_migrate_schema_v7`, этап 7) добавляет
 `facts.category TEXT NOT NULL DEFAULT ''`, `facts.policy_version INTEGER NOT
 NULL DEFAULT 0` с CHECK `facts_policy_version_chk (policy_version >= 0)` и
 `facts.policy_ref TEXT NOT NULL DEFAULT ''`, частичный индекс
 `ix_facts_category`, таблицу `platform_policy` и индекс
 `ix_platform_policy_scope`; старые записи не переписываются, шаг идемпотентен.
+Миграция 8 (`_pg_migrate_schema_v8`, текущая `PG_SCHEMA_VERSION = 8`, P1
+поиска) добавляет `facts.useful_count INTEGER NOT NULL DEFAULT 0`,
+`facts.wrong_count INTEGER NOT NULL DEFAULT 0` и CHECK
+`facts_useful_count_chk`/`facts_wrong_count_chk` (`>= 0`) через `NOT VALID` +
+`VALIDATE`; старые записи получают `0`/`0` без backfill, шаг идемпотентен.
 Подробности — в [postgres.md](postgres.md), [policies.md](policies.md) и
 [ops.md](ops.md). SQLite добавляет
-`occurred_at`, `agent_id`, `metadata`, `use_count` и `last_used_at` в
+`occurred_at`, `agent_id`, `metadata`, `use_count`, `last_used_at`,
+`useful_count` и `wrong_count` в
 `_migrate()` (`ALTER TABLE` +
 `CREATE INDEX IF NOT EXISTS`); этап 3 добавляет туда же
 `platform_member.source` (только если колонки ещё нет); таблицы `work_*`

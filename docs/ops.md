@@ -242,7 +242,7 @@ recall. Переменные `ANAMNESIS_PG_VEC_METRIC=l2|cosine`,
 
 Порядок, который избавляет от гадания:
 
-1. Снять baseline на своём контрольном наборе (попал/не попал), с `track_hits=false`.
+1. Снять baseline на своём контрольном наборе (попал/не попал), с `track_hits=false` (он же дефолт `/recall`).
 2. Менять по одному: `fts_w`, `max_chars`, `per_topic`, `budget`.
 3. Сравнить MRR и gold-hit, а не «на глаз».
 4. Дефолты менять только если улучшение держится на двух наборах запросов.
@@ -690,16 +690,21 @@ SQLite job остаётся отдельным. PostgreSQL-тесты рассч
 'metadata')` (две строки) и отсутствие сирот `fact_meta` (SQL — в
 [postgres.md](postgres.md#бэкапы-и-восстановление)).
 Для этапа 3: `SELECT value FROM meta WHERE key='pg_schema_version'` (`4`; на
-актуальной базе после этапа 7 — `7`) и шесть таблиц входа в `public` (список —
+актуальной базе после P1 поиска — `8`) и шесть таблиц входа в `public` (список —
 в [postgres.md](postgres.md#бэкапы-и-восстановление)). Для этапа 4:
 `pg_schema_version` = `5` (историческое значение шага v5) и семь таблиц `work_*`
 в каждой схеме store (список — в [postgres.md](postgres.md) и [work.md](work.md)).
 Для этапа 6: `facts.use_count`, `facts.last_used_at` и валидированный CHECK
-`facts_use_count_chk`. Для этапа 7: `pg_schema_version` = `7` в каждой
+`facts_use_count_chk`. Для этапа 7: `pg_schema_version` = `7` (историческое
+значение шага v7) в каждой
 используемой схеме, колонки `facts.category`, `facts.policy_version`,
 `facts.policy_ref`, CHECK `facts_policy_version_chk`, таблица `platform_policy`
 и индексы `ix_facts_category`, `ix_platform_policy_scope` (SQL — в разделе
 «Политики извлечения (этап 7)» ниже и в [postgres.md](postgres.md)).
+Для P1 поиска: `pg_schema_version` = `8` (текущая `PG_SCHEMA_VERSION`),
+колонки `facts.useful_count`, `facts.wrong_count` и валидированные CHECK
+`facts_useful_count_chk`, `facts_wrong_count_chk`; `pg_search_schema` остаётся
+`4` — индекс FTS не пересобирается. Подробности — в разделе «Поиск P1» ниже.
 
 ## Аутентификация, аккаунты и OIDC (этап 3)
 
@@ -1033,8 +1038,8 @@ AI-автоизвлечения задач из диалога и автомат
 **История и место в БД.** SQLite: `facts.use_count`, `facts.last_used_at`;
 миграция `_migrate()` добавляет их при старте. PostgreSQL: схема v6,
 `_pg_migrate_schema_v6`; после успешного старта шага v6
-`meta.pg_schema_version = '6'` (в актуальном коде после v7 — `'7'`, см.
-раздел «Политики извлечения (этап 7)»).
+`meta.pg_schema_version = '6'` (в актуальном коде после v8 — `'8'`, см.
+раздел «Поиск P1» ниже).
 Обе миграции аддитивны, старые записи получают `0`/`''` без backfill. Проверка
 после обновления:
 
@@ -1078,6 +1083,81 @@ SELECT count(*) FILTER (WHERE use_count > 0) AS used,
 флаг без контроля качества и не используйте его как единственный сигнал
 истины; защищённые kind и `pinned` не наказываются, а множитель ограничен
 `0.3…1.5`.
+
+## Поиск P1: `POST /feedback`, `min_score`, диагностика вектора и морфология
+
+**Что изменилось.** Обычный `GET /recall` по умолчанию больше не пишет usage
+(`track_hits=false`); для накопления `hits`/`use_count`/`last_used_at` нужен
+явный `track_hits=true`. Появился необязательный порог `min_score` (0…1) и
+явная оценка полезности `POST /feedback` с `verdict=useful|wrong`. В ответе
+`/recall` добавлены `min_score`, `dropped.score`, `vector_reason`,
+`vector_error`, `vector_used`, `feedback_multiplier`, `useful_count`,
+`wrong_count` и блок `feedback`. Морфологию запроса теперь даёт
+Python-стеммер поверх прежних индексов: `ANAMNESIS_FTS_PREFIX=0` возвращает
+точные словоформы, а `pg_search_schema`/пересборка индекса не меняются.
+Формулы и семантика — в [retrieval.md](retrieval.md), контракт API — в
+[api.md](api.md#get-recall).
+
+**Влияние на прод.** Без `min_score` и без оценок выдача и порядок не
+меняются: `feedback_multiplier == 1.0`. После обновления кода `track_hits`
+перестаёт быть `true` по умолчанию, поэтому сессии, которым нужна статистика
+использования, должны явно передавать `track_hits=true`. Морфология
+(`ANAMNESIS_FTS_PREFIX` по умолчанию включён) расширяет совпадения по формам
+слов — проверьте свой контрольный набор и при необходимости выключите
+префикс. Новых обязательных env нет.
+
+**История и место в БД.** SQLite: `_migrate()` добавляет `facts.useful_count`
+и `facts.wrong_count` (`INTEGER NOT NULL DEFAULT 0`, CHECK `>= 0`) после
+проверки `PRAGMA table_info`; старые записи получают `0`/`0` без backfill.
+PostgreSQL: схема v8, `_pg_migrate_schema_v8`; после успешного старта шага v8
+`meta.pg_schema_version = '8'` во всех используемых схемах (`public` и
+`tenant_*`). Обе миграции аддитивны и идемпотентны; FTS-индекс
+(`pg_search_schema = 4`) не пересобирается.
+
+Проверка после обновления:
+
+```sql
+-- PostgreSQL: схема и колонки
+SELECT value FROM meta WHERE key = 'pg_schema_version';            -- 8
+SELECT column_name, data_type, is_nullable, column_default
+  FROM information_schema.columns
+ WHERE table_schema = 'public' AND table_name = 'facts'
+   AND column_name IN ('useful_count', 'wrong_count');            -- 2 строки
+SELECT conname, convalidated FROM pg_constraint c
+  JOIN pg_class r ON r.oid = c.conrelid
+ WHERE r.relname = 'facts'
+   AND c.conname IN ('facts_useful_count_chk', 'facts_wrong_count_chk'); -- обе t
+```
+
+```sql
+-- SQLite: колонки и распределение оценок
+PRAGMA table_info(facts);
+SELECT count(*) FILTER (WHERE useful_count > 0) AS useful,
+       count(*) FILTER (WHERE wrong_count > 0) AS wrong
+  FROM facts;
+```
+
+```bash
+# Живая проверка API (id должен существовать)
+curl -s -X POST "$ANAMNESIS_URL/feedback" \
+  -H "X-Context-Token: $ANAMNESIS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"id": 1, "verdict": "useful"}'
+# В /recall должны появиться vector_reason, feedback и счётчики у элементов
+curl -sG "$ANAMNESIS_URL/recall" -H "X-Context-Token: $ANAMNESIS_TOKEN" \
+  --data-urlencode 'q=проверка' --data 'min_score=0.01'
+```
+
+**Откат.** Колонки аддитивны: старый код их не читает и продолжает работать;
+удалять их или откатывать дамп не требуется. Чтобы выключить морфологию без
+отката кода, задайте `ANAMNESIS_FTS_PREFIX=0` и перезапустите сервис. Чтобы
+вернуть прежнюю статистику обращений, передавайте `track_hits=true` там, где
+она нужна. Оценки полезности и счётчики при откате кода сохраняются в БД.
+
+**Тесты.** SQLite: `tests/test_search_p1.py`, `tests/test_lifecycle.py`,
+`tests/test_mcp_new_tools.py`; PostgreSQL на одноразовой БД:
+`tests/test_postgres_backend.py::test_pg_schema_v8_feedback_columns_and_migration`
+и остальной `test_postgres_backend.py`; SDK: `tests/test_sdk.py`,
+`sdk/javascript/test.mjs`.
 
 ## Политики извлечения (этап 7)
 
@@ -1144,7 +1224,7 @@ INGEST_POLICY=1 python server/session_ingest.py \
 
 ```sql
 -- PostgreSQL (public; для tenant_* — то же имя схемы)
-SELECT value FROM meta WHERE key = 'pg_schema_version';            -- 7
+SELECT value FROM meta WHERE key = 'pg_schema_version';            -- 7 на шаге v7; после v8 — 8
 SELECT column_name, data_type, column_default
   FROM information_schema.columns
  WHERE table_schema = 'public' AND table_name = 'facts'

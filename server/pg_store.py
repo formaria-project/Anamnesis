@@ -31,7 +31,7 @@ PG_SEARCH_SCHEMA_VERSION = "4"
 # Версия SQL-схемы PostgreSQL. Старые базы без записи в meta проходят
 # нумерованные миграции из _PG_MIGRATIONS; новые таблицы создаются сразу
 # актуальными, а сами миграции идемпотентны и проверяют фактическое состояние.
-PG_SCHEMA_VERSION = 7
+PG_SCHEMA_VERSION = 8
 
 _PG_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _PG_NORM_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
@@ -917,6 +917,8 @@ CREATE TABLE IF NOT EXISTS facts(
   -- выдачи. У старых записей 0 и '' — историю обращений не выдумываем.
   use_count INTEGER NOT NULL DEFAULT 0,
   last_used_at TEXT NOT NULL DEFAULT '',
+  useful_count INTEGER NOT NULL DEFAULT 0,
+  wrong_count INTEGER NOT NULL DEFAULT 0,
   valid_from TEXT NOT NULL DEFAULT '',
   invalid_at TIMESTAMPTZ,
   superseded_by BIGINT,
@@ -940,6 +942,8 @@ CREATE TABLE IF NOT EXISTS facts(
     hits >= 0 AND duplicate_count >= 0 AND revision_count >= 0
     AND source_line >= 0),
   CONSTRAINT facts_use_count_chk CHECK (use_count >= 0),
+  CONSTRAINT facts_useful_count_chk CHECK (useful_count >= 0),
+  CONSTRAINT facts_wrong_count_chk CHECK (wrong_count >= 0),
   CONSTRAINT facts_policy_version_chk CHECK (policy_version >= 0),
   CONSTRAINT facts_core_nonempty_chk CHECK (
     topic <> '' AND kind <> '' AND text <> ''),
@@ -1829,6 +1833,26 @@ def _pg_migrate_schema_v7(con: PgConnection) -> None:
         "WHERE category <> ''")
 
 
+def _pg_migrate_schema_v8(con: PgConnection) -> None:
+    """P1 поиска: явная оценка полезности факта.
+
+    Только аддитивные колонки ``useful_count``/``wrong_count`` (0) и CHECK
+    ``>= 0``. Старые записи получают нейтральные нули, множитель 1.0;
+    ``IF NOT EXISTS`` делает шаг идемпотентным и на свежей базе.
+    """
+    con.execute("ALTER TABLE facts ADD COLUMN IF NOT EXISTS "
+                "useful_count INTEGER NOT NULL DEFAULT 0")
+    con.execute("ALTER TABLE facts ADD COLUMN IF NOT EXISTS "
+                "wrong_count INTEGER NOT NULL DEFAULT 0")
+    for name in ("facts_useful_count_chk", "facts_wrong_count_chk"):
+        column = "useful_count" if "useful" in name else "wrong_count"
+        if not _pg_constraint_exists(con, "facts", name):
+            con.execute(
+                f"ALTER TABLE facts ADD CONSTRAINT {name} "
+                f"CHECK ({column} >= 0) NOT VALID")
+        con.execute(f"ALTER TABLE facts VALIDATE CONSTRAINT {name}")
+
+
 _PG_MIGRATIONS = (
     (1, _pg_migrate_schema_v1),
     (2, _pg_migrate_schema_v2),
@@ -1837,6 +1861,7 @@ _PG_MIGRATIONS = (
     (5, _pg_migrate_schema_v5),
     (6, _pg_migrate_schema_v6),
     (7, _pg_migrate_schema_v7),
+    (8, _pg_migrate_schema_v8),
 )
 
 

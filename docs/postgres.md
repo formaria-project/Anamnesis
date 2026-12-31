@@ -155,7 +155,12 @@ heartbeat — `ANAMNESIS_WORKER_LEADER_POLL` и
   `document`. Документ собирается из нормализованных `text`, `topic`, `tags`
   через `to_tsvector('simple', …)`; служебный токен
   `anamnesisfieldboundary` не даёт фразе перейти из одного поля в другое и не
-  входит в `doc_len`. Схема поиска — `pg_search_schema=4` в `meta`.
+  входит в `doc_len`. Схема поиска — `pg_search_schema=4` в `meta`. Индекс
+  хранит словарные словоформы: морфологию запроса (P1 поиска) даёт
+  Python-стеммер в сервере, который укорачивает слова запроса до основы и
+  ищет их префиксом `:*` (при `ANAMNESIS_FTS_PREFIX=1`, по умолчанию);
+  пересборка `fact_search` не требуется. Подробности — в
+  [retrieval.md](retrieval.md#морфология-стеммер-на-стороне-запроса-p1).
 - Нормализация документа и запроса идёт одной SQL-функцией
   `anamnesis_search_normalize(raw)`: `lower` → `unaccent` → замена
   не-буквенно-цифровых серий пробелами. Она требует расширения `unaccent`;
@@ -311,8 +316,8 @@ heartbeat — `ANAMNESIS_WORKER_LEADER_POLL` и
 базе, где таблицы уже созданы, ничего не меняют. Миграция применяется
 `init_pg` в каждой инициализируемой схеме: в `public` — при старте сервиса, в
 `tenant_*` — при первом обращении к store. После успешного применения в `meta`
-каждой схемы фиксируется `pg_schema_version = '5'` (после миграций 6 и 7
-актуальная версия — `'7'`). Порядок обновления прежний:
+каждой схемы фиксируется `pg_schema_version = '5'` (после миграций 6–8
+актуальная версия — `'8'`). Порядок обновления прежний:
 `pg_dump`, окно обслуживания, новый код, проверка версии. Тест миграции, типов,
 индексов и идемпотентности —
 `tests/test_postgres_backend.py::test_pg_schema_v5_work_tables_indexes_and_migration`
@@ -366,6 +371,26 @@ CHECK, индексов и отката к v6 —
 `tests/test_postgres_backend.py::test_pg_schema_v7_policy_columns_and_migration`.
 Подробности о политиках — в [policies.md](policies.md).
 
+Миграция 8 (`_pg_migrate_schema_v8`, текущая `PG_SCHEMA_VERSION = 8`) — P1
+поиска, явная полезность факта. Она только аддитивна и идемпотентна:
+
+* `ALTER TABLE facts ADD COLUMN IF NOT EXISTS useful_count INTEGER NOT NULL
+  DEFAULT 0`;
+* `ALTER TABLE facts ADD COLUMN IF NOT EXISTS wrong_count INTEGER NOT NULL
+  DEFAULT 0`;
+* CHECK `facts_useful_count_chk (useful_count >= 0)` и
+  `facts_wrong_count_chk (wrong_count >= 0)`: если ограничения нет, оно
+  добавляется как `NOT VALID`, затем выполняется `VALIDATE CONSTRAINT`.
+
+Существующие факты не переписываются: старые записи получают `useful_count=0`,
+`wrong_count=0` (множитель `1.0`, backfill не выполняется). Свежая база
+создаётся сразу с колонками и CHECK. После применения в `meta` каждой схемы
+фиксируется `pg_schema_version = '8'`; при обновлении `public` — при старте
+сервиса, `tenant_*` — при первом обращении. `PG_SEARCH_SCHEMA_VERSION`
+остаётся `"4"`: FTS-индекс и векторы не пересобираются. Тест миграции,
+колонок, CHECK и идемпотентности —
+`tests/test_postgres_backend.py::test_pg_schema_v8_feedback_columns_and_migration`.
+
 ## Поиск и настройки
 
 Логика RRF, приоритетов, окон валидности, дедупликации и истории общая для
@@ -379,6 +404,14 @@ CHECK, индексов и отката к v6 —
   `_AVGDL` (0 — динамический `avg(fact_search.doc_len)` с кешем 5 минут),
   `_BLEND` (доля старого IDF-скора в лексическом режиме, по умолчанию 0.1)
   и `_HYBRID_BLEND` (та же смесь в гибриде, по умолчанию 0.5).
+- **Морфология запроса (P1).** В PostgreSQL, как и в SQLite, стеммер работает
+  только над словами запроса: `_query_forms` даёт точную словоформу и основу,
+  `pg_tsquery` строит из них фразы с `:*` на последнем токене (при
+  `ANAMNESIS_FTS_PREFIX=1`). Индекс на `tsvector('simple')` по-прежнему хранит
+  словоформы, словари Snowball/russian не подключаются, `pg_search_schema`
+  остаётся `4`, пересборка не нужна. `ANAMNESIS_FTS_PREFIX=0` выключает
+  префикс и стеммер запроса. При `ANAMNESIS_DF_MAX > 0` df группы считается по
+  всем её формам.
 - **Границы полей и фразы.** Нормализация и `anamnesisfieldboundary` не дают
   фразе из `text` совпасть с `topic` или `tags`. `pg_tsquery` строит фразы
   `<->` и ставит `:*` только на последний токен.
@@ -503,7 +536,7 @@ top-N и ранги на граничных запросах могут отли
 SELECT extname FROM pg_extension;
 SELECT count(*), count(doc_len > 0) FROM fact_search;
 SELECT value FROM meta WHERE key = 'pg_search_schema';
-SELECT value FROM meta WHERE key = 'pg_schema_version';   -- 7
+SELECT value FROM meta WHERE key = 'pg_schema_version';   -- 8 (до v8 — 7)
 SELECT count(*) AS facts,
        count(agent_id) AS with_agent,
        count(metadata) AS with_metadata
@@ -529,7 +562,7 @@ SELECT column_name, column_default FROM information_schema.columns
    AND column_name = 'source';                            -- text, 'manual'
 ```
 
-В схемах `tenant_*` проверки те же: `meta.pg_schema_version = '7'` после первого
+В схемах `tenant_*` проверки те же: `meta.pg_schema_version = '8'` после первого
 обращения к store, `fact_meta` существует и не содержит сирот, а FK/CHECK
 созданы и валидированы (`convalidated = true` в `pg_constraint` для
 `facts_agent_chk`/`facts_metadata_obj_chk`). Таблицы входа и `platform_member`

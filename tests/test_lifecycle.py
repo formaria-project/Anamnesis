@@ -140,29 +140,41 @@ def test_health_reports_expired_and_due_review(client):
 # --- счётчик hits --------------------------------------------------------------
 
 def test_recall_track_hits_false_does_not_touch_counter(client, mod):
-    """GET /recall пишет hits по умолчанию, а hits>0 переводит факт в свежий
-    слой навсегда. Замеры бенчмарка гоняют тысячи запросов по одной базе —
-    без флага каждый прогон переписывает разметку слоёв под следующим."""
+    """GET /recall по умолчанию не пишет hits: поиск — не свидетельство
+    полезности, а hits>0 переводит факт в свежий слой навсегда. Замеры
+    бенчмарка гоняют тысячи запросов по одной базе — без явного согласия
+    каждый прогон переписывал бы разметку слоёв под следующим. Явный
+    track_hits=true возвращает прежний счётчик hits/use_count/last_used_at."""
     fid = _remember(client, text="Замер поиска не должен менять счётчик обращений",
                     topic="anamnesis", kind="decision")["id"]
     con = mod._conn()
     try:
-        before = con.execute("SELECT hits FROM facts WHERE id=?", (fid,)).fetchone()[0]
-        assert before == 0
+        before = con.execute(
+            "SELECT hits, use_count, last_used_at FROM facts WHERE id=?",
+            (fid,)).fetchone()
+        assert tuple(before) == (0, 0, "")
     finally:
         con.close()
 
-    _recall(client, q="замер поиска счётчик обращений", track_hits="false", limit=5)
-    con = mod._conn()
-    try:
-        assert con.execute("SELECT hits FROM facts WHERE id=?", (fid,)).fetchone()[0] == 0
-    finally:
-        con.close()
+    # Без флага (новый дефолт) и с явным false — счётчики не меняются.
+    for params in ({}, {"track_hits": "false"}):
+        _recall(client, q="замер поиска счётчик обращений", limit=5, **params)
+        con = mod._conn()
+        try:
+            row = con.execute(
+                "SELECT hits, use_count, last_used_at FROM facts WHERE id=?",
+                (fid,)).fetchone()
+            assert tuple(row) == (0, 0, ""), params
+        finally:
+            con.close()
 
-    _recall(client, q="замер поиска счётчик обращений", limit=5)
+    _recall(client, q="замер поиска счётчик обращений", track_hits="true", limit=5)
     con = mod._conn()
     try:
-        assert con.execute("SELECT hits FROM facts WHERE id=?", (fid,)).fetchone()[0] == 1
+        row = con.execute(
+            "SELECT hits, use_count, last_used_at FROM facts WHERE id=?",
+            (fid,)).fetchone()
+        assert row["hits"] == 1 and row["use_count"] == 1 and row["last_used_at"]
     finally:
         con.close()
 

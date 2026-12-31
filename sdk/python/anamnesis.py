@@ -447,6 +447,24 @@ class AnamnesisClient:
         query_params.update(params)
         return self._request("GET", "/recall", params=query_params)
 
+    def feedback(self, fact_id: Optional[int] = None,
+                 verdict: str = "useful", **extra: Any) -> Any:
+        """POST /feedback: явная оценка полезности факта (``useful``|``wrong``).
+
+        ``feedback(7, "useful")`` или ``feedback(id=7, verdict="wrong")``.
+        Сервер сам проверяет id (404 для несуществующего) и verdict (422);
+        повторный вызов добавляет ещё одну оценку, а счётчики влияют на
+        ранжирование /recall множителем 0.5…1.5.
+        """
+        if fact_id is None:
+            fact_id = extra.pop("id", None)
+        if extra:
+            raise TypeError(f"unexpected arguments: {', '.join(sorted(extra))}")
+        if fact_id is None:
+            raise TypeError("feedback: fact_id (or id=...) is required")
+        return self._request("POST", "/feedback",
+                             body={"id": fact_id, "verdict": verdict})
+
     def memories(self, limit: int = 20, cursor: Optional[str] = None,
                  **filters: Any) -> Any:
         """GET /memories: страница фактов и те же фильтры, что у ``recall``.

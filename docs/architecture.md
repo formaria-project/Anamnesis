@@ -85,8 +85,11 @@ GET /recall?q=…&limit=5&budget=400
 ```
 
 У каждого факта есть `use_count` и `last_used_at`. Реальная выдача `/recall`
-с `track_hits=true` (по умолчанию) одним батчем увеличивает `hits` и usage;
-`/recall_hook`, `/context`, `/memories` и `track_hits=false` usage не пишут.
+с явным `track_hits=true` (по умолчанию `false`) одним батчем увеличивает
+`hits` и usage; `/recall_hook`, `/context`, `/memories` и `track_hits=false`
+usage не пишут. Явная оценка полезности (`POST /feedback useful|wrong`)
+хранится в `useful_count`/`wrong_count` и отдельным множителем `0.5…1.5`
+влияет на `score` (не на `score_no_decay` и `min_score`).
 Экспериментальное затухание (`ANAMNESIS_DECAY=1`, по умолчанию выключено)
 после ранжирования и до `limit` умножает скор на `0.3…1.5`: свежесть
 последнего обращения и логарифмическая частота, с защитой

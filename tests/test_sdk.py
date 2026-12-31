@@ -261,6 +261,27 @@ def test_recall_variants():
     assert all(call["method"] == "GET" for call in transport.calls)
 
 
+def test_feedback_posts_id_and_verdict():
+    client, transport = make_client(
+        json_response({"ok": True, "id": 7, "verdict": "useful"}),
+        json_response({"ok": True, "id": 7, "verdict": "wrong"}),
+        json_response({"ok": True, "id": 8, "verdict": "useful"}),
+    )
+    assert client.feedback(7)["verdict"] == "useful"
+    call = transport.calls[0]
+    assert call["method"] == "POST" and path_of(call["url"]) == "/feedback"
+    assert call["body"] == {"id": 7, "verdict": "useful"}
+    client.feedback(id=7, verdict="wrong")
+    assert transport.calls[1]["body"] == {"id": 7, "verdict": "wrong"}
+    client.feedback(8, "useful")
+    assert transport.calls[2]["body"] == {"id": 8, "verdict": "useful"}
+    with pytest.raises(TypeError):
+        client.feedback()
+    with pytest.raises(TypeError):
+        client.feedback(7, "useful", extra=1)
+    assert len(transport.calls) == 3
+
+
 def test_memory_scopes_metadata_memories_forget_and_expire():
     client, transport = make_client(
         json_response({"ok": True, "id": 1, "action": "inserted"}),

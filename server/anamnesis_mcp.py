@@ -52,6 +52,10 @@ TOOLS = [
                 "metadata": {"type": "object",
                              "description": "Equality filters on flat metadata, e.g. {\"env\": \"prod\", \"n\": 5}; string \"true\" differs from boolean true",
                              "additionalProperties": {"type": ["string", "number", "boolean", "null"]}},
+                "min_score": {"type": "number", "minimum": 0, "maximum": 1,
+                              "description": "Drop lexical candidates below this score_no_decay (0..1); exact entity hits are kept"},
+                "track_hits": {"type": "boolean",
+                               "description": "Update hits/use_count/last_used_at for returned facts; default false"},
             },
             "required": ["query"],
         },
@@ -105,6 +109,24 @@ TOOLS = [
                 "episode_id": {"type": "string", "description": "Limit deletion to this session/episode"},
                 "dry_run": {"type": "boolean", "description": "Count matches without deleting"},
             },
+        },
+    },
+    {
+        "name": "memory_feedback",
+        "description": (
+            "Record explicit usefulness feedback for one fact: 'useful' raises "
+            "its rank in memory_search (up to 1.5x), 'wrong' lowers it (down to "
+            "0.5x). Feedback is independent of hits/use_count and repeat calls "
+            "add more votes. Returns the counters and current multiplier."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "minimum": 1,
+                       "description": "Fact id from memory_search results"},
+                "verdict": {"type": "string", "enum": ["useful", "wrong"]},
+            },
+            "required": ["id", "verdict"],
         },
     },
     {
@@ -512,6 +534,10 @@ def _dispatch(name: str, args: dict) -> str:
                 # Сервер разбирает значение как JSON: строка "true" должна
                 # остаться строкой, а не стать boolean; числа/boolean/null — как есть.
                 params["metadata." + key] = json.dumps(value, ensure_ascii=False)
+        if args.get("min_score") is not None:
+            params["min_score"] = float(args["min_score"])
+        if args.get("track_hits") is not None:
+            params["track_hits"] = "true" if args["track_hits"] else "false"
         res = _call("GET", "/recall", params=params)
         block = res.get("context") or "(nothing found)"
         return f"{block}\n\n[used ~{res.get('tokens_est', 0)} tokens, vectors={res.get('vectors')}]"
@@ -550,6 +576,18 @@ def _dispatch(name: str, args: dict) -> str:
         res = _call("DELETE", "/forget", params=params)
         verb = "would delete" if args.get("dry_run") else "deleted"
         return f"{verb} {res.get('count', res.get('deleted', 0))} fact(s)"
+    if name == "memory_feedback":
+        verdict = str(args.get("verdict") or "").strip().lower()
+        if verdict not in ("useful", "wrong"):
+            raise ValueError("verdict must be 'useful' or 'wrong'")
+        if args.get("id") is None:
+            raise ValueError("id is required")
+        fid = int(args["id"])
+        res = _call("POST", "/feedback", body={"id": fid, "verdict": verdict})
+        return (f"feedback {res.get('verdict', verdict)} for id="
+                f"{res.get('id', fid)}: useful={res.get('useful_count', 0)}, "
+                f"wrong={res.get('wrong_count', 0)}, "
+                f"multiplier={res.get('feedback_multiplier', 1.0)}")
     if name == "memory_graph":
         action = str(args.get("action") or "").strip().lower()
         if action == "search":

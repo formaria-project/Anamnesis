@@ -3,6 +3,31 @@
 ## Unreleased (branch `schema-temporal`)
 
 ### Added
+- Search quality (P1). Explicit usefulness feedback: `POST /feedback` with
+  `{"id", "verdict": "useful"|"wrong"}` increments `facts.useful_count` /
+  `facts.wrong_count` and multiplies the item's score in `/recall` by
+  `1 + 0.5 * (useful - wrong) / (useful + wrong + 1)` (bounded 0.5…1.5,
+  1.0 without votes); feedback is independent of hits/usage and is summed on
+  exact-duplicate merge. `/recall` gains optional `min_score` (0…1) applied
+  to `score_no_decay` after rerank and before layers/limit/budget; exact
+  entity hits (`ent: 1`) are exempt; `dropped.score` counts filtered
+  candidates and `dropped.cands` is the pre-threshold total. New response
+  fields: `min_score`, `vector_reason`, `vector_error`, `vector_used`
+  (`ok`, `empty_query`, `vec_w_zero`, `embed_not_configured`,
+  `embed_failed`, `index_unavailable`, `search_failed`), block `feedback`
+  and per-item `feedback_multiplier`, `useful_count`, `wrong_count`.
+  Query-side morphology for both backends: a Python stemmer shortens query
+  words to a stem and matches it as a prefix (`ANAMNESIS_FTS_PREFIX`,
+  default on; `0` restores exact forms); the FTS index and
+  `PG_SEARCH_SCHEMA_VERSION` stay unchanged. SQLite `_migrate()` adds the two
+  counters; PostgreSQL raises `PG_SCHEMA_VERSION` to `8` with
+  `_pg_migrate_schema_v8` (two `facts` columns, `facts_useful_count_chk`,
+  `facts_wrong_count_chk`; existing rows get `0`/`0` without backfill).
+  Python SDK `feedback(...)`, JS SDK `feedback(...)`, MCP `memory_feedback`
+  plus `min_score`/`track_hits` on `memory_search`. Covered by
+  `tests/test_search_p1.py`, `test_pg_schema_v8_feedback_columns_and_migration`,
+  SDK/MCP tests and `docs/retrieval.md`/`docs/api.md`; upgrade guide is
+  `docs/update.md` section 12.
 - Extraction policies and categories (stage 7), **inactive until an
   administrator publishes a policy**. A versioned policy document sets
   `include`/`exclude` rules, per-message and per-session fact limits, language,
@@ -248,6 +273,14 @@
   are not included.
 
 ### Changed
+- `/recall` now defaults to `track_hits=false`: plain searches no longer
+  update `hits`, `use_count` and `last_used_at`; pass `track_hits=true`
+  explicitly when usage statistics are wanted (`/recall_hook` already did
+  not write usage). Documentation for near-duplicate handling now states
+  the actual rule: Jaccard ≥ 0.9 over at least 5 stems, numeric stems
+  excluded, same store/topic/kind, only
+  `fact`/`decision`/`constraint`/`settings`; this differs from the
+  result-time `dedup` threshold of 0.72.
 - Empty `ANAMNESIS_TOKEN` now requires an explicit
   `ANAMNESIS_ALLOW_INSECURE=1`. Without the flag the service refuses to start
   (on every host, including loopback) and requests without a token get `401`.

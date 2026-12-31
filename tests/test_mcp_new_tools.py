@@ -109,6 +109,11 @@ def test_memory_scope_tools_advertised():
     assert "episode_id" in tools["memory_write"]
     assert "agent_id" in tools["memory_forget"]
     assert "episode_id" in tools["memory_forget"]
+    assert "min_score" in search and "track_hits" in search
+    fb_tool = next(t for t in mcp.TOOLS if t["name"] == "memory_feedback")
+    assert fb_tool["inputSchema"]["required"] == ["id", "verdict"]
+    assert fb_tool["inputSchema"]["properties"]["verdict"]["enum"] == [
+        "useful", "wrong"]
 
 
 def test_memory_scope_dispatch(monkeypatch):
@@ -147,10 +152,30 @@ def test_memory_scope_dispatch(monkeypatch):
     # Без фильтров тело запроса прежнее — старые клиенты не ломаются.
     mcp._dispatch("memory_search", {"query": "q"})
     assert calls[-1][3] == {"q": "q", "limit": 6, "budget": 800}
+    mcp._dispatch("memory_search", {"query": "q", "min_score": 0.05,
+                                    "track_hits": True})
+    assert calls[-1][3] == {"q": "q", "limit": 6, "budget": 800,
+                            "min_score": 0.05, "track_hits": "true"}
     with pytest.raises(ValueError):
         mcp._dispatch("memory_search", {"query": "q", "metadata": {"x": [1]}})
     with pytest.raises(ValueError):
         mcp._dispatch("memory_search", {"query": "q", "metadata": "x"})
+
+    def fake_feedback(method, path, body=None, params=None):
+        calls.append((method, path, body, params))
+        return {"ok": True, "id": body["id"], "verdict": body["verdict"],
+                "useful_count": 1, "wrong_count": 0, "feedback_multiplier": 1.25}
+
+    monkeypatch.setattr(mcp, "_call", fake_feedback)
+    out = mcp._dispatch("memory_feedback", {"id": 7, "verdict": "useful"})
+    assert calls[-1] == ("POST", "/feedback",
+                         {"id": 7, "verdict": "useful"}, None)
+    assert "useful=1" in out and "1.25" in out
+    with pytest.raises(ValueError):
+        mcp._dispatch("memory_feedback", {"id": 7, "verdict": "maybe"})
+    with pytest.raises(ValueError):
+        mcp._dispatch("memory_feedback", {"verdict": "useful"})
+    monkeypatch.setattr(mcp, "_call", fake)
 
     assert mcp._dispatch("memory_write", {
         "text": "T", "agent_id": "alpha", "episode_id": "ep",

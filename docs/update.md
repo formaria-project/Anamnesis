@@ -153,7 +153,7 @@ curl -s -G -H "X-Context-Token: $TOKEN" \
 | `/platform/whoami` | прежние поля плюс `profile`, `team`, `space`, `store`, `token_role`, `teams` |
 | `/platform/teams` | `ok: true`, список команд (для root допустим пустой список) |
 | `/recall` | HTTP 200, есть `items` и `context` |
-| PostgreSQL | есть `platform_team`, `platform_profile`, `platform_member` (с `source`), `profile_slot`, `timeline_event`, `memfs_doc`, `fact_meta`, `platform_account`, `platform_identity`, `platform_session`, `platform_auth_event`, `platform_auth_flow`, `platform_group_map`, `platform_policy`, `work_project`, `work_task`, `work_dependency`, `work_session`, `work_task_session`, `work_event`, `work_fact_link`; в `facts` есть `category`, `policy_version`, `policy_ref`; `SELECT value FROM meta WHERE key='pg_search_schema'` = `4`; `SELECT value FROM meta WHERE key='pg_schema_version'` = `7` |
+| PostgreSQL | есть `platform_team`, `platform_profile`, `platform_member` (с `source`), `profile_slot`, `timeline_event`, `memfs_doc`, `fact_meta`, `platform_account`, `platform_identity`, `platform_session`, `platform_auth_event`, `platform_auth_flow`, `platform_group_map`, `platform_policy`, `work_project`, `work_task`, `work_dependency`, `work_session`, `work_task_session`, `work_event`, `work_fact_link`; в `facts` есть `category`, `policy_version`, `policy_ref`, `useful_count`, `wrong_count`; `SELECT value FROM meta WHERE key='pg_search_schema'` = `4`; `SELECT value FROM meta WHERE key='pg_schema_version'` = `8` |
 
 Полезные SQL-проверки для PostgreSQL:
 
@@ -267,8 +267,8 @@ docker exec -i anamnesis-pg pg_restore -U anamnesis -d anamnesis --clean --if-ex
 SQLite: при старте `init_db()`/`_migrate()` создаёт таблицы входа из `SCHEMA`
 (`IF NOT EXISTS`) и добавляет `platform_member.source`, если колонки ещё нет.
 Отдельная команда миграции не нужна. PostgreSQL: `init_pg` применяет миграцию
-v4 (на этапе 3 `PG_SCHEMA_VERSION = 4`; после этапов 4–7 текущая — 7, см.
-разделы 9–11) к `public` при старте; схемы `tenant_*` получают её
+v4 (на этапе 3 `PG_SCHEMA_VERSION = 4`; после этапов 4–7 и P1 поиска
+текущая — 8, см. разделы 9–12) к `public` при старте; схемы `tenant_*` получают её
 при первом обращении к store. Миграция идемпотентна и сохраняет данные; старые
 членства получают `source='manual'`. Сделайте `pg_dump`/`.backup` (раздел 1) до
 старта нового кода. Подробности — [postgres.md](postgres.md) и
@@ -412,7 +412,7 @@ ANAMNESIS_OIDC_REDIRECT_URI=https://anamnesis.example.com/ui/auth/oidc/callback
    Не создавайте тестовые данные в рабочем store без необходимости; удалить
    проект/задачу физически нельзя, только архивировать.
 3. PostgreSQL: `SELECT value FROM meta WHERE key='pg_schema_version'` = `'5'`
-   (после этапа 7 актуально `'7'`, раздел 11) и
+   (после P1 поиска актуально `'8'`, раздел 12) и
    наличие 7 таблиц `work_*` в `public` (и в `tenant_*` после обращения);
    подробный SQL — в [ops.md](ops.md) и [postgres.md](postgres.md). Тест
    миграции — `tests/test_postgres_backend.py::test_pg_schema_v5_work_tables_indexes_and_migration`
@@ -470,12 +470,13 @@ DEFAULT 0 CHECK(use_count >= 0)` и `last_used_at TEXT NOT NULL DEFAULT ''`,
 1. После перезапуска: `curl -s localhost:8090/health` — `ok:true`,
    `"decay_enabled": false` (если флаг не включён). При включённом флаге там
    `true`, а `/recall` возвращает блок `decay` с фактическими параметрами.
-2. `GET /recall?q=<слово>&track_hits=true` (по умолчанию) должен вернуть у
+2. `GET /recall?q=<слово>&track_hits=true` (явно; по умолчанию `false`)
+   должен вернуть у
    элементов `use_count`, `last_used_at`, `score_no_decay`,
    `decay_multiplier`; `GET /memories` — `use_count` и `last_used_at`.
    `track_hits=false` ничего не пишет.
 3. PostgreSQL: `SELECT value FROM meta WHERE key='pg_schema_version'` = `'6'`
-   (после этапа 7 актуально `'7'`, раздел 11)
+   (на шаге v6; после P1 поиска актуально `'8'`, раздел 12)
    в `public` (и в `tenant_*` после обращения); в `facts` есть обе колонки, а
    `facts_use_count_chk` валидирован. Подробный SQL — в [ops.md](ops.md) и
    [postgres.md](postgres.md). Тест миграции, типов и CHECK —
@@ -543,7 +544,8 @@ DEFAULT 0` и `policy_ref TEXT NOT NULL DEFAULT ''`; затем создаёт �
 `facts_policy_version_chk (policy_version >= 0)` через `NOT VALID` +
 `VALIDATE`, частичный `ix_facts_category`, таблицу `platform_policy` и
 `ix_platform_policy_scope`. Она аддитивна и идемпотентна, существующие данные
-не переписывает. После успеха `meta.pg_schema_version = '7'`;
+не переписывает. После успеха `meta.pg_schema_version = '7'` (на шаге v7;
+после P1 поиска актуально `'8'`, раздел 12);
 `PG_SCHEMA_VERSION` поднимается до `7`, `PG_SEARCH_SCHEMA_VERSION` остаётся
 `"4"` — пересборка `fact_search` и векторов не нужна. Перед обновлением
 обязательно сделайте `pg_dump` (раздел 1). Тест миграции, колонок, CHECK,
@@ -578,7 +580,8 @@ DEFAULT 0` и `policy_ref TEXT NOT NULL DEFAULT ''`; затем создаёт �
    действующую политику автоматически при настроенной LLM; ручной
    `/remember` политику не применяет.
 4. PostgreSQL: `SELECT value FROM meta WHERE key='pg_schema_version'` = `'7'`
-   в `public` (и в `tenant_*` после обращения); в `facts` есть три колонки,
+   на шаге v7 (после P1 поиска — `'8'`) в `public` (и в `tenant_*` после
+   обращения); в `facts` есть три колонки,
    CHECK `facts_policy_version_chk` валидирован; существуют
    `platform_policy` и индексы `ix_facts_category`,
    `ix_platform_policy_scope`. SQL-проверки — в [ops.md](ops.md) и
@@ -602,3 +605,66 @@ DEFAULT 0` и `policy_ref TEXT NOT NULL DEFAULT ''`; затем создаёт �
 а миграция v7 аддитивна. Если `session_ingest` остаётся новым, оставьте
 `extraction_policy.py` рядом с ним или откатите и его. Полный откат схемы —
 восстановление дампа, снятого до обновления; отдельного шага «убрать v7» нет.
+
+## 12. P1 поиска: обратная связь, `min_score`, диагностика вектора и морфология (схема v8)
+
+### 12.1. Код и зависимости
+
+Новых зависимостей и обязательных env нет. Обновляются `server/anamnesis.py`
+(`GET /recall`, `POST /feedback`, ранжирование, FTS-стеммер запроса),
+`server/pg_store.py` (схема v8), `server/anamnesis_mcp.py` (инструменты
+`memory_search` с `min_score`/`track_hits` и новый `memory_feedback`), SDK
+(`feedback`, `min_score`, `track_hits`), тесты и документация. FTS-индекс
+`fact_search` **не пересобирается**: `PG_SEARCH_SCHEMA_VERSION` остаётся `4`,
+морфология применяется только к запросу.
+
+### 12.2. Схема
+
+SQLite: `_migrate()` при старте добавляет `facts.useful_count` и
+`facts.wrong_count` (`INTEGER NOT NULL DEFAULT 0`, CHECK `>= 0`). PostgreSQL:
+миграция v8 (`_pg_migrate_schema_v8`) добавляет те же две колонки и CHECK
+`facts_useful_count_chk`/`facts_wrong_count_chk` через `ADD COLUMN IF NOT
+EXISTS` + `NOT VALID`/`VALIDATE`; выполняется для `public` при старте и для
+`tenant_*` при первом обращении. После успеха `meta.pg_schema_version = '8'`,
+`PG_SCHEMA_VERSION` поднимается до `8`. Старые записи получают `0`/`0` без
+backfill. Миграция аддитивна и идемпотентна, индекс и векторы не
+пересобираются. Перед обновлением сделайте `pg_dump` (раздел 1). Тест
+миграции, колонок, CHECK и отката к v7 —
+`tests/test_postgres_backend.py::test_pg_schema_v8_feedback_columns_and_migration`.
+
+### 12.3. Включение и проверка
+
+Отдельного флага включения нет. После перезапуска:
+
+1. `GET /recall?q=<слово>` больше не обновляет `hits`/`use_count`/
+   `last_used_at` (дефолт `track_hits=false`); с явным `track_hits=true`
+   обновляет их одним батчем.
+2. В ответе `/recall` есть `min_score`, `dropped.score`, `vector_reason`,
+   `vector_error`, `vector_used`, `feedback_multiplier`, `useful_count`,
+   `wrong_count` и блок `feedback`; без `min_score` и оценок порядок прежний.
+   `/memories` отдаёт `useful_count`/`wrong_count`.
+3. `POST /feedback` с `{"id": <id>, "verdict": "useful"|"wrong"}` возвращает
+   `ok:true`, счётчики и `feedback_multiplier`; несуществующий id → `404`,
+   другой verdict → `422`. Оценка не меняет usage и историю версий.
+4. Морфология запроса работает по умолчанию: «токенами» находит «токен»,
+   «токены»; `ANAMNESIS_FTS_PREFIX=0` возвращает точные словоформы.
+   `pg_search_schema` остаётся `4`.
+5. PostgreSQL: `SELECT value FROM meta WHERE key='pg_schema_version'` = `'8'`
+   в `public` (и в `tenant_*` после обращения); колонки `useful_count`,
+   `wrong_count` существуют, оба CHECK валидированы. SQL-проверки — в
+   [ops.md](ops.md) и [postgres.md](postgres.md).
+6. Тесты: `tests/test_search_p1.py`, `tests/test_lifecycle.py`,
+   `tests/test_mcp_new_tools.py`, SQLite-набор целиком, `tests/test_sdk.py`,
+   `sdk/javascript/test.mjs`, PostgreSQL-модуль на одноразовой БД. Для
+   PostgreSQL не используйте рабочую базу и пересоздавайте тестовую БД перед
+   повтором.
+
+### 12.4. Откат
+
+Колонки `useful_count`/`wrong_count` аддитивны: старый код их не читает и
+продолжает работать; удалять их или откатывать дамп не нужно. Морфологию
+можно выключить без отката кода: `ANAMNESIS_FTS_PREFIX=0` и перезапуск.
+`min_score` и `/feedback` — необязательные возможности: перестаньте их
+вызывать / передавать. Чтобы вернуть прежнюю статистику обращений, явно
+передавайте `track_hits=true`. Полный откат схемы — восстановление дампа,
+снятого до обновления; отдельного шага «убрать v8» нет.

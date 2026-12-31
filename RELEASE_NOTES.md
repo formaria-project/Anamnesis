@@ -83,7 +83,11 @@ physically, so erased versions do not appear in history.
   `POST /dedupe`, are scoped to the same store, topic and kind. The same or a
   similar text in another topic or kind is stored separately. A longer
   near-duplicate wording in the same topic creates a new version and `merged`
-  returns the new record id.
+  returns the new record id. Near-duplicate merging applies to `fact`,
+  `decision`, `constraint` and `settings` texts with at least five non-numeric
+  word stems and requires Jaccard similarity ≥ 0.9. The separate recall-time
+  `dedup` filter drops near-identical candidates in one response at Jaccard
+  ≥ 0.72 regardless of topic and kind; it does not change stored facts.
 
 ## Changes since 0.0.1
 
