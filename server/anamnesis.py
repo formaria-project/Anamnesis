@@ -1470,9 +1470,13 @@ def _filter_sql_parts(flt: dict, alias: str = "") -> tuple[list[str], list]:
         conds.append(f"{p}occurred_at {op} ?")
         params.append(flt["occurred_to"].isoformat())
     for key, vtype, vtext in flt.get("metadata") or ():
+        # IN, а не коррелированный EXISTS: на SQLite 3.45 планировщик для
+        # EXISTS выбирал SCAN facts с точечным поиском по PK, тогда как
+        # IN-подзапрос стабильно использует ix_fact_meta_lookup и на старых,
+        # и на новых версиях SQLite. Семантика та же: fm.fact_id NOT NULL.
         conds.append(
-            "EXISTS (SELECT 1 FROM fact_meta fm WHERE fm.fact_id = "
-            f"{p}id AND fm.key = ? AND fm.value_type = ? AND fm.value_text = ?)")
+            f"{p}id IN (SELECT fm.fact_id FROM fact_meta fm WHERE fm.key = ? "
+            "AND fm.value_type = ? AND fm.value_text = ?)")
         params.extend((key, vtype, vtext))
     return conds, params
 

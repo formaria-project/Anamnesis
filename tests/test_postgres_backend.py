@@ -1324,9 +1324,9 @@ def test_pg_schema_v3_scopes_fact_meta_indexes_and_migration(api):
         con.execute("SET enable_seqscan = off")
         try:
             p_meta = _plan(
-                f"SELECT f.id FROM {schema}.facts f WHERE EXISTS ("
-                f"SELECT 1 FROM {schema}.fact_meta fm WHERE fm.fact_id=f.id "
-                "AND fm.key='env' AND fm.value_type='s' "
+                f"SELECT f.id FROM {schema}.facts f WHERE f.id IN ("
+                f"SELECT fm.fact_id FROM {schema}.fact_meta fm WHERE "
+                "fm.key='env' AND fm.value_type='s' "
                 "AND fm.value_text='prod')")
             assert "Seq Scan on fact_meta" not in p_meta, p_meta
             assert ("ix_fact_meta_lookup" in p_meta
@@ -1339,12 +1339,12 @@ def test_pg_schema_v3_scopes_fact_meta_indexes_and_migration(api):
             p_ep = _plan(
                 f"SELECT id FROM {schema}.facts WHERE episode_id='ep-a'")
             assert "ix_facts_episode" in p_ep, p_ep
-            # Сгенерированный фильтр содержит тот же EXISTS по fact_meta.
+            # Сгенерированный фильтр содержит тот же IN-подзапрос по fact_meta.
             flt = anamnesis._parse_fact_filters(
                 agent_id="alpha",
                 metadata_pairs=[("env", "s", "prod")])
             sql, _params = anamnesis._filter_sql(flt, "")
-            assert "EXISTS (SELECT 1 FROM fact_meta fm" in sql
+            assert "id IN (SELECT fm.fact_id FROM fact_meta fm" in sql
             assert "fm.value_type = ?" in sql
         finally:
             con.execute("SET enable_seqscan = on")
