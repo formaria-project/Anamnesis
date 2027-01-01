@@ -9,6 +9,10 @@ import pathlib
 
 import pytest
 
+# zstandard — зависимость клиентского индексатора, а не сервера. В окружении
+# без неё модуль не импортируется; остальной набор тестов это не должно ломать.
+pytest.importorskip("zstandard", reason="DSH session tests need optional zstandard")
+
 _P = (pathlib.Path(__file__).resolve().parents[1] / "clients" / "dsh"
       / "ctxagent-auto-ingest" / "ingest" / "dsh_sessions.py")
 _SPEC = importlib.util.spec_from_file_location("dsh_sessions_under_test", _P)

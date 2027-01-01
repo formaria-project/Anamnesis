@@ -25,9 +25,14 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            clients/dsh/ctxagent-auto-ingest/ingest/requirements.txt
       - name: Install deps
-        run: pip install -r requirements.txt
+        run: >-
+          pip install
+          -r requirements.txt
+          -r clients/dsh/ctxagent-auto-ingest/ingest/requirements.txt
       - name: Compile check
         run: >-
           python -m py_compile
